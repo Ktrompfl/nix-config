@@ -1,8 +1,9 @@
+{ config, ... }:
 {
   programs.dconf.profiles.user.databases = [
     {
       settings."org/gnome/desktop/interface" = {
-        color-scheme = "prefer-dark";
+        color-scheme = if config.theme.dark then "prefer-dark" else "prefer-light";
         gtk-theme = "adw-gtk3";
       };
 

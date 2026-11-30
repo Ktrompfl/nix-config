@@ -13,7 +13,7 @@ let
     cursor
     ;
   settings = {
-    gtk-application-prefer-dark-theme = true;
+    gtk-application-prefer-dark-theme = config.theme.dark;
     gtk-theme-name = "adw-gtk3";
     gtk-icon-theme-name = icons.name;
     gtk-cursor-theme-name = cursor.name;

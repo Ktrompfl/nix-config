@@ -115,6 +115,7 @@ let
 
       storage = {
         theme = with config.theme.colors.withHashtag; {
+          mode = if config.theme.dark then 1 else 0;
           fontFamily = config.theme.fonts.sansSerif.name;
           lightSchemeBackgroundColor = base00;
           darkSchemeBackgroundColor = base00;

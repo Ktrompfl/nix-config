@@ -7,6 +7,7 @@
 let
   cfg = config.theme;
   mkScheme = import ./palette.nix { inherit lib; };
+  dark = cfg.colors.meta.variant or "dark" != "light";
 in
 {
   options.theme = {
@@ -40,6 +41,12 @@ in
         templates that iterate them, and `meta` (system, name, author, slug,
         variant).
       '';
+    };
+
+    dark = lib.mkOption {
+      type = lib.types.bool;
+      readOnly = true;
+      description = "Whether the scheme is a dark one, from its `variant`.";
     };
 
     fonts = {
@@ -107,7 +114,7 @@ in
       };
       name = lib.mkOption {
         type = lib.types.str;
-        default = "BreezeX-RosePine-Linux";
+        default = if dark then "BreezeX-RosePine-Linux" else "BreezeX-RosePineDawn-Linux";
       };
       size = lib.mkOption {
         type = lib.types.int;
@@ -122,13 +129,14 @@ in
       };
       name = lib.mkOption {
         type = lib.types.str;
-        default = "Papirus-Dark";
+        default = if dark then "Papirus-Dark" else "Papirus-Light";
       };
     };
   };
 
   config = {
     theme.colors = mkScheme cfg.scheme;
+    theme.dark = dark;
 
     fonts = {
       enableDefaultPackages = true;

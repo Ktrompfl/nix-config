@@ -8,7 +8,7 @@
 let
   inherit (config.theme) fonts icons;
 
-  theme = "rose-pine-iris";
+  theme = "${config.theme.colors.meta.slug}-iris";
   themePath = "${pkgs.rose-pine-kvantum}/share/Kvantum/themes/${theme}";
 
   qt5Plugins = map (package: "${package}/lib/qt-${pkgs.libsForQt5.qtbase.version}/plugins") [

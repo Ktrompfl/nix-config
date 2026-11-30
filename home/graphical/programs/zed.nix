@@ -10,7 +10,7 @@ let
     buffer_font_size = 16;
     ui_font_family = config.theme.fonts.sansSerif.name;
     ui_font_size = 16;
-    theme = "Base16 Rosé Pine";
+    theme = pkgs.tinted-zed.themeName config.theme.colors;
 
     auto_install_extensions = {
       "csv" = true;

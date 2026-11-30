@@ -40,6 +40,8 @@ in
 {
   inherit src;
 
+  themeName = palette: "Base16 ${palette.meta.name or "Unnamed"}";
+
   themeFor =
     palette:
     let

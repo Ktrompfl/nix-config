@@ -40,6 +40,13 @@
     plymouth.enable = true;
   };
 
+  # amdgpu hard-froze with garbled output right after the kernel logged "Using 44-bit DMA addresses": once the
+  # 32-bit IOVA space ran out, it was handed IOVAs near 2^44 and faulted on them truncated to 40 bits
+  # (IO_PAGE_FAULT at 0xffffc17000 instead of 0xfffffc17000). passthrough (iommu=pt) skips translation, so
+  # devices see physical addresses instead; set via nix-mineral, whose iommu.passthrough=0 would otherwise
+  # compete with iommu=pt by command line order. untrusted (external thunderbolt/usb4) devices stay translated.
+  nix-mineral.settings.kernel.iommu-passthrough = true;
+
   console.keyMap = "de";
 
   hardware = {

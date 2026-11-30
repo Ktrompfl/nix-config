@@ -35,8 +35,8 @@ let
 
       config = {
         partOf = mkDefault [ "graphical-session.target" ];
-        after = mkDefault [ "graphical-session.target" ];
-        wantedBy = mkDefault [ "graphical-session.target" ];
+        after = mkDefault [ "graphics-initialized.target" ];
+        wantedBy = mkDefault [ "graphics-initialized.target" ];
 
         serviceConfig = {
           Type = mkDefault "simple";
@@ -53,8 +53,14 @@ in
     description = ''
       Units that belong to the graphical session. Each is an ordinary systemd
       service definition; what this adds is the ordering against
-      graphical-session.target and the slice.
+      graphics-initialized.target and the slice.
     '';
+  };
+
+  config.systemd.targets.graphics-initialized = {
+    description = "Compositor has a render context";
+    partOf = [ "graphical-session.target" ];
+    after = [ "graphical-session.target" ];
   };
 
   config.systemd.services = mapAttrs (

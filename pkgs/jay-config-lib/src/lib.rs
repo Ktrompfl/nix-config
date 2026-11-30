@@ -48,7 +48,10 @@ fn configure() {
     theme::setup();
     windows::setup();
 
-    on_graphics_initialized(mirror::start);
+    on_graphics_initialized(|| {
+        exec("systemctl", &["--user", "start", "--no-block", "graphics-initialized.target"]);
+        mirror::start();
+    });
 }
 
 config!(configure);

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["wire", "geom", "gfx", "wm", "wm-tree", "backend", "nested", "kms", "server", "getaway"]
+members = ["wire", "geom", "gfx", "wm", "wm-tiles", "backend", "kms", "server", "getaway", "tests"]
 
 [workspace.package]
 edition = "2024"

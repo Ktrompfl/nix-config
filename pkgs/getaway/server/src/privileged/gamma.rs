@@ -1,16 +1,21 @@
-use crate::{State, caps, client::Data};
+use crate::State;
 use backend::OutputId;
-use std::{fs::File, os::fd::OwnedFd, os::unix::fs::FileExt};
+use std::{fs::File, io::Read, os::fd::OwnedFd, os::unix::fs::FileExt};
 use wire::*;
+
+pub struct Control {
+    pub output: OutputId,
+    size: u32,
+}
 
 impl zwlr_gamma_control_manager_v1::Handler for State {
     fn get_gamma_control(&mut self, cx: Cx, control: Obj, output: u32) -> Res {
         let c = cx.client;
         let output = self.client(c).output(output);
-        let taken = |o: OutputId| self.objects(caps::GAMMA).any(|g| matches!(g.1.state, Data::Gamma(x, _) if x == o));
+        let taken = |o: OutputId| self.states::<Control>().any(|g| g.2.output == o);
         match output.filter(|&o| !taken(o)).and_then(|o| Some((o, self.backend.gamma_size(o)?))) {
             Some((output, size)) => {
-                self.set((c, control.id), Data::Gamma(output, size));
+                self.set((c, control.id), Control { output, size });
                 self.send(c, |out| zwlr_gamma_control_v1::gamma_size(out, control, size));
             }
             None => self.send(c, |out| zwlr_gamma_control_v1::failed(out, control)),
@@ -21,10 +26,26 @@ impl zwlr_gamma_control_manager_v1::Handler for State {
 
 impl zwlr_gamma_control_v1::Handler for State {
     fn set_gamma(&mut self, cx: Cx, fd: OwnedFd) -> Res {
-        let Some(&mut Data::Gamma(output, size)) = self.data_mut(cx.key()) else { return Ok(()) };
+        let Some(&Control { output, size }) = self.get(cx.key()) else { return Ok(()) };
         let mut bytes = vec![0; size as usize * 6];
-        if File::from(fd).read_exact_at(&mut bytes, 0).is_err() {
-            return Err(cx.error(zwlr_gamma_control_v1::error::INVALID_GAMMA, "gamma ramps have the wrong size"));
+        let wrong = || cx.error(zwlr_gamma_control_v1::error::INVALID_GAMMA, "gamma ramps have the wrong size");
+        let mut file = File::from(fd);
+        match file.metadata() {
+            Ok(m) if m.is_file() && m.len() != bytes.len() as u64 => return Err(wrong()),
+            Ok(m) if m.is_file() => file.read_exact_at(&mut bytes, 0).map_err(|_| wrong())?,
+            _ => {
+                let _ = rustix::fs::fcntl_setfl(&file, rustix::fs::OFlags::NONBLOCK);
+                match file.read_exact(&mut bytes).and_then(|()| file.read(&mut [0])) {
+                    Ok(0) => {}
+                    Ok(_) => return Err(wrong()),
+                    Err(_) => {
+                        self.set(cx.key(), crate::client::Data::None);
+                        set(self, output, None);
+                        self.send(cx.client, |out| zwlr_gamma_control_v1::failed(out, cx.obj));
+                        return Ok(());
+                    }
+                }
+            }
         }
         let ramps = bytes.as_chunks::<2>().0.iter().map(|&b| u16::from_ne_bytes(b)).collect();
         set(self, output, Some(ramps));
@@ -38,10 +59,5 @@ pub fn set(st: &mut State, output: OutputId, ramps: Option<Vec<u16>>) {
 }
 
 pub fn failed(st: &mut State, id: OutputId) {
-    st.each_object(caps::GAMMA, |_, out, o| {
-        if matches!(o.state, Data::Gamma(x, _) if x == id) {
-            o.state = Data::None;
-            zwlr_gamma_control_v1::failed(out, o.obj);
-        }
-    });
+    st.forget::<Control>(|g| g.output == id, zwlr_gamma_control_v1::failed);
 }

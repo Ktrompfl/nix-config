@@ -1,11 +1,20 @@
 use server::{Accel, Caps, Config, DeviceKind, InputConfig, InputDevice, KeymapNames, OutputConfig, OutputInfo, caps};
 use wm::{
-    ALT, Bindings, CTRL, Dir, LOGO, SHIFT,
+    ALT, Bindings, CTRL, Dir, LOGO, SHIFT, Theme,
     key::{self, DIGITS},
 };
-use wm_tree::{Theme, TreeWm};
+use wm_tiles::{Template, TileWm};
 
-pub type Wm = TreeWm;
+pub type Wm = TileWm;
+
+pub fn wm(theme: Theme) -> Wm {
+    TileWm::new(theme, templates())
+}
+
+pub fn templates() -> Vec<Template> {
+    let templates: [&[&str]; 2] = [&["ABC"], &["AAB", "DEB", "DCC"]];
+    templates.iter().map(|t| Template::parse(t).expect("templates are made of rectangles")).collect()
+}
 
 const RESIZE_STEP: i32 = 10;
 
@@ -16,24 +25,19 @@ pub fn server() -> Config {
         keymap: Some(KeymapNames { layout: "us", variant: "altgr-intl", options: &["caps:escape"] }),
         input,
         outputs,
-        nested_outputs: std::env::var("GETAWAY_NESTED_OUTPUTS").ok().and_then(|n| n.parse().ok()).unwrap_or(1),
     }
 }
 
-fn nested() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
-}
-
 fn modifier() -> u32 {
-    if nested() { ALT } else { LOGO }
+    LOGO
 }
 
 fn terminal() -> &'static [&'static str] {
-    if nested() { &["foot"] } else { &["runapp", "--scope", "--", "foot"] }
+    &["runapp", "--scope", "--", "foot"]
 }
 
 fn launcher() -> &'static [&'static str] {
-    if nested() { &["fuzzel", "--launch-prefix=env"] } else { &["fuzzel", "--launch-prefix=runapp --scope --"] }
+    &["fuzzel", "--launch-prefix=runapp --scope --"]
 }
 
 fn input(device: &InputDevice) -> InputConfig {
@@ -92,6 +96,7 @@ pub fn theme() -> Theme {
         title_focused: color("base0d", 0xff83a598),
         title_text: color("base04", 0xffa89984),
         title_text_focused: color("base00", 0xff1d2021),
+        selection: color("base0a", 0xfffabd2f),
         font: value("sans_font").unwrap_or_else(|| "sans-serif 9".into()).into(),
         border_width: 1,
         title_height: 18,
@@ -110,8 +115,9 @@ pub fn bindings(b: &mut Bindings<Wm>) {
     let m = modifier();
     for (letter, arrow, dir) in DIRS {
         for k in [letter, arrow] {
-            b.repeat(m, k, move |wm, _| wm.focus_dir(dir));
-            b.repeat(m | SHIFT, k, move |wm, _| wm.move_dir(dir));
+            b.repeat(m, k, move |wm, _| wm.navigate(dir));
+            b.repeat(m | SHIFT, k, move |wm, _| wm.rearrange(dir, RESIZE_STEP));
+            b.bind(m | CTRL, k, move |wm, _| wm.switch(dir));
             b.repeat(m | SHIFT | CTRL, k, move |wm, _| wm.move_to_output(dir));
         }
     }
@@ -124,10 +130,8 @@ pub fn bindings(b: &mut Bindings<Wm>) {
     b.bind(m, key::P, |_, cx| cx.spawn(&["power-menu"]));
     b.bind(m, key::Q, |wm, cx| cx.close(wm.focused()));
     b.bind(m, key::F, |wm, _| wm.toggle_fullscreen());
-    b.bind(m, key::V, |wm, _| wm.toggle_split());
-    b.bind(m, key::N, |wm, _| wm.toggle_tabbed());
-    b.bind(m, key::B, |wm, _| wm.split());
-    b.repeat(m, key::G, |wm, _| wm.focus_parent());
+    b.bind(m, key::R, |wm, _| wm.rotate());
+    b.bind(m, key::T, |wm, _| wm.next_template());
     b.repeat(m, key::TAB, |wm, _| wm.focus_previous());
     b.bind(m, key::C, |wm, _| wm.warp_pointer());
     b.bind(m | SHIFT, key::E, |_, cx| cx.quit());
@@ -136,33 +140,6 @@ pub fn bindings(b: &mut Bindings<Wm>) {
     for (vt, k) in (1..).zip(key::FN) {
         b.always(CTRL | ALT, k, move |_, cx| cx.switch_vt(vt));
     }
-    escape(b);
-    resize_mode(b);
-}
-
-fn escape(b: &mut Bindings<Wm>) {
-    if nested() {
-        b.bind(0, key::DELETE, |_, cx| cx.quit());
-        b.always(0, key::PAGE_UP, |_, cx| cx.step_vt(-1));
-        b.always(0, key::PAGE_DOWN, |_, cx| cx.step_vt(1));
-    }
-}
-
-fn resize_mode(b: &mut Bindings<Wm>) {
-    let m = modifier();
-    b.bind(m, key::R, |_, cx| cx.enter_mode("resize"));
-    let mode = b.mode("resize");
-    for (letter, arrow, dir) in DIRS {
-        for k in [letter, arrow] {
-            mode.repeat(0, k, move |wm, _| wm.resize(dir, RESIZE_STEP));
-            mode.repeat(SHIFT, k, move |wm, _| wm.resize(dir, -RESIZE_STEP));
-        }
-    }
-    for k in [key::ESC, key::R] {
-        mode.bind(0, k, |_, cx| cx.exit_mode());
-    }
-    mode.bind(m, key::R, |_, cx| cx.exit_mode());
-    escape(mode);
 }
 
 pub fn client_caps(executable: &str) -> Caps {
@@ -177,8 +154,7 @@ pub fn client_caps(executable: &str) -> Caps {
         "wlopm" => caps::OUTPUT_POWER,
         "waybar" => caps::LAYER_SHELL | caps::FOREIGN_TOPLEVEL | caps::WORKSPACES,
         "i3bar-wl" => caps::LAYER_SHELL | caps::WORKSPACES,
-        "wlrctl" => caps::LAYER_SHELL | caps::FOREIGN_TOPLEVEL | caps::WORKSPACES | caps::VIRTUAL_INPUT,
-        "wtype" => caps::VIRTUAL_INPUT,
+        "wlrctl" => caps::LAYER_SHELL | caps::FOREIGN_TOPLEVEL | caps::WORKSPACES,
         "wlr-randr" | "kanshi" | "shikane" | "wdisplays" => caps::OUTPUT_MANAGEMENT,
         "wlsunset" | "gammastep" => caps::GAMMA,
         "wayland-pipewire-idle-inhibit" => caps::LAYER_SHELL,

@@ -1,8 +1,7 @@
 #![deny(unsafe_code)]
 #![allow(refining_impl_trait)]
 
-mod activation;
-mod backend;
+pub mod backend;
 mod base;
 mod buffer;
 mod client;
@@ -11,10 +10,18 @@ mod constraints;
 mod cursor;
 mod dmabuf;
 mod dnd;
-mod gestures;
-mod hints;
 mod output;
-mod privileged;
+mod privileged {
+    pub mod capture;
+    pub mod foreign_toplevel;
+    pub mod gamma;
+    pub mod idle_notify;
+    pub mod layer_shell;
+    pub mod output_management;
+    pub mod output_power;
+    pub mod session_lock;
+    pub mod workspaces;
+}
 mod profile;
 mod render;
 mod scale;
@@ -30,7 +37,6 @@ mod xwayland;
 
 use ::backend::{Event, OutputId};
 use backend::Backend;
-use nested::Nested;
 use rustix::{
     event::{
         Timespec,
@@ -40,7 +46,7 @@ use rustix::{
     io::Errno,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     env,
     error::Error,
     fs::{self, File},
@@ -74,21 +80,22 @@ pub mod caps {
     pub const IDLE_NOTIFY: Caps = 16;
     pub const FOREIGN_TOPLEVEL: Caps = 32;
     pub const WORKSPACES: Caps = 64;
-    pub const VIRTUAL_INPUT: Caps = 128;
     pub const OUTPUT_MANAGEMENT: Caps = 256;
     pub const GAMMA: Caps = 512;
     pub const OUTPUT_POWER: Caps = 1024;
+    pub const SHORTCUTS_INHIBIT: Caps = 2048;
 }
 
 const LISTENER: u64 = 0;
 const BACKEND: u64 = 1;
 const SIGNALS: u64 = 2;
+const CHILD: u64 = 3;
 
 pub struct State {
     epoll: OwnedFd,
     socket: Socket,
-    signals: OwnedFd,
-    backend: Backend,
+    signals: Option<OwnedFd>,
+    backend: Box<dyn Backend>,
     scanout_targets: HashMap<u64, gfx::TexId>,
     outputs: Vec<output::Output>,
     output_config: fn(&OutputInfo, &[OutputInfo]) -> OutputConfig,
@@ -107,7 +114,6 @@ pub struct State {
     output_overrides: HashMap<[String; 4], output::Override>,
     capture_targets: HashMap<u64, gfx::TexId>,
     retired: Vec<surface::Retired>,
-    queued: HashSet<Key>,
     cursor_cache: Option<(u64, Rc<gfx::Pixels>)>,
     lock: Option<privileged::session_lock::Lock>,
     last_input: Instant,
@@ -117,6 +123,7 @@ pub struct State {
     presented_feedback: Vec<(Key, OutputId)>,
     texts: HashMap<render::TextKey, render::Text>,
     xwayland: Option<xwayland::Xwayland>,
+    xwayland_wanted: bool,
     renderer: gfx::Renderer,
     garbage: buffer::Garbage,
     format_table: dmabuf::FormatTable,
@@ -126,6 +133,9 @@ pub struct State {
     render_dirty: bool,
     presented: Vec<(Key, OutputId)>,
     next_id: u64,
+    next_global: u32,
+    exports: HashMap<String, Key>,
+    removed_globals: Vec<u32>,
     serial: u32,
     start: Instant,
     children: Vec<Child>,
@@ -138,32 +148,15 @@ pub struct Config {
     pub keymap: Option<seat::KeymapNames>,
     pub input: kms::Config,
     pub outputs: fn(&OutputInfo, &[OutputInfo]) -> OutputConfig,
-    pub nested_outputs: u32,
-}
-
-fn open_backend(config: &Config, renderer: &gfx::Renderer) -> Result<Backend, Box<dyn Error>> {
-    match env::var_os("WAYLAND_DISPLAY") {
-        Some(_) => {
-            let render = (renderer.render_node(), renderer.target_formats());
-            Ok(Backend::Nested(Box::new(Nested::connect(config.nested_outputs, render)?)))
-        }
-        None => {
-            let (node, formats) = (renderer.render_node(), renderer.target_formats());
-            Ok(Backend::Kms(Box::new(kms::Kms::open(config.input, node, formats, true)?)))
-        }
-    }
 }
 
 pub fn probe_kms(config: Config) -> Result<(), Box<dyn Error>> {
     let mut renderer = gfx::Renderer::new()?;
-    let kms = kms::Kms::open(config.input, renderer.render_node(), renderer.target_formats(), false)?;
+    let mut kms = kms::Kms::open(config.input, renderer.render_node(), renderer.target_formats(), false)?;
     let infos = kms.outputs();
-    let wanted: Vec<OutputConfig> = infos.iter().map(|info| (config.outputs)(info, &infos)).collect();
-    for (info, wanted) in infos.iter().zip(&wanted) {
+    for info in &infos {
+        let wanted = (config.outputs)(info, &infos);
         log::info!("{} ({}) {:?}, configured as {wanted:?}", info.name, info.model, info.mode);
-    }
-    let mut kms = kms;
-    for (info, wanted) in infos.iter().zip(&wanted) {
         kms.configure(info.id, wanted.wanted_mode(), wanted.vrr, wanted.enabled)?;
         let chosen = kms.outputs().into_iter().find(|o| o.id == info.id).map(|o| o.mode);
         log::info!("{}: using {chosen:?}", info.name);
@@ -188,69 +181,13 @@ pub fn run(policy: Box<dyn Policy>, config: Config, autostart: &[String]) -> Res
     shm::install_sigbus_handler()?;
     client::raise_fd_limit();
     let renderer = gfx::Renderer::new()?;
-    let backend = open_backend(&config, &renderer)?;
-    let socket = Socket::bind()?;
-    let epoll = epoll::create(CreateFlags::CLOEXEC)?;
-    epoll::add(&epoll, &socket.listener, EventData::new_u64(LISTENER), EventFlags::IN)?;
-    let signals = sys::termination()?;
-    epoll::add(&epoll, &signals, EventData::new_u64(SIGNALS), EventFlags::IN)?;
-    for fd in backend.fds() {
-        epoll::add(&epoll, fd, EventData::new_u64(BACKEND), EventFlags::IN)?;
-    }
-    log::info!("WAYLAND_DISPLAY={}", socket.name);
-    let mut st = State {
-        epoll,
-        socket,
-        signals,
-        backend,
-        scanout_targets: HashMap::new(),
-        outputs: vec![],
-        output_config: config.outputs,
-        policy,
-        clients: HashMap::new(),
-        surfaces: HashMap::new(),
-        windows: HashMap::new(),
-        popups: vec![],
-        layers: vec![],
-        selections: [None; 2],
-        drag: None,
-        fences: HashMap::new(),
-        drm: None,
-        profile: profile::Profile::from_env(),
-        management: privileged::output_management::Management::default(),
-        output_overrides: HashMap::new(),
-        capture_targets: HashMap::new(),
-        retired: vec![],
-        queued: HashSet::new(),
-        cursor_cache: None,
-        lock: None,
-        last_input: Instant::now(),
-        tokens: HashMap::new(),
-        cursor: cursor::Cursor::Named("default"),
-        cursor_theme: Default::default(),
-        presented_feedback: vec![],
-        texts: HashMap::new(),
-        xwayland: None,
-        format_table: dmabuf::FormatTable::new(&renderer)?,
-        renderer,
-        garbage: Default::default(),
-        client_caps: config.client_caps,
-        seat: seat::Seat::default(),
-        shell: shell::Shell::default(),
-        render_dirty: true,
-        presented: vec![],
-        next_id: SIGNALS,
-        serial: 0,
-        start: Instant::now(),
-        children: vec![],
-        quit: false,
-    };
+    let backend = Box::new(kms::Kms::open(config.input, renderer.render_node(), renderer.target_formats(), true)?);
+    let mut st = State::new(policy, config, backend, renderer, Socket::bind()?, Some(sys::termination()?))?;
     sys::realtime();
-    seat::initial_keymap(&mut st, config.keymap)?;
-    if config.xwayland {
+    if st.xwayland_wanted {
         xwayland::start(&mut st);
     }
-    let session = matches!(st.backend, Backend::Kms(_));
+    let session = st.backend.session();
     if session {
         st.export_session_environment();
         st.uphold_graphical_session();
@@ -267,6 +204,95 @@ pub fn run(policy: Box<dyn Policy>, config: Config, autostart: &[String]) -> Res
         end_session();
     }
     result
+}
+
+pub fn embed(
+    policy: Box<dyn Policy>,
+    config: Config,
+    backend: Box<dyn Backend>,
+    listener: UnixListener,
+) -> Result<(), Box<dyn Error>> {
+    shm::install_sigbus_handler()?;
+    let socket = Socket { listener, name: String::new(), path: None, _lock: None };
+    socket.listener.set_nonblocking(true)?;
+    let mut st = State::new(policy, config, backend, gfx::Renderer::new()?, socket, None)?;
+    if st.xwayland_wanted {
+        xwayland::start(&mut st);
+    }
+    serve(&mut st)
+}
+
+impl State {
+    fn new(
+        policy: Box<dyn Policy>,
+        config: Config,
+        backend: Box<dyn Backend>,
+        renderer: gfx::Renderer,
+        socket: Socket,
+        signals: Option<OwnedFd>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let epoll = epoll::create(CreateFlags::CLOEXEC)?;
+        epoll::add(&epoll, &socket.listener, EventData::new_u64(LISTENER), EventFlags::IN)?;
+        if let Some(signals) = &signals {
+            epoll::add(&epoll, signals, EventData::new_u64(SIGNALS), EventFlags::IN)?;
+        }
+        for fd in backend.fds() {
+            epoll::add(&epoll, fd, EventData::new_u64(BACKEND), EventFlags::IN)?;
+        }
+        log::info!("WAYLAND_DISPLAY={}", socket.name);
+        let mut st = State {
+            epoll,
+            socket,
+            signals,
+            backend,
+            scanout_targets: HashMap::new(),
+            outputs: vec![],
+            output_config: config.outputs,
+            policy,
+            clients: HashMap::new(),
+            surfaces: HashMap::new(),
+            windows: HashMap::new(),
+            popups: vec![],
+            layers: vec![],
+            selections: [None; 2],
+            drag: None,
+            fences: HashMap::new(),
+            drm: None,
+            profile: profile::Profile::from_env(),
+            management: privileged::output_management::Management::default(),
+            output_overrides: HashMap::new(),
+            capture_targets: HashMap::new(),
+            retired: vec![],
+            cursor_cache: None,
+            lock: None,
+            last_input: Instant::now(),
+            tokens: HashMap::new(),
+            cursor: cursor::Cursor::Named("default"),
+            cursor_theme: Default::default(),
+            presented_feedback: vec![],
+            texts: HashMap::new(),
+            xwayland: None,
+            xwayland_wanted: config.xwayland,
+            format_table: dmabuf::FormatTable::new(&renderer)?,
+            renderer,
+            garbage: Default::default(),
+            client_caps: config.client_caps,
+            seat: seat::Seat::default(),
+            shell: shell::Shell::default(),
+            render_dirty: true,
+            presented: vec![],
+            next_id: CHILD,
+            next_global: 0,
+            exports: HashMap::new(),
+            removed_globals: vec![],
+            serial: 0,
+            start: Instant::now(),
+            children: vec![],
+            quit: false,
+        };
+        seat::initial_keymap(&mut st, config.keymap)?;
+        Ok(st)
+    }
 }
 
 const SESSION_VARIABLES: [&str; 5] =
@@ -290,8 +316,9 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
     while !st.quit {
         let start = Instant::now();
         st.backend.dispatch(backend_readable, &mut events)?;
-        for event in events.drain(..) {
-            st.backend_event(event);
+        events.drain(..).for_each(|event| st.backend_event(event));
+        if st.quit {
+            break;
         }
         st.profile.span("backend", 0, start);
         let start = Instant::now();
@@ -307,13 +334,12 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
         let start = Instant::now();
         client::flush_all(st);
         st.profile.span("flush", 0, start);
-        let counts = profile::Counts {
+        st.profile.tick(profile::Counts {
             clients: st.clients.len(),
             surfaces: st.surfaces.len(),
             textures: st.renderer.texture_count(),
             queued: commit::queued(st),
-        };
-        st.profile.tick(counts);
+        });
         backend_readable = false;
         let events = st.wait()?;
         st.profile.wakeup();
@@ -321,12 +347,12 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
         for (source, flags) in events {
             match source {
                 LISTENER => client::accept(st),
+                CHILD => xwayland::reap(st),
                 BACKEND => backend_readable = true,
                 SIGNALS => {
-                    let (terminate, child) = sys::signals(&st.signals);
+                    let (terminate, child) = st.signals.as_ref().map_or((false, false), sys::signals);
                     if child {
                         st.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
-                        xwayland::reap(st);
                     }
                     if terminate {
                         log::info!("terminating on signal");
@@ -379,9 +405,7 @@ impl State {
     fn run(&mut self, cx: Cx) {
         for request in cx.requests {
             match request {
-                Request::Spawn(command) => {
-                    self.spawn(&command);
-                }
+                Request::Spawn(command) => self.spawn(&command),
                 Request::Close(w) => xdg::close(self, w),
                 Request::Quit => self.quit = true,
                 Request::SwitchVt(vt) => self.backend.switch_vt(vt),
@@ -402,17 +426,11 @@ impl State {
         command
     }
 
-    fn spawn(&mut self, command: &[String]) -> bool {
-        let Some((program, args)) = command.split_first() else { return false };
+    fn spawn(&mut self, command: &[String]) {
+        let Some((program, args)) = command.split_first() else { return };
         match self.command(program).args(args).spawn() {
-            Ok(child) => {
-                self.children.push(child);
-                true
-            }
-            Err(e) => {
-                log::warn!("cannot spawn {program}: {e}");
-                false
-            }
+            Ok(child) => self.children.push(child),
+            Err(e) => log::warn!("cannot spawn {program}: {e}"),
         }
     }
 
@@ -444,31 +462,6 @@ impl State {
         }
     }
 
-    fn data(&self, key: Key) -> Option<&client::Data> {
-        Some(&self.clients.get(&key.0)?.get(key.1)?.state)
-    }
-
-    fn data_mut(&mut self, key: Key) -> Option<&mut client::Data> {
-        Some(&mut self.clients.get_mut(&key.0)?.get_mut(key.1)?.state)
-    }
-
-    fn set(&mut self, key: Key, data: client::Data) {
-        if let Some(d) = self.data_mut(key) {
-            *d = data;
-        }
-    }
-
-    fn objects(&self, caps: Caps) -> impl Iterator<Item = (ClientId, &wire::Object<client::Data>)> {
-        let clients = self.clients.iter().filter(move |c| c.1.caps & caps == caps);
-        clients.flat_map(|(&c, client)| client.objects().map(move |o| (c, o)))
-    }
-
-    fn each_object(&mut self, caps: Caps, mut f: impl FnMut(ClientId, &mut Out, &mut wire::Object<client::Data>)) {
-        for (&c, client) in self.clients.iter_mut().filter(|c| c.1.caps & caps == caps) {
-            client.each_mut(|out, o| f(c, out, o));
-        }
-    }
-
     fn client(&mut self, c: ClientId) -> &mut client::Client {
         self.clients.get_mut(&c).expect("dispatching client exists")
     }
@@ -496,11 +489,26 @@ impl wire::Server for State {
     }
 }
 
+macro_rules! ignore_requests {
+    ($($interface:ident),* $(,)?) => {
+        $(impl wire::$interface::Handler for State {})*
+    };
+}
+
+ignore_requests! {
+    wl_callback, wl_keyboard, wl_touch, wl_output, zxdg_output_v1, wp_presentation_feedback, wp_fractional_scale_v1,
+    wp_linux_drm_syncobj_timeline_v1, wp_cursor_shape_manager_v1, zwp_idle_inhibitor_v1,
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1, zwp_linux_dmabuf_feedback_v1, zwp_pointer_gestures_v1,
+    zwp_pointer_gesture_swipe_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gesture_hold_v1, xdg_dialog_v1,
+    xdg_system_bell_v1, ext_image_capture_source_v1, ext_foreign_toplevel_handle_v1, ext_idle_notification_v1,
+    ext_workspace_group_handle_v1, zwlr_output_head_v1, zwlr_output_mode_v1, zwp_keyboard_shortcuts_inhibitor_v1,
+}
+
 struct Socket {
     listener: UnixListener,
     name: String,
-    path: PathBuf,
-    _lock: File,
+    path: Option<PathBuf>,
+    _lock: Option<File>,
 }
 
 impl Socket {
@@ -516,7 +524,7 @@ impl Socket {
             let _ = fs::remove_file(&path);
             let listener = UnixListener::bind(&path)?;
             listener.set_nonblocking(true)?;
-            return Ok(Self { listener, name, path, _lock: lock });
+            return Ok(Self { listener, name, path: Some(path), _lock: Some(lock) });
         }
         Err(io::Error::other("no free wayland socket"))
     }
@@ -524,8 +532,10 @@ impl Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        let _ = fs::remove_file(self.path.with_extension("lock"));
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(path.with_extension("lock"));
+        }
     }
 }
 

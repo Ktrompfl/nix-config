@@ -24,6 +24,21 @@ pub struct Output {
     pub workspaces: Vec<usize>,
 }
 
+pub struct Theme {
+    pub background: Color,
+    pub border: Color,
+    pub border_focused: Color,
+    pub title: Color,
+    pub title_focused: Color,
+    pub title_text: Color,
+    pub title_text_focused: Color,
+    pub selection: Color,
+    pub font: Rc<str>,
+    pub border_width: i32,
+    pub title_height: i32,
+    pub show_titles: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dir {
     Left,
@@ -51,6 +66,7 @@ pub struct Arrangement {
     pub background: Color,
     pub decorations: Vec<Deco>,
     pub windows: Vec<Placed>,
+    pub overlay: Vec<Deco>,
     pub focus: Option<WindowId>,
     pub pointer: Option<Rect>,
     pub warps: u64,
@@ -174,6 +190,7 @@ pub mod key {
     pub const N: u32 = 0x6e;
     pub const P: u32 = 0x70;
     pub const R: u32 = 0x72;
+    pub const T: u32 = 0x74;
     pub const TAB: u32 = 0xff09;
     pub const LEFT: u32 = 0xff51;
     pub const UP: u32 = 0xff52;
@@ -193,12 +210,27 @@ pub mod key {
 
 type Action<W> = Box<dyn Fn(&mut W, &mut Cx)>;
 
-struct Binding<W> {
+pub struct Binding<W> {
     mods: Mods,
     keysym: u32,
     repeat: bool,
     locked: bool,
+    inhibitable: bool,
     action: Action<W>,
+}
+
+impl<W> Binding<W> {
+    pub fn inhibitable(&mut self) -> &mut Self {
+        self.inhibitable = true;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restrict {
+    None,
+    Inhibited,
+    Locked,
 }
 
 pub struct Bindings<W> {
@@ -213,33 +245,35 @@ impl<W> Default for Bindings<W> {
 }
 
 impl<W> Bindings<W> {
-    pub fn bind(&mut self, mods: Mods, keysym: u32, action: impl Fn(&mut W, &mut Cx) + 'static) {
-        self.keys.push(Binding { mods, keysym, repeat: false, locked: false, action: Box::new(action) });
+    fn push(&mut self, binding: (Mods, u32, bool, bool), action: Action<W>) -> &mut Binding<W> {
+        let (mods, keysym, repeat, locked) = binding;
+        self.keys.push(Binding { mods, keysym, repeat, locked, inhibitable: false, action });
+        self.keys.last_mut().unwrap()
     }
 
-    pub fn repeat(&mut self, mods: Mods, keysym: u32, action: impl Fn(&mut W, &mut Cx) + 'static) {
-        self.keys.push(Binding { mods, keysym, repeat: true, locked: false, action: Box::new(action) });
+    pub fn bind(&mut self, mods: Mods, keysym: u32, action: impl Fn(&mut W, &mut Cx) + 'static) -> &mut Binding<W> {
+        self.push((mods, keysym, false, false), Box::new(action))
     }
 
-    pub fn always(&mut self, mods: Mods, keysym: u32, action: impl Fn(&mut W, &mut Cx) + 'static) {
-        self.keys.push(Binding { mods, keysym, repeat: false, locked: true, action: Box::new(action) });
+    pub fn repeat(&mut self, mods: Mods, keysym: u32, action: impl Fn(&mut W, &mut Cx) + 'static) -> &mut Binding<W> {
+        self.push((mods, keysym, true, false), Box::new(action))
+    }
+
+    pub fn always(&mut self, mods: Mods, keysym: u32, action: impl Fn(&mut W, &mut Cx) + 'static) -> &mut Binding<W> {
+        self.push((mods, keysym, false, true), Box::new(action))
     }
 
     pub fn mode(&mut self, name: &'static str) -> &mut Bindings<W> {
-        let index = match self.modes.iter().position(|m| m.0 == name) {
-            Some(index) => index,
-            None => {
-                self.modes.push((name, Bindings::default()));
-                self.modes.len() - 1
-            }
-        };
-        &mut self.modes[index].1
+        if !self.modes.iter().any(|m| m.0 == name) {
+            self.modes.push((name, Bindings::default()));
+        }
+        &mut self.modes.iter_mut().find(|m| m.0 == name).unwrap().1
     }
 }
 
 pub trait Policy {
     fn wm(&mut self) -> &mut dyn WindowManager;
-    fn key(&mut self, mods: Mods, keysym: u32, locked: bool, cx: &mut Cx) -> Option<bool>;
+    fn key(&mut self, mods: Mods, keysym: u32, restrict: Restrict, cx: &mut Cx) -> Option<bool>;
 }
 
 pub struct Shell<W> {
@@ -259,12 +293,14 @@ impl<W: WindowManager> Policy for Shell<W> {
         &mut self.wm
     }
 
-    fn key(&mut self, mods: Mods, keysym: u32, locked: bool, cx: &mut Cx) -> Option<bool> {
+    fn key(&mut self, mods: Mods, keysym: u32, restrict: Restrict, cx: &mut Cx) -> Option<bool> {
         let mods = mods & (SHIFT | CTRL | ALT | LOGO);
         let mode = self.mode.and_then(|name| self.bindings.modes.iter().find(|m| m.0 == name)).map(|m| &m.1);
         let binding = match mode {
-            Some(mode) => find(mode, mods, keysym, locked).or_else(|| find(&self.bindings, mods, keysym, true)),
-            None => find(&self.bindings, mods, keysym, locked),
+            Some(mode) => {
+                find(mode, mods, keysym, restrict, false).or_else(|| find(&self.bindings, mods, keysym, restrict, true))
+            }
+            None => find(&self.bindings, mods, keysym, restrict, false),
         }?;
         (binding.action)(&mut self.wm, cx);
         if let Some(mode) = cx.mode.take() {
@@ -274,8 +310,16 @@ impl<W: WindowManager> Policy for Shell<W> {
     }
 }
 
-fn find<W>(b: &Bindings<W>, mods: Mods, keysym: u32, locked: bool) -> Option<&Binding<W>> {
-    b.keys.iter().find(|b| (b.mods, b.keysym) == (mods, keysym) && (b.locked || !locked))
+fn find<W>(b: &Bindings<W>, mods: Mods, keysym: u32, restrict: Restrict, always: bool) -> Option<&Binding<W>> {
+    let allowed = |b: &Binding<W>| {
+        (b.locked || !always)
+            && match restrict {
+                Restrict::None => true,
+                Restrict::Inhibited => !b.inhibitable,
+                Restrict::Locked => b.locked,
+            }
+    };
+    b.keys.iter().find(|b| (b.mods, b.keysym) == (mods, keysym) && allowed(b))
 }
 
 pub fn split(r: Rect, weights: &[f64], i: usize, horizontal: bool) -> Rect {
@@ -302,46 +346,11 @@ pub fn neighbor<T>(from: Rect, dir: Dir, candidates: impl IntoIterator<Item = (T
     candidates.into_iter().filter_map(|(w, r)| Some((distance(r)?, w))).min_by_key(|c| c.0).map(|(_, w)| w)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Nothing;
-
-    impl WindowManager for Nothing {
-        fn outputs_changed(&mut self, _: &[Output]) {}
-        fn window_added(&mut self, _: WindowId, _: &WindowInfo) {}
-        fn window_removed(&mut self, _: WindowId) {}
-        fn focus(&mut self, _: WindowId, _: Cause) {}
-        fn arrange(&self, _: &mut Arrangement) {}
-    }
-
-    #[test]
-    fn only_always_bindings_fire_while_locked() {
-        let mut b = Bindings::default();
-        b.bind(0, key::DELETE, |_, cx| cx.quit());
-        b.always(0, key::PAGE_UP, |_, cx| cx.step_vt(-1));
-        let mut shell = Shell::new(Nothing, b);
-        let mut cx = Cx::default();
-        assert_eq!(shell.key(0, key::DELETE, true, &mut cx), None);
-        assert_eq!(shell.key(0, key::PAGE_UP, true, &mut cx), Some(false));
-        assert_eq!(shell.key(0, key::DELETE, false, &mut cx), Some(false));
-        assert!(matches!(cx.requests[..], [Request::StepVt(-1), Request::Quit]));
-    }
-
-    #[test]
-    fn always_bindings_fire_in_modes() {
-        let mut b = Bindings::default();
-        b.always(CTRL, key::FN[0], |_, cx| cx.switch_vt(1));
-        b.bind(0, key::DELETE, |_, cx| cx.quit());
-        b.bind(0, key::R, |_, cx| cx.enter_mode("resize"));
-        b.mode("resize").bind(0, key::ESC, |_, cx| cx.exit_mode());
-        let mut shell = Shell::new(Nothing, b);
-        let mut cx = Cx::default();
-        shell.key(0, key::R, false, &mut cx);
-        assert_eq!(shell.key(0, key::DELETE, false, &mut cx), None);
-        assert_eq!(shell.key(CTRL, key::FN[0], true, &mut cx), Some(false));
-        assert_eq!(shell.key(0, key::ESC, true, &mut cx), None);
-        assert!(matches!(cx.requests[..], [Request::SwitchVt(1)]));
-    }
+pub fn edges(r: Rect, width: i32) -> [Rect; 4] {
+    [
+        Rect { h: width, ..r },
+        Rect { y: r.bottom() - width, h: width, ..r },
+        Rect { w: width, ..r },
+        Rect { x: r.right() - width, w: width, ..r },
+    ]
 }

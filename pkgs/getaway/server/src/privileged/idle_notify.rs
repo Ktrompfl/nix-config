@@ -1,4 +1,5 @@
-use crate::{State, caps, client::Data};
+use crate::State;
+use crate::scene::{self, Item};
 use std::time::{Duration, Instant};
 use wire::*;
 
@@ -24,22 +25,12 @@ fn notification(st: &mut State, cx: Cx, obj: Obj, timeout: u32, input_only: bool
     let timeout = Duration::from_millis(timeout.into());
     let (start, inhibited) = (Instant::now(), inhibited(st));
     let n = Notification { timeout, input_only, idled: false, start, inhibited };
-    st.set((cx.client, obj.id), Data::Notification(n));
-}
-
-impl ext_idle_notification_v1::Handler for State {}
-
-fn notifications(st: &mut State, mut f: impl FnMut(&mut Out, Obj, &mut Notification)) {
-    st.each_object(caps::IDLE_NOTIFY, |_, out, o| {
-        if let Data::Notification(n) = &mut o.state {
-            f(out, o.obj, n);
-        }
-    });
+    st.set((cx.client, obj.id), n);
 }
 
 pub fn activity(st: &mut State) {
     st.last_input = Instant::now();
-    notifications(st, |out, obj, n| {
+    st.each(|out, obj, n: &mut Notification| {
         if std::mem::take(&mut n.idled) {
             ext_idle_notification_v1::resumed(out, obj);
         }
@@ -47,7 +38,21 @@ pub fn activity(st: &mut State) {
 }
 
 fn inhibited(st: &State) -> bool {
-    st.surfaces.values().any(|s| s.inhibitors > 0 && !s.outputs.is_empty())
+    let mut inhibitors = st.surfaces.iter().filter(|(_, s)| s.inhibitors > 0 && !s.outputs.is_empty()).peekable();
+    if inhibitors.peek().is_none() {
+        return false;
+    }
+    let items = scene::build(st);
+    let covers = |item: &Item, r: wm::Rect| {
+        let Item::Surface { key, clip, .. } = *item else { return false };
+        let shown = scene::surface_rect(st, key).is_some_and(|o| o.intersect(clip).intersect(r) == r);
+        shown && st.surfaces.get(&key).is_some_and(|s| s.alpha == 1.0 && s.buffer.as_ref().is_some_and(|b| b.opaque()))
+    };
+    inhibitors.any(|(&k, _)| {
+        let (root, rect) = (scene::root(st, k), scene::visible_rect(st, k).unwrap_or_default());
+        let at = items.iter().position(|i| matches!(i, Item::Surface { key, .. } if *key == root));
+        at.is_none_or(|i| !items[i + 1..].iter().any(|item| covers(item, rect)))
+    })
 }
 
 fn due(n: &Notification, inhibited: bool, last_input: Instant) -> Option<Instant> {
@@ -56,16 +61,12 @@ fn due(n: &Notification, inhibited: bool, last_input: Instant) -> Option<Instant
 
 pub fn deadline(st: &State) -> Option<Instant> {
     let inhibited = inhibited(st);
-    let notifications = st.objects(caps::IDLE_NOTIFY);
-    notifications
-        .filter_map(|(_, o)| if let Data::Notification(n) = &o.state { Some(n) } else { None })
-        .filter_map(|n| due(n, inhibited, st.last_input))
-        .min()
+    st.states::<Notification>().filter_map(|(.., n)| due(n, inhibited, st.last_input)).min()
 }
 
 pub fn check(st: &mut State) {
     let (now, inhibited, last_input) = (Instant::now(), inhibited(st), st.last_input);
-    notifications(st, |out, obj, n| {
+    st.each(|out, obj, n: &mut Notification| {
         if std::mem::replace(&mut n.inhibited, inhibited) && !inhibited && !n.input_only {
             n.start = now;
         }

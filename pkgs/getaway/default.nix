@@ -61,11 +61,11 @@ let
       ./getaway
       ./gfx
       ./kms
-      ./nested
       ./server
+      ./tests
       ./wire
       ./wm
-      ./wm-tree
+      ./wm-tiles
     ];
   };
 

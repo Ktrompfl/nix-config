@@ -1,5 +1,4 @@
-mod config;
-
+use getaway::config;
 use wm::{Bindings, Shell};
 
 fn main() {
@@ -10,7 +9,7 @@ fn main() {
         _ => {
             let mut bindings = Bindings::default();
             config::bindings(&mut bindings);
-            let shell = Shell::new(config::Wm::new(config::theme()), bindings);
+            let shell = Shell::new(config::wm(config::theme()), bindings);
             server::run(Box::new(shell), config::server(), &args)
         }
     };

@@ -22,6 +22,7 @@ pub struct OutputInfo {
     pub preferred: Option<Mode>,
     pub mode: Mode,
     pub scale: f64,
+    pub physical: (i32, i32),
 }
 
 impl OutputInfo {

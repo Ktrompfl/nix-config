@@ -8,44 +8,9 @@ use std::{cell::Cell, collections::HashMap, env, fs, rc::Rc};
 use wire::*;
 use wm::Rect;
 
-const SHAPES: [&str; 36] = [
-    "default",
-    "context-menu",
-    "help",
-    "pointer",
-    "progress",
-    "wait",
-    "cell",
-    "crosshair",
-    "text",
-    "vertical-text",
-    "alias",
-    "copy",
-    "move",
-    "no-drop",
-    "not-allowed",
-    "grab",
-    "grabbing",
-    "e-resize",
-    "n-resize",
-    "ne-resize",
-    "nw-resize",
-    "s-resize",
-    "se-resize",
-    "sw-resize",
-    "w-resize",
-    "ew-resize",
-    "ns-resize",
-    "nesw-resize",
-    "nwse-resize",
-    "col-resize",
-    "row-resize",
-    "all-scroll",
-    "zoom-in",
-    "zoom-out",
-    "dnd-ask",
-    "all-resize",
-];
+const SHAPES: &str = "default context-menu help pointer progress wait cell crosshair text vertical-text alias copy \
+    move no-drop not-allowed grab grabbing e-resize n-resize ne-resize nw-resize s-resize se-resize sw-resize w-resize \
+    ew-resize ns-resize nesw-resize nwse-resize col-resize row-resize all-scroll zoom-in zoom-out dnd-ask all-resize";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cursor {
@@ -88,7 +53,7 @@ impl Default for Theme {
 }
 
 impl Theme {
-    fn image(&mut self, name: &'static str, scale: f64) -> Option<Rc<CursorImage>> {
+    pub fn image(&mut self, name: &'static str, scale: f64) -> Option<Rc<CursorImage>> {
         let size = (f64::from(self.size) * scale).round() as u32;
         let theme = &self.name;
         self.cache
@@ -111,16 +76,14 @@ fn load(theme: &str, name: &str, size: u32) -> Option<Rc<CursorImage>> {
 impl wl_pointer::Handler for State {
     fn set_cursor(&mut self, cx: Cx, serial: u32, surface: Option<u32>, hotspot_x: i32, hotspot_y: i32) -> Res {
         let c = cx.client;
-        if self.seat.pointer_client() != Some(c) || serial != self.seat.enter_serial() {
+        if self.seat.pointer_client() != Some(c) || serial != self.seat.enter_serial {
             return Ok(());
         }
         self.cursor = match surface {
             None => Cursor::Hidden,
             Some(s) => {
                 let key = (c, s);
-                if !matches!(self.surfaces.get(&key).map(|s| &s.role), Some(Role::Cursor)) {
-                    surface::assign_role(self, key, Role::Cursor).map_err(|m| cx.error(0, m))?;
-                }
+                surface::assign_role(self, key, Role::Cursor).map_err(|m| cx.error(0, m))?;
                 Cursor::Surface { key, hotspot: (hotspot_x, hotspot_y) }
             }
         };
@@ -137,19 +100,13 @@ pub fn offset(st: &mut State, key: Key, (dx, dy): (i32, i32)) {
     }
 }
 
-impl wp_cursor_shape_manager_v1::Handler for State {
-    fn get_pointer(&mut self, _: Cx, _: Obj, _: u32) {}
-
-    fn get_tablet_tool_v2(&mut self, _: Cx, _: Obj, _: u32) {}
-}
-
 impl wp_cursor_shape_device_v1::Handler for State {
     fn set_shape(&mut self, cx: Cx, serial: u32, shape: u32) -> Res {
-        let count = if cx.obj.version >= 2 { SHAPES.len() } else { SHAPES.len() - 2 };
-        let Some(&name) = SHAPES[..count].get(shape.wrapping_sub(1) as usize) else {
+        let index = shape.wrapping_sub(1) as usize;
+        let Some(name) = SHAPES.split_whitespace().nth(index).filter(|_| cx.obj.version >= 2 || index < 34) else {
             return Err(cx.error(wp_cursor_shape_device_v1::error::INVALID_SHAPE, "invalid shape"));
         };
-        if self.seat.pointer_client() == Some(cx.client) && serial == self.seat.enter_serial() {
+        if self.seat.pointer_client() == Some(cx.client) && serial == self.seat.enter_serial {
             self.cursor = Cursor::Named(name);
             self.render_dirty = true;
         }
@@ -159,20 +116,22 @@ impl wp_cursor_shape_device_v1::Handler for State {
 
 pub fn item(st: &mut State, output: backend::OutputId) -> Option<Item> {
     let (x, y) = st.seat.pointer()?;
-    let (rect, scale) = crate::output::find(st, output).filter(|o| o.rect.contains(x, y)).map(|o| (o.rect, o.scale))?;
+    let o = crate::output::find(st, output)?;
+    let (rect, scale, size) = (o.rect, o.scale, o.frame().logical_size());
     match st.cursor {
         Cursor::Hidden => None,
         Cursor::Surface { key, hotspot } => {
             let origin = (x.round() as i32 - hotspot.0, y.round() as i32 - hotspot.1);
-            st.surfaces.get(&key)?.buffer.as_ref()?;
-            Some(Item::Surface { key, origin, clip: rect })
+            let s = st.surfaces.get(&key).filter(|s| s.buffer.is_some())?;
+            let image = Rect::new(origin.0, origin.1, s.size().0, s.size().1);
+            (!image.intersect(rect).is_empty()).then_some(Item::Surface { key, origin, clip: rect })
         }
         Cursor::Named(name) => {
             let image = st.cursor_theme.image(name, scale)?;
             let local = |v: f64, origin: i32| ((v - f64::from(origin)) * scale).round() as i32;
             let at = (local(x, rect.x) - image.hotspot.0, local(y, rect.y) - image.hotspot.1);
             let dst = Rect::new(at.0, at.1, image.pixels.width, image.pixels.height);
-            Some(Item::Image { image, dst })
+            (!dst.intersect(Rect::new(0, 0, size.0, size.1)).is_empty()).then_some(Item::Image { image, dst })
         }
     }
 }

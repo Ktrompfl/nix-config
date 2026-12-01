@@ -69,10 +69,7 @@ fn arrange(st: &mut State) {
     if next.focus != st.shell.target.focus && !st.popups.is_empty() {
         xdg::dismiss_popups(st);
     }
-    if next == st.shell.target {
-        return;
-    }
-    st.shell.changed = true;
+    st.shell.changed |= next != st.shell.target;
     st.shell.target = next;
 }
 
@@ -91,6 +88,7 @@ fn finish(st: &mut State) {
     st.shell.shown = st.shell.target.clone();
     st.shell.ghosts.clear();
     st.render_dirty = true;
+    xdg::reposition_reactive(st);
     match st.shell.shown.pointer.filter(|_| warp && !session_lock::locked(st)) {
         Some(r) => seat::warp_to_center(st, r),
         None => seat::rehover(st),
@@ -102,7 +100,7 @@ pub fn hold(st: &mut State, key: Key, pending: Pending) -> Option<Pending> {
     let (Role::Toplevel(t), Some(transaction)) = (&surface.role, &mut st.shell.transaction) else {
         return Some(pending);
     };
-    let (window, acked) = (t.window(), pending.state.configure.unwrap_or(surface.state.configure));
+    let (window, acked) = (t.window, pending.state.configure.unwrap_or(surface.state.configure));
     if transaction.waiting.get(&window).is_some_and(|&serial| acked.is_some_and(|a| configure::reached(a, serial))) {
         transaction.waiting.remove(&window);
     } else if surface.held.is_none() {
@@ -112,10 +110,6 @@ pub fn hold(st: &mut State, key: Key, pending: Pending) -> Option<Pending> {
     surface::merge(st, key.0, &mut held, pending);
     st.surfaces.get_mut(&key)?.held = Some(held);
     None
-}
-
-pub fn detached(st: &mut State, w: WindowId, buffer: Rc<Buffer>) {
-    xdg::withdraw(st, w, Some(buffer));
 }
 
 pub fn window_gone(st: &mut State, w: WindowId, buffer: Option<Rc<Buffer>>) {

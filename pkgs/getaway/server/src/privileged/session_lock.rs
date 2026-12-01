@@ -15,7 +15,7 @@ pub struct Lock {
 
 pub struct LockSurface {
     obj: Obj,
-    pub output: OutputId,
+    pub output: Option<OutputId>,
     configures: Configures<(i32, i32)>,
 }
 
@@ -79,8 +79,10 @@ impl ext_session_lock_v1::Handler for State {
         if !owns(self, cx).0 {
             return Ok(());
         }
-        let output = self.client(c).output(output).or_else(|| crate::output::focused(self)).unwrap_or_default();
-        if self.surfaces.values().any(|s| matches!(&s.role, Role::LockSurface(l) if l.output == output)) {
+        let output = self.client(c).output(output);
+        if output.is_some()
+            && self.surfaces.values().any(|s| matches!(&s.role, Role::LockSurface(l) if l.output == output))
+        {
             return Err(cx.error(DUPLICATE_OUTPUT, "output already has a lock surface"));
         }
         if self.surfaces.get(&(c, surface)).is_some_and(|s| s.buffer.is_some() || s.pending.attached().is_some()) {
@@ -127,7 +129,7 @@ impl ext_session_lock_surface_v1::Handler for State {
 
 pub fn check_commit(st: &State, key: Key, size: Option<(i32, i32)>) -> Res {
     use ext_session_lock_surface_v1::error::*;
-    let Some(Role::LockSurface(s)) = st.surfaces.get(&key).map(|s| &s.role) else { return Ok(()) };
+    let Some(Role::LockSurface(s)) = st.role(key) else { return Ok(()) };
     let Some(acked) = s.configures.acked() else {
         return Err(Error::new(s.obj.id, COMMIT_BEFORE_FIRST_ACK, "commit before the first ack_configure"));
     };
@@ -139,7 +141,7 @@ pub fn check_commit(st: &State, key: Key, size: Option<(i32, i32)>) -> Res {
 }
 
 pub fn configure(st: &mut State, key: Key) {
-    let Some(output) = lock_surface(st, key).map(|l| l.output) else { return };
+    let Some(output) = lock_surface(st, key).and_then(|l| l.output) else { return };
     let Some(area) = crate::output::find(st, output).filter(|o| o.in_layout()).map(|o| o.rect) else { return };
     let serial = st.next_serial();
     let Some(s) = lock_surface(st, key) else { return };
@@ -152,9 +154,18 @@ pub fn locked(st: &State) -> bool {
     st.lock.is_some()
 }
 
+pub fn hides(st: &State, key: Key) -> bool {
+    let lock = |k| matches!(st.role(k), Some(Role::LockSurface(_)));
+    locked(st) && st.surfaces.get(&key).is_some_and(|s| !s.outputs.is_empty()) && !lock(crate::scene::root(st, key))
+}
+
+pub fn announcing(st: &State) -> bool {
+    st.lock.as_ref().is_some_and(|l| !l.announced)
+}
+
 fn mapped(st: &State) -> impl Iterator<Item = (Key, OutputId)> + '_ {
     st.surfaces.iter().filter(|s| s.1.buffer.is_some()).filter_map(|(&k, s)| match &s.role {
-        Role::LockSurface(l) => Some((k, l.output)),
+        Role::LockSurface(l) => Some((k, l.output?)),
         _ => None,
     })
 }
@@ -186,10 +197,6 @@ pub fn update(st: &mut State) {
         seat::update_focus(st);
         seat::rehover(st);
     }
-}
-
-pub fn presented(st: &mut State) {
-    update(st);
 }
 
 pub fn lock_gone(st: &mut State, c: ClientId, obj: Obj) {

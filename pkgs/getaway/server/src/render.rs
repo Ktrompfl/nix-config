@@ -1,20 +1,20 @@
 use crate::{
     Key, State,
-    backend::Backend,
-    base, client, cursor,
-    output::{self, Damage},
-    privileged::{capture, session_lock},
+    backend::{Cursor, Frame, Result, Shown, Target},
+    base, client, cursor, output,
+    privileged::{
+        capture::{self, Source},
+        session_lock,
+    },
     scene::{self, Item},
     surface::{self, Role},
 };
 use backend::OutputId;
-use gfx::{Destination, Op, Renderer, TexId};
+use gfx::{Destination, Dmabuf, Op, Renderer, TexId};
 use std::{
-    collections::HashMap,
-    error,
-    os::fd::{AsFd, OwnedFd},
+    collections::{HashMap, HashSet, hash_map::Entry},
+    os::fd::AsFd,
     rc::Rc,
-    slice,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Instant,
 };
@@ -25,44 +25,37 @@ pub fn render(st: &mut State) {
     for &(serial, texture) in &dead {
         texture.into_iter().chain(st.capture_targets.remove(&serial)).for_each(|t| st.renderer.free(t));
     }
-    if let Backend::Kms(kms) = &mut st.backend {
-        kms.forget_clients(dead.into_iter().map(|d| d.0));
-    }
+    st.backend.forget(&dead.iter().map(|d| d.0).collect::<Vec<_>>());
     gpu_done(st);
     capture::window_frames(st);
+    capture::cursors(st);
     if std::mem::take(&mut st.render_dirty) {
         st.outputs.iter_mut().for_each(|o| o.dirty = true);
     }
     let now = Instant::now();
-    let due: Vec<OutputId> = st
-        .outputs
-        .iter()
-        .filter(|o| o.enabled && !o.off && o.dirty && st.backend.ready(o.id))
-        .filter(|o| o.render_at(tearing(st, o.id)).is_none_or(|t| t <= now))
-        .map(|o| o.id)
-        .collect();
-    let dark: Vec<OutputId> = st
-        .outputs
-        .iter()
-        .filter(|o| o.enabled && o.off && o.mirror.is_none() && capture::wants(st, o.id))
-        .map(|o| o.id)
-        .collect();
-    if !dark.is_empty() {
-        let (items, icon) = (scene::build(st), crate::dnd::icon(st));
-        dark.into_iter().for_each(|id| capture_dark(st, id, &items, icon.as_ref()));
+    let due: Vec<OutputId> = schedule(st).filter(|o| o.1.is_none_or(|t| t <= now)).map(|o| o.0).collect();
+    let dark = |o: &&output::Output| o.enabled && o.off && o.mirror.is_none() && capture::pending_on(st, o.id);
+    let dark: Vec<OutputId> = st.outputs.iter().filter(dark).map(|o| o.id).collect();
+    if due.is_empty() && dark.is_empty() {
+        return;
+    }
+    let mut items = scene::build(st);
+    items.extend(crate::dnd::icon(st));
+    for id in dark {
+        if let Some(ops) = ops(st, Source::Output(id), &items) {
+            capture::frames(st, Source::Output(id), &ops);
+        }
     }
     if due.is_empty() {
         return;
     }
     evict_texts(st);
-    let items = scene::build(st);
-    let icon = crate::dnd::icon(st);
-    let presented: Vec<OutputId> =
-        due.into_iter().filter(|&output| render_output(st, output, &items, icon.as_ref())).collect();
+    let presented: Vec<OutputId> = due.into_iter().filter(|&output| render_output(st, output, &items)).collect();
     let Some(&fallback) = presented.first() else { return };
     st.profile.all_latched();
     let mut discarded = vec![];
-    for (key, surface) in &mut st.surfaces {
+    let hidden: HashSet<Key> = st.surfaces.keys().copied().filter(|&k| session_lock::hides(st, k)).collect();
+    for (key, surface) in st.surfaces.iter_mut().filter(|(k, _)| !hidden.contains(k)) {
         let shown = surface.outputs.iter().copied().find(|o| presented.contains(o));
         let Some(output) = shown.or(surface.outputs.is_empty().then_some(fallback)) else { continue };
         st.presented.extend(surface.callbacks.drain(..).map(|id| ((key.0, id), output)));
@@ -74,7 +67,7 @@ pub fn render(st: &mut State) {
     for (c, feedbacks) in discarded {
         surface::discard(st, c, feedbacks);
     }
-    session_lock::presented(st);
+    session_lock::update(st);
     disconnect_faulted(st);
 }
 
@@ -89,134 +82,59 @@ fn gpu_done(st: &mut State) {
     surface::release_retired(st);
 }
 
-fn capture_dark(st: &mut State, id: OutputId, scene: &[Item], icon: Option<&Item>) {
-    let Some(o) = output::find(st, id) else { return };
-    let (size, view) = (o.frame().logical_size(), (o.rect, o.scale));
-    let mut ops = Ops::new(Rect::new(0, 0, size.0, size.1));
-    push_items(st, scene, view, &mut ops);
-    push_items(st, icon.map(slice::from_ref).unwrap_or_default(), view, &mut ops);
-    let split = ops.ops.len();
-    let cursor = cursor::item(st, id);
-    push_items(st, cursor.as_slice(), view, &mut ops);
-    let (scene_ops, pointer) = ops.ops.split_at(split);
-    capture::output_frames(st, id, size, (scene_ops, pointer), false, false);
-}
-
-fn render_output(st: &mut State, id: OutputId, scene: &[Item], icon: Option<&Item>) -> bool {
+fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
     let start = Instant::now();
     let Some(output) = output::find(st, id) else { return false };
-    let (frame, origin, scale, mirror, cursor_shown) =
-        (output.frame(), output.rect, output.scale, output.mirror, output.cursor_shown);
-    let size = frame.logical_size();
-    let plane_cursor = match &st.backend {
-        Backend::Kms(kms) if mirror.is_none() => kms.cursor_size(id).and_then(|size| cursor_image(st, id, size)),
-        _ => None,
-    };
+    let (frame, mirror, cursor_shown) = (output.frame(), output.mirror, output.cursor_shown);
+    let plane_cursor =
+        st.backend.cursor_size(id).filter(|_| mirror.is_none()).and_then(|size| cursor_image(st, id, size));
     let cursor_state = plane_cursor.as_ref().map(|c| (c.0, c.2));
-    let cursor_changed = cursor_shown != cursor_state;
-    let mut ops = Ops::new(Rect::new(0, 0, size.0, size.1));
-    match mirror {
-        Some(source) => mirror_ops(st, id, source, scene, icon, &mut ops),
-        None => {
-            push_items(st, scene, (origin, scale), &mut ops);
-            push_items(st, icon.map(slice::from_ref).unwrap_or_default(), (origin, scale), &mut ops);
-        }
-    }
-    let split = ops.ops.len();
-    if mirror.is_none() {
-        let cursor = cursor::item(st, id);
-        push_items(st, cursor.as_slice(), (origin, scale), &mut ops);
-    }
-    let shown = if plane_cursor.is_some() { split } else { ops.ops.len() };
+    let Some(ops) = ops(st, Source::Output(id), scene) else { return false };
+    let shown = ops.len(plane_cursor.is_none());
     let changed = output::find_mut(st, id).map_or(Rect::default(), |o| o.damage.update(&ops.contents[..shown]));
-    let (scene_ops, pointer) = ops.ops.split_at(split);
-    capture::output_frames(st, id, size, (scene_ops, pointer), !changed.is_empty(), cursor_changed);
-    if changed.is_empty() && !waiting(st, id) && !cursor_changed && !st.backend.needs_commit(id) {
-        if let Some(o) = output::find_mut(st, id) {
-            o.dirty = false;
-        }
+    capture::frames(st, Source::Output(id), &ops);
+    if changed.is_empty() && !waiting(st, id) && cursor_shown == cursor_state && !st.backend.needs_commit(id) {
+        output::find_mut(st, id).into_iter().for_each(|o| o.dirty = false);
         return false;
     }
     let candidate = scanout_candidate(&ops, shown, frame);
-    let keep = changed.is_empty();
     let ops = &ops.ops[..shown];
-    let tearing = tearing(st, id);
+    let cursor = plane_cursor.as_ref().map(|(key, pixels, position)| Cursor {
+        key: *key,
+        pixels: &pixels.data,
+        size: (pixels.width, pixels.height),
+        position: *position,
+    });
+    let scanout = candidate.as_ref().and_then(|b| Some((b.serial, b.dmabuf()?)));
+    let frame_info = Frame { scanout, keep: changed.is_empty(), cursor, tearing: tearing(st, id) };
     let submitted = st.renderer.submitted();
-    let damage = &mut st.outputs.iter_mut().find(|o| o.id == id).expect("rendered output exists").damage;
-    let presented = match &mut st.backend {
-        Backend::Nested(nested) => {
-            let (renderer, targets) = (&mut st.renderer, &mut st.scanout_targets);
-            let mut result = Ok(());
-            let presented = nested.present(id, |target| {
-                result = match target {
-                    nested::Target::Memory(pixels) => {
-                        renderer.render(ops, frame, Destination::Memory(pixels), None).map(drop)
-                    }
-                    nested::Target::Dmabuf(serial, dmabuf) => {
-                        let fence = render_into(renderer, targets, (serial, dmabuf), (frame, ops, damage));
-                        fence.map(|fence| fence.into_iter().for_each(|f| gfx::attach_fence(dmabuf, f.as_fd())))
-                    }
-                }
-            });
-            let live = nested.serials();
-            damage.forget(&live);
-            free_dead(renderer, targets, &live);
-            result.and(presented).map(|p| if p { Shown::Composited } else { Shown::Nothing })
-        }
-        Backend::Kms(kms) => 'kms: {
-            let cursor = plane_cursor.as_ref().map(|(key, pixels, position)| kms::CursorImage {
-                key: *key,
-                pixels: &pixels.data,
-                size: (pixels.width, pixels.height),
-                position: *position,
-            });
-            if let Some(buffer) = &candidate
-                && let Some(dmabuf) = buffer.dmabuf().filter(|d| kms.can_scanout(id, buffer.serial, d))
-            {
-                match kms.present(id, kms::Primary::Client(buffer.serial, dmabuf), cursor, tearing) {
-                    Ok(()) => break 'kms Ok(Shown::Scanout),
-                    Err(e) => log::debug!("direct scanout refused, compositing: {e}"),
-                }
-            }
-            if keep && kms.has_front(id) {
-                break 'kms kms.present(id, kms::Primary::Keep, cursor, tearing).map(|()| Shown::Kept);
-            }
-            let Some((slot, scanout)) = kms.next_buffer(id) else { break 'kms Ok(Shown::Nothing) };
-            let target = (scanout.serial, &scanout.dmabuf);
-            match render_into(&mut st.renderer, &mut st.scanout_targets, target, (frame, ops, damage)) {
-                Ok(fence) => {
-                    kms.present(id, kms::Primary::Slot(slot, fence), cursor, tearing).map(|()| Shown::Composited)
-                }
-                Err(e) => Err(e),
-            }
+    let o = st.outputs.iter_mut().find(|o| o.id == id).expect("rendered output exists");
+    let (renderer, targets, damage) = (&mut st.renderer, &mut st.scanout_targets, &mut o.damage);
+    let mut compose = |target: Target| match target {
+        Target::Memory(pixels) => renderer.render(ops, frame, Destination::Memory(pixels), None).map(|_| None),
+        Target::Dmabuf(serial, dmabuf) => {
+            let target = self::target(renderer, targets, serial, dmabuf)?;
+            let fence = renderer.render(ops, frame, Destination::Texture(target), damage.region(serial))?;
+            damage.drawn(serial);
+            Ok(fence)
         }
     };
+    let presented = st.backend.show(id, frame_info, &mut compose);
     let rendered = Some(st.renderer.submitted()).filter(|&s| s > submitted);
+    o.retry = None;
     match presented {
+        Ok(Shown::Nothing) => false,
         Ok(shown) => {
-            let presented = shown != Shown::Nothing;
-            if presented {
-                let name = st.outputs.iter().find(|o| o.id == id).map_or("", |o| o.info.name.as_str());
-                st.profile.rendered(id, name, start, shown == Shown::Scanout);
-            }
-            if let Some(o) = output::find_mut(st, id) {
-                o.dirty &= !presented;
-                o.retry = None;
-                if presented {
-                    o.cursor_shown = cursor_state;
-                    o.render_cost = (o.render_cost * 7 + start.elapsed() + o.gpu_cost) / 8;
-                }
-                if let Some(seq) = rendered.filter(|_| presented) {
-                    o.gpu_frame = Some((seq, start));
-                }
-            }
-            presented
+            st.profile.rendered(id, &o.info.name, start, shown == Shown::Scanout);
+            o.dirty = false;
+            o.cursor_shown = cursor_state;
+            o.render_cost = (o.render_cost * 7 + start.elapsed() + o.gpu_cost) / 8;
+            o.gpu_frame = rendered.map(|seq| (seq, start)).or(o.gpu_frame);
+            true
         }
         Err(e) => {
             log::error!("cannot present on output {id}: {e}");
-            if let Some(o) = output::find_mut(st, id) {
-                o.retry = Some(Instant::now() + o.period());
-            }
+            o.retry = Some(Instant::now() + o.period());
             false
         }
     }
@@ -229,8 +147,9 @@ fn push_items(st: &mut State, items: &[Item], (origin, scale): (Rect, f64), ops:
             Item::Fill(rect, color) => ops.push(Op::Fill(local(rect), color), u64::from(color)),
             Item::Surface { key, origin: at, clip } => push_surface(st, key, at, local(clip), (origin, scale), ops),
             Item::Ghost { window, rect } => {
-                let Some(buffer) = st.shell.ghosts.get(&window) else { continue };
-                if let Some(tex) = buffer.texture(&mut st.renderer) {
+                if let Some(buffer) = st.shell.ghosts.get(&window)
+                    && let Some(tex) = buffer.texture(&mut st.renderer)
+                {
                     ops.texture(tex, buffer.size(), local(rect), (1 << 62) | buffer.serial);
                 }
             }
@@ -241,7 +160,8 @@ fn push_items(st: &mut State, items: &[Item], (origin, scale): (Rect, f64), ops:
             }
             Item::Text { rect, ref text, ref font, fg, bg } => {
                 let dst = local(rect);
-                if let Some(Text { texture, id, .. }) = text_texture(st, (text, font, fg, bg), dst, scale) {
+                let key = (text.clone(), font.clone(), fg, bg, dst.w, dst.h);
+                if let Some(Text { texture, id, .. }) = text_texture(st, key, scale) {
                     ops.texture(texture, (dst.w, dst.h), dst, id);
                 }
             }
@@ -249,47 +169,83 @@ fn push_items(st: &mut State, items: &[Item], (origin, scale): (Rect, f64), ops:
     }
 }
 
-fn source_ops(st: &mut State, source: OutputId, scene: &[Item], icon: Option<&Item>) -> Option<(Ops, (i32, i32))> {
-    let o = output::find(st, source)?;
-    let (view, (w, h)) = ((o.rect, o.scale), o.frame().logical_size());
-    let mut ops = Ops::new(Rect::new(0, 0, w, h));
-    push_items(st, scene, view, &mut ops);
-    push_items(st, icon.map(slice::from_ref).unwrap_or_default(), view, &mut ops);
-    let cursor = cursor::item(st, source);
-    push_items(st, cursor.as_slice(), view, &mut ops);
-    Some((ops, (w, h)))
+pub fn ops(st: &mut State, source: Source, scene: &[Item]) -> Option<Ops> {
+    match source {
+        Source::Output(id) => output_ops(st, id, scene),
+        Source::Window(window) => window_ops(st, *st.windows.get(&window)?),
+        Source::Cursor(_) => cursor_ops(st),
+        Source::Gone => None,
+    }
 }
 
-fn mirror_ops(st: &mut State, id: OutputId, source: OutputId, scene: &[Item], icon: Option<&Item>, ops: &mut Ops) {
-    let Some(o) = output::find(st, id) else { return };
-    let (target, frozen) = (o.frame().logical_size(), o.frozen.filter(|_| !session_lock::locked(st)));
-    ops.push(Op::Fill(Rect::new(0, 0, target.0, target.1), 0xff000000), 0);
-    let (shown, size) = match frozen {
-        Some((tex, (w, h), content)) => {
+fn output_ops(st: &mut State, id: OutputId, scene: &[Item]) -> Option<Ops> {
+    let o = output::find(st, id)?;
+    let (view, (w, h), mirror, frozen) = ((o.rect, o.scale), o.frame().logical_size(), o.mirror, o.frozen);
+    let mut ops = Ops::new(Rect::new(0, 0, w, h));
+    if let Some(source) = mirror {
+        ops.push(Op::Fill(ops.bounds, 0xff000000), 0);
+        let frozen = frozen.filter(|_| !session_lock::locked(st)).map(|(tex, (w, h), content)| {
             let mut frozen = Ops::new(Rect::new(0, 0, w, h));
-            frozen.texture(tex, (w, h), Rect::new(0, 0, w, h), content);
-            (frozen, (w, h))
+            frozen.texture(tex, (w, h), frozen.bounds, content);
+            frozen
+        });
+        if let Some(shown) = frozen.or_else(|| output_ops(st, source, scene)) {
+            let (target, size) = (ops.bounds, shown.bounds);
+            let scale = (f64::from(target.w) / f64::from(size.w)).min(f64::from(target.h) / f64::from(size.h));
+            let fitted = size.scaled(scale);
+            let (dx, dy) = ((target.w - fitted.w) / 2, (target.h - fitted.h) / 2);
+            ops.extend(shown, |r| {
+                let r = r.scaled(scale);
+                Rect { x: r.x + dx, y: r.y + dy, ..r }
+            });
         }
-        None => match source_ops(st, source, scene, icon) {
-            Some(found) => found,
-            None => return,
-        },
-    };
-    let scale = (f64::from(target.0) / f64::from(size.0)).min(f64::from(target.1) / f64::from(size.1));
-    let fitted = Rect::new(0, 0, size.0, size.1).scaled(scale);
-    let (dx, dy) = ((target.0 - fitted.w) / 2, (target.1 - fitted.h) / 2);
-    let place = |r: Rect| {
-        let r = r.scaled(scale);
-        Rect { x: r.x + dx, y: r.y + dy, ..r }
-    };
-    for ((op, content), source) in shown.ops.into_iter().zip(shown.contents).zip(shown.sources) {
-        let op = match op {
-            Op::Fill(r, color) => Op::Fill(place(r), color),
-            Op::Texture { tex, source, transform, dst, clip, alpha } => {
-                Op::Texture { tex, source, transform, dst: place(dst), clip: place(clip), alpha }
-            }
-        };
-        ops.push_from(op, content.1, source);
+        return Some(ops);
+    }
+    push_items(st, scene, view, &mut ops);
+    ops.split = ops.ops.len();
+    let cursor = cursor::item(st, id);
+    push_items(st, cursor.as_slice(), view, &mut ops);
+    Some(ops)
+}
+
+fn window_ops(st: &mut State, key: Key) -> Option<Ops> {
+    let scale = st.surfaces.get(&key)?.preferred_scale;
+    let g = scene::geometry(st, key);
+    let size = g.scaled(scale);
+    let mut ops = Ops::new(Rect::new(0, 0, size.w, size.h));
+    push_surface(st, key, (-g.x, -g.y), ops.bounds, (Rect::default(), scale), &mut ops);
+    ops.split = ops.ops.len();
+    if let Some(((wx, wy), (px, py))) = scene::geometry_origin(st, key).zip(st.seat.pointer())
+        && let Some(pointer) = cursor_ops(st)
+    {
+        let at = |p: f64, w: i32, h: i32| ((p - f64::from(w)) * scale).round() as i32 - h;
+        let (dx, dy) = (at(px, wx, pointer.hotspot.0), at(py, wy, pointer.hotspot.1));
+        ops.extend(pointer, |r| Rect { x: r.x + dx, y: r.y + dy, ..r });
+    }
+    Some(ops)
+}
+
+fn cursor_ops(st: &mut State) -> Option<Ops> {
+    let (x, y) = st.seat.pointer()?;
+    let scale = output::at(st, x, y)?.scale;
+    match st.cursor {
+        cursor::Cursor::Hidden => None,
+        cursor::Cursor::Named(name) => {
+            let image = st.cursor_theme.image(name, scale)?;
+            let mut ops = Ops::new(Rect::new(0, 0, image.pixels.width, image.pixels.height));
+            ops.hotspot = image.hotspot;
+            push_items(st, &[Item::Image { image, dst: ops.bounds }], (Rect::default(), 1.0), &mut ops);
+            Some(ops)
+        }
+        cursor::Cursor::Surface { key, hotspot } => {
+            let s = st.surfaces.get(&key)?;
+            let size = Rect::new(0, 0, s.size().0, s.size().1).scaled(scale);
+            let mut ops = Ops::new(Rect::new(0, 0, size.w, size.h));
+            push_surface(st, key, (0, 0), ops.bounds, (Rect::default(), scale), &mut ops);
+            let hotspot = Rect::new(hotspot.0, hotspot.1, 0, 0).scaled(scale);
+            ops.hotspot = (hotspot.x, hotspot.y);
+            Some(ops)
+        }
     }
 }
 
@@ -303,7 +259,8 @@ pub fn freeze_mirrors(st: &mut State, freeze: bool) {
     }
     let scene = scene::build(st);
     for (id, source) in mirrors {
-        let captured = source_ops(st, source, &scene, None).and_then(|(ops, (w, h))| {
+        let captured = output_ops(st, source, &scene).and_then(|ops| {
+            let (w, h) = ops.size();
             let mut pixels = vec![0; (w * h) as usize];
             let frame = gfx::Frame { size: (w, h), transform: 0 };
             st.renderer.render(&ops.ops, frame, Destination::Memory(&mut pixels), None).ok()?;
@@ -317,19 +274,6 @@ pub fn freeze_mirrors(st: &mut State, freeze: bool) {
     st.render_dirty = true;
 }
 
-pub fn window_ops(st: &mut State, key: Key, scale: f64) -> Option<(Vec<Op>, (i32, i32))> {
-    let s = st.surfaces.get(&key)?;
-    let g = Some(s.geometry).filter(|g| !g.is_empty()).unwrap_or_else(|| {
-        let (w, h) = s.size();
-        Rect::new(0, 0, w, h)
-    });
-    let size = g.scaled(scale);
-    let bounds = Rect::new(0, 0, size.w, size.h);
-    let mut ops = Ops::new(bounds);
-    push_surface(st, key, (-g.x, -g.y), bounds, (Rect::default(), scale), &mut ops);
-    Some((ops.ops, (size.w, size.h)))
-}
-
 pub fn draw_into(st: &mut State, ops: &[Op], (w, h): (i32, i32), buffer: &crate::buffer::Buffer) -> bool {
     let frame = gfx::Frame { size: (w, h), transform: 0 };
     if let Some(shm) = buffer.shm() {
@@ -338,20 +282,10 @@ pub fn draw_into(st: &mut State, ops: &[Op], (w, h): (i32, i32), buffer: &crate:
         return rendered.is_ok() && shm.write_from(&pixels, w as usize, 0, 0);
     }
     let Some(dmabuf) = buffer.dmabuf() else { return false };
-    let target = match target(&mut st.renderer, &mut st.capture_targets, (buffer.serial, dmabuf)) {
-        Ok(target) => target,
-        Err(e) => {
-            log::warn!("cannot capture into dmabuf: {e}");
-            return false;
-        }
-    };
-    match st.renderer.render(ops, frame, Destination::Texture(target), None) {
-        Ok(fence) => {
-            fence.into_iter().for_each(|f| gfx::attach_fence(dmabuf, f.as_fd()));
-            true
-        }
-        Err(_) => false,
-    }
+    let target = target(&mut st.renderer, &mut st.capture_targets, buffer.serial, dmabuf);
+    let Ok(target) = target.inspect_err(|e| log::warn!("cannot capture into dmabuf: {e}")) else { return false };
+    let rendered = st.renderer.render(ops, frame, Destination::Texture(target), None);
+    rendered.map(|fence| fence.into_iter().for_each(|f| gfx::attach_fence(dmabuf, f.as_fd()))).is_ok()
 }
 
 pub fn content_id() -> u64 {
@@ -359,16 +293,41 @@ pub fn content_id() -> u64 {
     (1 << 63) | (NEXT.fetch_add(1, Relaxed) + 1)
 }
 
-struct Ops {
+pub struct Ops {
     bounds: Rect,
     ops: Vec<Op>,
     contents: Vec<(Rect, u64)>,
     sources: Vec<Option<Rc<crate::buffer::Buffer>>>,
+    split: usize,
+    pub hotspot: (i32, i32),
 }
 
 impl Ops {
     fn new(bounds: Rect) -> Self {
-        Self { bounds, ops: vec![], contents: vec![], sources: vec![] }
+        Self { bounds, ops: vec![], contents: vec![], sources: vec![], split: usize::MAX, hotspot: (0, 0) }
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.bounds.w, self.bounds.h)
+    }
+
+    fn len(&self, cursor: bool) -> usize {
+        if cursor { self.ops.len() } else { self.split.min(self.ops.len()) }
+    }
+
+    pub fn shown(&self, cursor: bool) -> (&[Op], &[(Rect, u64)]) {
+        let len = self.len(cursor);
+        (&self.ops[..len], &self.contents[..len])
+    }
+
+    fn extend(&mut self, other: Ops, place: impl Fn(Rect) -> Rect) {
+        for ((mut op, content), source) in other.ops.into_iter().zip(other.contents).zip(other.sources) {
+            match &mut op {
+                Op::Fill(rect, _) => *rect = place(*rect).intersect(self.bounds),
+                Op::Texture { dst, clip, .. } => (*dst, *clip) = (place(*dst), place(*clip).intersect(self.bounds)),
+            }
+            self.push_from(op, content.1, source);
+        }
     }
 
     fn push(&mut self, op: Op, content: u64) {
@@ -397,18 +356,12 @@ impl Ops {
 
 fn waiting(st: &State, output: OutputId) -> bool {
     let mirror = output::find(st, output).is_some_and(|o| o.mirror.is_some());
-    let on = |s: &crate::surface::Surface| !mirror && (s.outputs.is_empty() || s.outputs.contains(&output));
-    let mut surfaces = st.surfaces.values().filter(|s| on(s));
-    let barrier = st.surfaces.values().any(|s| s.barrier.iter().any(|b| b.0 == output));
-    capture::wants(st, output) || barrier || surfaces.any(|s| !s.callbacks.is_empty() || !s.feedbacks.is_empty())
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Shown {
-    Nothing,
-    Composited,
-    Scanout,
-    Kept,
+    let on = |s: &surface::Surface| !mirror && (s.outputs.is_empty() || s.outputs.contains(&output));
+    let pending = |s: &surface::Surface| !s.callbacks.is_empty() || !s.feedbacks.is_empty();
+    capture::wants(st, output)
+        || session_lock::announcing(st)
+        || st.surfaces.values().any(|s| s.barrier.iter().any(|b| b.0 == output))
+        || st.surfaces.iter().any(|(&k, s)| on(s) && pending(s) && !session_lock::hides(st, k))
 }
 
 fn scanout_candidate(ops: &Ops, len: usize, frame: gfx::Frame) -> Option<Rc<crate::buffer::Buffer>> {
@@ -440,7 +393,7 @@ fn cursor_image(st: &mut State, id: OutputId, (cw, ch): (i32, i32)) -> Option<(u
             if (physical(sw), physical(sh)) != (w, h) || !fits(w, h) {
                 return None;
             }
-            let content = content_key(key, s.commits);
+            let content = content_key(key, s.drawn);
             let pixels = match &st.cursor_cache {
                 Some((cached, pixels)) if *cached == content => pixels.clone(),
                 _ => {
@@ -458,39 +411,15 @@ fn cursor_image(st: &mut State, id: OutputId, (cw, ch): (i32, i32)) -> Option<(u
     }
 }
 
-fn render_into(
-    renderer: &mut Renderer,
-    targets: &mut HashMap<u64, TexId>,
-    (serial, dmabuf): (u64, &gfx::Dmabuf),
-    (frame, ops, damage): (gfx::Frame, &[Op], &mut Damage),
-) -> Result<Option<OwnedFd>, Box<dyn error::Error>> {
-    let target = target(renderer, targets, (serial, dmabuf))?;
-    let fence = renderer.render(ops, frame, Destination::Texture(target), damage.region(serial))?;
-    damage.drawn(serial);
-    Ok(fence)
+fn target(renderer: &mut Renderer, targets: &mut HashMap<u64, TexId>, serial: u64, dmabuf: &Dmabuf) -> Result<TexId> {
+    Ok(match targets.entry(serial) {
+        Entry::Occupied(e) => *e.get(),
+        Entry::Vacant(e) => *e.insert(renderer.import(dmabuf, true)?),
+    })
 }
 
-fn target(
-    renderer: &mut Renderer,
-    targets: &mut HashMap<u64, TexId>,
-    (serial, dmabuf): (u64, &gfx::Dmabuf),
-) -> Result<TexId, Box<dyn error::Error>> {
-    if let Some(&target) = targets.get(&serial) {
-        return Ok(target);
-    }
-    let target = renderer.import(dmabuf, true)?;
-    targets.insert(serial, target);
-    Ok(target)
-}
-
-fn free_dead(renderer: &mut Renderer, targets: &mut HashMap<u64, TexId>, live: &[u64]) {
-    for (_, texture) in targets.extract_if(|serial, _| !live.contains(serial)) {
-        renderer.free(texture);
-    }
-}
-
-pub fn content_key(key: Key, commits: u64) -> u64 {
-    (key.0 << 40) ^ (u64::from(key.1) << 20) ^ commits
+pub fn content_key(key: Key, drawn: u64) -> u64 {
+    (key.0 << 40) ^ (u64::from(key.1) << 20) ^ drawn
 }
 
 pub type TextKey = (Rc<str>, Rc<str>, u32, u32, i32, i32);
@@ -502,18 +431,13 @@ pub struct Text {
     used: bool,
 }
 
-fn text_texture(
-    st: &mut State,
-    (text, font, fg, bg): (&Rc<str>, &Rc<str>, u32, u32),
-    dst: Rect,
-    scale: f64,
-) -> Option<Text> {
-    let key = (text.clone(), font.clone(), fg, bg, dst.w, dst.h);
+fn text_texture(st: &mut State, key: TextKey, scale: f64) -> Option<Text> {
     if let Some(cached) = st.texts.get_mut(&key) {
         cached.used = true;
         return Some(*cached);
     }
-    let pixels = gfx::text(text, font, fg, bg, (dst.w, dst.h), scale)?;
+    let (text, font, fg, bg, w, h) = &key;
+    let pixels = gfx::text(text, font, *fg, *bg, (*w, *h), scale)?;
     let texture = st.renderer.upload(None, &pixels).inspect_err(|e| log::warn!("cannot upload text: {e}")).ok()?;
     let cached = Text { texture, id: content_id(), used: true };
     st.texts.insert(key, cached);
@@ -524,36 +448,28 @@ fn evict_texts(st: &mut State) {
     if st.texts.len() <= 256 {
         return;
     }
-    let renderer = &mut st.renderer;
-    st.texts.retain(|_, t| {
-        let used = std::mem::take(&mut t.used);
-        if !used {
-            renderer.free(t.texture);
-        }
-        used
-    });
+    for (_, text) in st.texts.extract_if(|_, t| !std::mem::take(&mut t.used)) {
+        st.renderer.free(text.texture);
+    }
 }
 
 fn push_surface(st: &mut State, key: Key, (x, y): (i32, i32), clip: Rect, view: (Rect, f64), ops: &mut Ops) {
     let Some(surface) = st.surfaces.get(&key) else { return };
     let ((w, h), source, transform, alpha) = (surface.size(), surface.source(), surface.transform, surface.alpha);
-    let content = content_key(key, surface.commits);
+    let content = content_key(key, surface.drawn);
     let (children, below) = (surface.children.clone(), surface.below.min(surface.children.len()));
     let buffer = surface.buffer.clone();
     let push_children = |st: &mut State, ops: &mut Ops, children: &[u32]| {
         for &child in children {
             let child = (key.0, child);
-            if let Some(&Role::Subsurface { x: cx, y: cy, .. }) = st.surfaces.get(&child).map(|s| &s.role) {
+            if let Some(&Role::Subsurface { x: cx, y: cy, .. }) = st.role(child) {
                 push_surface(st, child, (x + cx, y + cy), clip, view, ops);
             }
         }
     };
     push_children(st, ops, &children[..below]);
-    let texture = buffer.as_ref().and_then(|buffer| buffer.texture(&mut st.renderer));
-    let (origin, scale) = view;
-    if let Some(tex) = texture {
-        let f = |v: i32| (f64::from(v) * scale).round() as i32;
-        let dst = Rect::new(f(x - origin.x), f(y - origin.y), f(w), f(h));
+    if let Some(tex) = buffer.as_ref().and_then(|buffer| buffer.texture(&mut st.renderer)) {
+        let dst = Rect::new(x - view.0.x, y - view.0.y, w, h).scaled(view.1);
         ops.push_from(Op::Texture { tex, source, transform, dst, clip, alpha }, content, buffer);
     }
     push_children(st, ops, &children[below..]);
@@ -568,18 +484,18 @@ fn disconnect_faulted(st: &mut State) {
 }
 
 pub fn deadline(st: &State) -> Option<Instant> {
+    schedule(st).filter_map(|o| o.1).min()
+}
+
+fn schedule(st: &State) -> impl Iterator<Item = (OutputId, Option<Instant>)> {
     let dirty = st.outputs.iter().filter(|o| o.enabled && !o.off && o.dirty && st.backend.ready(o.id));
-    dirty.filter_map(|o| o.render_at(tearing(st, o.id))).min()
+    dirty.map(|o| (o.id, o.render_at(tearing(st, o.id))))
 }
 
 fn tearing(st: &State, output: OutputId) -> bool {
     let Some(rect) = output::find(st, output).map(|o| o.rect) else { return false };
-    st.shell
-        .shown
-        .windows
-        .iter()
-        .filter(|p| p.fullscreen && p.rect.intersect(rect) == p.rect)
-        .any(|p| st.windows.get(&p.window).and_then(|k| st.surfaces.get(k)).is_some_and(|s| s.tearing))
+    let tears = |w| st.windows.get(w).and_then(|k| st.surfaces.get(k)).is_some_and(|s| s.tearing);
+    st.shell.shown.windows.iter().any(|p| p.fullscreen && p.rect.intersect(rect) == p.rect && tears(&p.window))
 }
 
 pub fn frame_done(st: &mut State, output: OutputId, flip: Option<backend::Flip>) {
@@ -595,23 +511,15 @@ pub fn frame_done(st: &mut State, output: OutputId, flip: Option<backend::Flip>)
         o.next_vblank = Some(flipped + o.period());
     }
     let msc = flip.map_or(o.frames, |f| f.sequence);
-    let (refresh, vrr) = (o.info.mode.refresh, o.vrr);
-    let refresh = if refresh == 0 { 0 } else { (1_000_000_000_000 / u64::from(refresh)) as u32 };
+    let (refresh, vrr) = (1_000_000_000_000u64.checked_div(o.info.mode.refresh.into()).unwrap_or(0) as u32, o.vrr);
     let pacing = match (refresh, vrr) {
         (0, _) => 0,
         (_, true) => kind::VARIABLE_RATE,
         (_, false) => kind::FIXED_RATE,
     };
-    let hardware = match flip {
-        Some(_) if tearing(st, output) => kind::HW_CLOCK | kind::HW_COMPLETION,
-        Some(_) => kind::VSYNC | kind::HW_CLOCK | kind::HW_COMPLETION,
-        None => 0,
-    };
-    let time = st.time();
-    let done: Vec<_> = st.presented.extract_if(.., |p| p.1 == output).collect();
-    for ((c, callback), _) in done {
-        base::callback_done(st, c, callback, time);
-    }
+    let vsync = if tearing(st, output) { 0 } else { kind::VSYNC };
+    let hardware = flip.map_or(0, |_| vsync | kind::HW_CLOCK | kind::HW_COMPLETION);
+    callbacks_done(st, output);
     let presented = flip.map_or(now, |f| f.time);
     let (sec, nsec) = (presented.as_secs(), presented.subsec_nanos());
     for ((c, id), _) in st.presented_feedback.extract_if(.., |p| p.1 == output) {
@@ -621,9 +529,17 @@ pub fn frame_done(st: &mut State, output: OutputId, flip: Option<backend::Flip>)
             feedback::sync_output(&mut client.out, fb, wl_output.id);
         }
         let flags = hardware | if fb.version >= 3 { pacing } else { 0 };
+        let refresh = if fb.version == 1 && vrr { 0 } else { refresh };
         let ((hi, lo), (msc_hi, msc_lo)) = (((sec >> 32) as u32, sec as u32), ((msc >> 32) as u32, msc as u32));
         feedback::presented(&mut client.out, fb, hi, lo, nsec, refresh, msc_hi, msc_lo, flags);
         client.delete(id);
     }
     crate::commit::presented(st, output);
+}
+
+pub fn callbacks_done(st: &mut State, output: OutputId) {
+    let time = st.time();
+    for ((c, callback), _) in st.presented.extract_if(.., |p| p.1 == output).collect::<Vec<_>>() {
+        base::callback_done(st, c, callback, time);
+    }
 }

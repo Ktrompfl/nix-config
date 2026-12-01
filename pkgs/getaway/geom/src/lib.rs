@@ -67,11 +67,18 @@ pub struct Region(Vec<(bool, Rect)>);
 
 impl Region {
     pub fn add(&mut self, r: Rect) {
-        self.0.push((true, r));
+        self.push(true, r);
     }
 
     pub fn subtract(&mut self, r: Rect) {
-        self.0.push((false, r));
+        self.push(false, r);
+    }
+
+    fn push(&mut self, added: bool, r: Rect) {
+        self.0.retain(|&(_, o)| r.intersect(o) != o);
+        if !r.is_empty() {
+            self.0.push((added, r));
+        }
     }
 
     pub fn contains(&self, x: f64, y: f64) -> bool {

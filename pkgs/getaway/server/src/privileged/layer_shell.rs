@@ -1,6 +1,6 @@
 use crate::{
     Key, State,
-    surface::{self, Role, configure::Configures, double_buffered},
+    surface::{self, Latched, Role, configure::Configures},
 };
 use wire::{zwlr_layer_surface_v1::anchor, *};
 use wm::Rect;
@@ -13,40 +13,21 @@ pub enum LayerKind {
     Overlay,
 }
 
-double_buffered! {
-    LayerChanges => LayerState {
-        size: (u32, u32) = (0, 0),
-        anchor: u32 = 0,
-        zone: i32 = 0,
-        margin: [i32; 4] = [0; 4],
-        keyboard: u32 = 0,
-        layer: u32 = 0,
-    }
-}
-
 pub struct Layer {
     obj: Obj,
     output: backend::OutputId,
-    current: LayerState,
     pub rect: Rect,
     configures: Configures<(i32, i32)>,
     committed: bool,
     mapped: bool,
 }
 
-impl Layer {
-    pub fn kind(&self) -> LayerKind {
-        match self.current.layer {
-            0 => LayerKind::Background,
-            1 => LayerKind::Bottom,
-            2 => LayerKind::Top,
-            _ => LayerKind::Overlay,
-        }
-    }
-
-    pub fn wants_keyboard(&self, on_demand: bool) -> bool {
-        use zwlr_layer_surface_v1::keyboard_interactivity::*;
-        self.mapped && (self.current.keyboard == EXCLUSIVE || (on_demand && self.current.keyboard == ON_DEMAND))
+fn layer_kind(s: &Latched) -> LayerKind {
+    match s.layer {
+        0 => LayerKind::Background,
+        1 => LayerKind::Bottom,
+        2 => LayerKind::Top,
+        _ => LayerKind::Overlay,
     }
 }
 
@@ -61,74 +42,66 @@ impl zwlr_layer_shell_v1::Handler for State {
             return Err(cx.error(ALREADY_CONSTRUCTED, "surface has a buffer"));
         }
         self.client(c).set_data(id.id, surface);
-        let layer = Layer {
+        let role = Layer {
             obj: id,
             output,
-            current: LayerState { layer, ..Default::default() },
             rect: Rect::default(),
             configures: Configures::default(),
             committed: false,
             mapped: false,
         };
-        surface::assign_role(self, (c, surface), Role::Layer(layer)).map_err(|m| cx.error(ROLE, m))?;
+        surface::assign_role(self, (c, surface), Role::Layer(role)).map_err(|m| cx.error(ROLE, m))?;
+        let s = &mut self.surfaces.get_mut(&(c, surface)).expect("surface object has state").state;
+        (s.layer_size, s.anchor, s.zone, s.margin, s.keyboard, s.layer) = ((0, 0), 0, 0, [0; 4], 0, layer);
         self.layers.push((c, surface));
         Ok(())
     }
 }
 
-fn pending(st: &mut State, cx: Cx) -> Option<&mut LayerChanges> {
-    st.surfaces.get_mut(&cx.surface()).filter(|s| matches!(s.role, Role::Layer(_))).map(|s| &mut s.pending.layer)
+fn set_pending(st: &mut State, cx: Cx, set: impl FnOnce(&mut surface::Changes)) {
+    if let Some(s) = st.surfaces.get_mut(&cx.surface()).filter(|s| matches!(s.role, Role::Layer(_))) {
+        set(&mut s.pending.state);
+    }
 }
 
 impl zwlr_layer_surface_v1::Handler for State {
     fn set_size(&mut self, cx: Cx, width: u32, height: u32) {
-        if let Some(p) = pending(self, cx) {
-            p.size = Some((width, height));
-        }
+        set_pending(self, cx, |p| p.layer_size = Some((width, height)));
     }
 
     fn set_anchor(&mut self, cx: Cx, anchor: u32) -> Res {
         cx.error_if(anchor > 15, zwlr_layer_surface_v1::error::INVALID_ANCHOR, "invalid anchor")?;
-        if let Some(p) = pending(self, cx) {
-            p.anchor = Some(anchor);
-        }
+        set_pending(self, cx, |p| p.anchor = Some(anchor));
         Ok(())
     }
 
     fn set_exclusive_zone(&mut self, cx: Cx, zone: i32) {
-        if let Some(p) = pending(self, cx) {
-            p.zone = Some(zone);
-        }
+        set_pending(self, cx, |p| p.zone = Some(zone));
     }
 
     fn set_margin(&mut self, cx: Cx, top: i32, right: i32, bottom: i32, left: i32) {
-        if let Some(p) = pending(self, cx) {
-            p.margin = Some([top, right, bottom, left]);
-        }
+        set_pending(self, cx, |p| p.margin = Some([top, right, bottom, left]));
     }
 
     fn set_keyboard_interactivity(&mut self, cx: Cx, keyboard_interactivity: u32) -> Res {
         use zwlr_layer_surface_v1::keyboard_interactivity::{EXCLUSIVE, ON_DEMAND};
-        if keyboard_interactivity > ON_DEMAND || (cx.obj.version < 4 && keyboard_interactivity > EXCLUSIVE) {
-            let code = zwlr_layer_surface_v1::error::INVALID_KEYBOARD_INTERACTIVITY;
-            return Err(cx.error(code, "invalid keyboard interactivity"));
-        }
-        if let Some(p) = pending(self, cx) {
-            p.keyboard = Some(keyboard_interactivity);
-        }
+        let invalid = keyboard_interactivity > ON_DEMAND || (cx.obj.version < 4 && keyboard_interactivity > EXCLUSIVE);
+        let code = zwlr_layer_surface_v1::error::INVALID_KEYBOARD_INTERACTIVITY;
+        cx.error_if(invalid, code, "invalid keyboard interactivity")?;
+        set_pending(self, cx, |p| p.keyboard = Some(keyboard_interactivity));
         Ok(())
     }
 
     fn get_popup(&mut self, cx: Cx, popup: u32) {
         let c = cx.client;
         let Some(surface) = self.client(c).get_of(popup, Interface::XdgPopup).map(|o| o.data) else { return };
-        if let Some(Role::Popup(p)) = self.surfaces.get_mut(&(c, surface)).map(|s| &mut s.role) {
+        if let Some(Role::Popup(p)) = self.role_mut((c, surface)) {
             p.parent = Some(cx.data);
         }
     }
 
     fn ack_configure(&mut self, cx: Cx, serial: u32) -> Res {
-        let Some(l) = layer_mut(self, cx.surface()) else { return Ok(()) };
+        let Some((_, l)) = layer_mut(self, cx.surface()) else { return Ok(()) };
         let invalid = zwlr_layer_surface_v1::error::INVALID_SURFACE_STATE;
         cx.error_if(!l.configures.ack(serial), invalid, "invalid configure serial")
     }
@@ -138,27 +111,22 @@ impl zwlr_layer_surface_v1::Handler for State {
     }
 
     fn set_layer(&mut self, cx: Cx, layer: u32) -> Res {
-        if layer > zwlr_layer_shell_v1::layer::OVERLAY {
-            return Err(cx.error(zwlr_layer_shell_v1::error::INVALID_LAYER, "invalid layer"));
-        }
-        if let Some(p) = pending(self, cx) {
-            p.layer = Some(layer);
-        }
+        let invalid = zwlr_layer_shell_v1::error::INVALID_LAYER;
+        cx.error_if(layer > zwlr_layer_shell_v1::layer::OVERLAY, invalid, "invalid layer")?;
+        set_pending(self, cx, |p| p.layer = Some(layer));
         Ok(())
     }
 }
 
-pub fn check_commit(st: &State, key: Key, size: Option<(i32, i32)>) -> Res {
+pub fn check_commit(st: &State, key: Key, next: &Latched, size: Option<(i32, i32)>) -> Res {
     use zwlr_layer_surface_v1::error::*;
-    let Some(surface) = st.surfaces.get(&key) else { return Ok(()) };
-    let Role::Layer(l) = &surface.role else { return Ok(()) };
+    let Some((_, l)) = layer(st, key) else { return Ok(()) };
     if size.is_some() && l.configures.acked().is_none() {
         return Err(Error::new(l.obj.id, INVALID_SURFACE_STATE, "buffer attached before the first ack"));
     }
-    let s = surface::upcoming(surface).fold(l.current.clone(), |base, p| p.layer.over(base));
-    let has = |edge| s.anchor & edge != 0;
-    if (s.size.0 == 0 && !(has(anchor::LEFT) && has(anchor::RIGHT)))
-        || (s.size.1 == 0 && !(has(anchor::TOP) && has(anchor::BOTTOM)))
+    let has = |edge| next.anchor & edge != 0;
+    if (next.layer_size.0 == 0 && !(has(anchor::LEFT) && has(anchor::RIGHT)))
+        || (next.layer_size.1 == 0 && !(has(anchor::TOP) && has(anchor::BOTTOM)))
     {
         return Err(Error::new(l.obj.id, INVALID_SIZE, "zero size requires anchoring to opposite edges"));
     }
@@ -166,31 +134,33 @@ pub fn check_commit(st: &State, key: Key, size: Option<(i32, i32)>) -> Res {
 }
 
 pub fn keyboard_focus(st: &State, on_demand: bool) -> Option<Key> {
-    let wants = |k: &&Key| match layer(st, **k) {
-        Some(l) => matches!(l.kind(), LayerKind::Top | LayerKind::Overlay) && l.wants_keyboard(on_demand),
-        None => false,
-    };
-    st.layers.iter().filter(wants).max_by_key(|&&k| layer(st, k).map(Layer::kind)).copied()
+    use zwlr_layer_surface_v1::keyboard_interactivity::*;
+    let wants =
+        |s: &Latched, l: &Layer| l.mapped && (s.keyboard == EXCLUSIVE || (on_demand && s.keyboard == ON_DEMAND));
+    let layers = st.layers.iter().filter_map(|&k| Some((k, layer(st, k)?)));
+    let focusable = layers.filter(|(_, (s, l))| layer_kind(s) >= LayerKind::Top && wants(s, l));
+    focusable.max_by_key(|(_, (s, _))| layer_kind(s)).map(|(k, _)| k)
 }
 
-fn layer(st: &State, key: Key) -> Option<&Layer> {
-    match &st.surfaces.get(&key)?.role {
-        Role::Layer(l) => Some(l),
+fn layer(st: &State, key: Key) -> Option<(&Latched, &Layer)> {
+    let s = st.surfaces.get(&key)?;
+    match &s.role {
+        Role::Layer(l) => Some((&s.state, l)),
         _ => None,
     }
 }
 
-fn layer_mut(st: &mut State, key: Key) -> Option<&mut Layer> {
-    match &mut st.surfaces.get_mut(&key)?.role {
-        Role::Layer(l) => Some(l),
+fn layer_mut(st: &mut State, key: Key) -> Option<(&Latched, &mut Layer)> {
+    let s = st.surfaces.get_mut(&key)?;
+    match &mut s.role {
+        Role::Layer(l) => Some((&s.state, l)),
         _ => None,
     }
 }
 
-pub fn committed(st: &mut State, key: Key, changes: LayerChanges) {
+pub fn committed(st: &mut State, key: Key) {
     let buffer = st.surfaces.get(&key).is_some_and(|s| s.buffer.is_some());
-    let Some(l) = layer_mut(st, key) else { return };
-    changes.apply(&mut l.current);
+    let Some((_, l)) = layer_mut(st, key) else { return };
     let unmapped = l.mapped && !buffer;
     (l.mapped, l.committed) = (buffer, !unmapped);
     if unmapped {
@@ -201,11 +171,9 @@ pub fn committed(st: &mut State, key: Key, changes: LayerChanges) {
 }
 
 pub fn unmap(st: &mut State, key: Key) {
-    if layer(st, key).is_some() {
-        crate::xdg::dismiss_children(st, key);
-    }
     if let Some(s) = st.surfaces.get_mut(&key).filter(|s| matches!(s.role, Role::Layer(_))) {
         s.role = Role::None;
+        crate::xdg::dismiss_children(st, key);
     }
     if st.layers.contains(&key) {
         st.layers.retain(|&k| k != key);
@@ -216,7 +184,7 @@ pub fn unmap(st: &mut State, key: Key) {
 fn close_orphans(st: &mut State) {
     let orphan = |l: &Layer| crate::output::find(st, l.output).is_none_or(|o| !o.in_layout());
     let gone: Vec<(Key, Obj)> =
-        st.layers.iter().filter_map(|&k| layer(st, k).filter(|l| orphan(l)).map(|l| (k, l.obj))).collect();
+        st.layers.iter().filter_map(|&k| layer(st, k).filter(|(_, l)| orphan(l)).map(|(_, l)| (k, l.obj))).collect();
     for (key, obj) in gone {
         st.send(key.0, |out| zwlr_layer_surface_v1::closed(out, obj));
         if let Some(s) = st.surfaces.get_mut(&key) {
@@ -229,7 +197,7 @@ fn close_orphans(st: &mut State) {
 pub fn visible(st: &State, key: Key, kind: LayerKind) -> Option<Rect> {
     let surface = st.surfaces.get(&key)?;
     match &surface.role {
-        Role::Layer(l) if l.kind() == kind && l.configures.last().is_some() && surface.buffer.is_some() => {
+        Role::Layer(l) if layer_kind(surface) == kind && l.configures.last().is_some() && surface.buffer.is_some() => {
             crate::output::find(st, l.output).filter(|o| o.in_layout()).map(|_| l.rect)
         }
         _ => None,
@@ -243,12 +211,11 @@ pub fn arrange(st: &mut State) {
     for index in 0..st.outputs.len() {
         let (id, full) = (st.outputs[index].id, st.outputs[index].rect);
         let mut usable = full;
-        let on = |k: &Key| layer(st, *k).is_some_and(|l| l.committed && l.output == id);
+        let on = |k: &Key| layer(st, *k).is_some_and(|(_, l)| l.committed && l.output == id);
         let (exclusive, rest): (Vec<Key>, Vec<Key>) =
-            st.layers.iter().copied().filter(on).partition(|&k| layer(st, k).is_some_and(|l| l.current.zone > 0));
+            st.layers.iter().copied().filter(on).partition(|&k| layer(st, k).is_some_and(|(s, _)| s.zone > 0));
         for key in exclusive.into_iter().chain(rest) {
-            let Some(l) = layer_mut(st, key) else { continue };
-            let s = &l.current;
+            let Some((s, l)) = layer_mut(st, key) else { continue };
             l.rect = place(s, if s.zone < 0 { full } else { usable });
             if s.zone > 0 {
                 usable = shrink(usable, s);
@@ -261,7 +228,7 @@ pub fn arrange(st: &mut State) {
     }
     for key in configures {
         let serial = st.next_serial();
-        let Some(l) = layer_mut(st, key) else { continue };
+        let Some((_, l)) = layer_mut(st, key) else { continue };
         let (obj, (w, h)) = (l.obj, (l.rect.w, l.rect.h));
         l.configures.send(serial, (w, h));
         st.send(key.0, |out| zwlr_layer_surface_v1::configure(out, obj, serial, w as u32, h as u32));
@@ -272,15 +239,18 @@ pub fn arrange(st: &mut State) {
     st.render_dirty = true;
 }
 
-fn place(s: &LayerState, bounds: Rect) -> Rect {
+fn place(s: &Latched, bounds: Rect) -> Rect {
     let [top, right, bottom, left] = s.margin;
     let has = |edge| s.anchor & edge != 0;
-    let (x, w) = axis(bounds.x, bounds.w, s.size.0 as i32, (has(anchor::LEFT), has(anchor::RIGHT)), (left, right));
-    let (y, h) = axis(bounds.y, bounds.h, s.size.1 as i32, (has(anchor::TOP), has(anchor::BOTTOM)), (top, bottom));
+    let (x, w) =
+        axis(bounds.x, bounds.w, s.layer_size.0 as i32, (has(anchor::LEFT), has(anchor::RIGHT)), (left, right));
+    let (y, h) =
+        axis(bounds.y, bounds.h, s.layer_size.1 as i32, (has(anchor::TOP), has(anchor::BOTTOM)), (top, bottom));
     Rect::new(x, y, w, h)
 }
 
 fn axis(start: i32, len: i32, size: i32, anchored: (bool, bool), (low, high): (i32, i32)) -> (i32, i32) {
+    let (low, high) = (if anchored.0 { low } else { 0 }, if anchored.1 { high } else { 0 });
     let size = if size == 0 && anchored == (true, true) { (len - low - high).max(0) } else { size };
     let position = match anchored {
         (true, false) => start + low,
@@ -290,7 +260,7 @@ fn axis(start: i32, len: i32, size: i32, anchored: (bool, bool), (low, high): (i
     (position, size)
 }
 
-fn shrink(r: Rect, s: &LayerState) -> Rect {
+fn shrink(r: Rect, s: &Latched) -> Rect {
     let [top, right, bottom, left] = s.margin;
     let has = |edge| s.anchor & edge != 0;
     let (t, b, l, rt) = (has(anchor::TOP), has(anchor::BOTTOM), has(anchor::LEFT), has(anchor::RIGHT));

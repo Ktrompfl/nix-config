@@ -14,6 +14,5 @@ wire = { package = "getaway-wire", path = "../wire" }
 geom = { package = "getaway-geom", path = "../geom" }
 gfx = { package = "getaway-gfx", path = "../gfx" }
 wm = { package = "getaway-wm", path = "../wm" }
-nested = { package = "getaway-nested", path = "../nested" }
 kms = { package = "getaway-kms", path = "../kms" }
 backend = { package = "getaway-backend", path = "../backend" }

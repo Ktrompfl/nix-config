@@ -1,102 +1,145 @@
 use backend::{Event, Mode, OutputId};
 use kms::Kms;
-use nested::Nested;
-use std::{error::Error, os::fd::BorrowedFd};
+use std::{
+    error::Error,
+    os::fd::{BorrowedFd, OwnedFd},
+};
 
-pub enum Backend {
-    Nested(Box<Nested>),
-    Kms(Box<Kms>),
+pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+pub enum Target<'a> {
+    Memory(&'a mut [u32]),
+    Dmabuf(u64, &'a gfx::Dmabuf),
 }
 
-impl Backend {
-    pub fn fds(&self) -> Vec<BorrowedFd<'_>> {
-        match self {
-            Backend::Nested(nested) => vec![nested.fd()],
-            Backend::Kms(kms) => kms.fds(),
+pub type Cursor<'a> = kms::CursorImage<'a>;
+
+pub struct Frame<'a> {
+    pub scanout: Option<(u64, &'a gfx::Dmabuf)>,
+    pub keep: bool,
+    pub cursor: Option<Cursor<'a>>,
+    pub tearing: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    Nothing,
+    Composited,
+    Scanout,
+    Kept,
+}
+
+pub type Compose<'a> = &'a mut dyn FnMut(Target) -> Result<Option<OwnedFd>>;
+
+pub trait Backend {
+    fn fds(&self) -> Vec<BorrowedFd<'_>>;
+    fn dispatch(&mut self, readable: bool, events: &mut Vec<Event>) -> Result<()>;
+    fn ready(&self, output: OutputId) -> bool;
+    fn show(&mut self, output: OutputId, frame: Frame, compose: Compose) -> Result<Shown>;
+
+    fn forget(&mut self, _serials: &[u64]) {}
+    fn configure(&mut self, _output: OutputId, _mode: Option<Mode>, _vrr: bool, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn test(&self, _output: OutputId, _mode: Option<Mode>, _vrr: bool) -> Result<()> {
+        Ok(())
+    }
+    fn computes_modifiers(&self) -> bool {
+        false
+    }
+    fn cursor_size(&self, _output: OutputId) -> Option<(i32, i32)> {
+        None
+    }
+    fn gamma_size(&self, _output: OutputId) -> Option<u32> {
+        None
+    }
+    fn set_gamma(&mut self, _output: OutputId, _ramps: Option<Vec<u16>>) {}
+    fn needs_commit(&self, _output: OutputId) -> bool {
+        false
+    }
+    fn scanned_out(&self) -> Vec<u64> {
+        vec![]
+    }
+    fn session(&self) -> bool {
+        false
+    }
+    fn switch_vt(&mut self, _vt: i32) {}
+    fn step_vt(&mut self, _delta: i32) {}
+}
+
+impl Backend for Kms {
+    fn fds(&self) -> Vec<BorrowedFd<'_>> {
+        Kms::fds(self)
+    }
+
+    fn dispatch(&mut self, readable: bool, events: &mut Vec<Event>) -> Result<()> {
+        Kms::dispatch(self, readable, events)
+    }
+
+    fn ready(&self, output: OutputId) -> bool {
+        Kms::ready(self, output)
+    }
+
+    fn show(&mut self, id: OutputId, frame: Frame, compose: Compose) -> Result<Shown> {
+        if let Some((serial, dmabuf)) = frame.scanout.filter(|(s, d)| self.can_scanout(id, *s, d)) {
+            match self.present(id, kms::Primary::Client(serial, dmabuf), frame.cursor, frame.tearing) {
+                Ok(()) => return Ok(Shown::Scanout),
+                Err(e) => log::debug!("direct scanout refused, compositing: {e}"),
+            }
         }
-    }
-
-    pub fn dispatch(&mut self, readable: bool, events: &mut Vec<Event>) -> Result<(), Box<dyn Error>> {
-        match self {
-            Backend::Nested(nested) => nested.dispatch(readable, events),
-            Backend::Kms(kms) => kms.dispatch(readable, events),
+        if frame.keep && self.has_front(id) {
+            return self.present(id, kms::Primary::Keep, frame.cursor, frame.tearing).map(|()| Shown::Kept);
         }
+        let Some((slot, scanout)) = self.next_buffer(id) else { return Ok(Shown::Nothing) };
+        let fence = compose(Target::Dmabuf(scanout.serial, &scanout.dmabuf))?;
+        self.present(id, kms::Primary::Slot(slot, fence), frame.cursor, frame.tearing).map(|()| Shown::Composited)
     }
 
-    pub fn ready(&self, output: OutputId) -> bool {
-        match self {
-            Backend::Nested(nested) => nested.ready(output),
-            Backend::Kms(kms) => kms.ready(output),
-        }
+    fn forget(&mut self, serials: &[u64]) {
+        self.forget_clients(serials.iter().copied())
     }
 
-    pub fn configure(
-        &mut self,
-        output: OutputId,
-        mode: Option<Mode>,
-        vrr: bool,
-        enabled: bool,
-    ) -> Result<(), Box<dyn Error>> {
-        match self {
-            Backend::Nested(_) => Ok(()),
-            Backend::Kms(kms) => kms.configure(output, mode, vrr, enabled),
-        }
+    fn configure(&mut self, output: OutputId, mode: Option<Mode>, vrr: bool, enabled: bool) -> Result<()> {
+        Kms::configure(self, output, mode, vrr, enabled)
     }
 
-    pub fn test(&self, output: OutputId, mode: Option<Mode>, vrr: bool) -> Result<(), Box<dyn Error>> {
-        match self {
-            Backend::Nested(_) => Ok(()),
-            Backend::Kms(kms) => kms.test(output, mode, vrr),
-        }
+    fn test(&self, output: OutputId, mode: Option<Mode>, vrr: bool) -> Result<()> {
+        Kms::test(self, output, mode, vrr)
     }
 
-    pub fn constrain(&mut self, lock: Option<bool>) {
-        if let Backend::Nested(nested) = self {
-            nested.constrain(lock);
-        }
+    fn computes_modifiers(&self) -> bool {
+        true
     }
 
-    pub fn absolute_pointer(&self) -> bool {
-        matches!(self, Backend::Nested(_))
+    fn cursor_size(&self, output: OutputId) -> Option<(i32, i32)> {
+        Kms::cursor_size(self, output)
     }
 
-    pub fn gamma_size(&self, id: OutputId) -> Option<u32> {
-        match self {
-            Backend::Kms(kms) => kms.gamma_size(id),
-            Backend::Nested(_) => None,
-        }
+    fn gamma_size(&self, output: OutputId) -> Option<u32> {
+        Kms::gamma_size(self, output)
     }
 
-    pub fn set_gamma(&mut self, id: OutputId, ramps: Option<Vec<u16>>) {
-        if let Backend::Kms(kms) = self {
-            kms.set_gamma(id, ramps);
-        }
+    fn set_gamma(&mut self, output: OutputId, ramps: Option<Vec<u16>>) {
+        Kms::set_gamma(self, output, ramps)
     }
 
-    pub fn needs_commit(&self, id: OutputId) -> bool {
-        matches!(self, Backend::Kms(kms) if kms.needs_commit(id))
+    fn needs_commit(&self, output: OutputId) -> bool {
+        Kms::needs_commit(self, output)
     }
 
-    pub fn scanned_out(&self) -> Vec<u64> {
-        match self {
-            Backend::Kms(kms) => kms.scanned_out(),
-            Backend::Nested(_) => vec![],
-        }
+    fn scanned_out(&self) -> Vec<u64> {
+        Kms::scanned_out(self)
     }
 
-    pub fn computes_modifiers(&self) -> bool {
-        matches!(self, Backend::Kms(_))
+    fn session(&self) -> bool {
+        true
     }
 
-    pub fn switch_vt(&mut self, vt: i32) {
-        if let Backend::Kms(kms) = self {
-            kms.switch_vt(vt);
-        }
+    fn switch_vt(&mut self, vt: i32) {
+        Kms::switch_vt(self, vt)
     }
 
-    pub fn step_vt(&mut self, delta: i32) {
-        if let Backend::Kms(kms) = self {
-            kms.step_vt(delta);
-        }
+    fn step_vt(&mut self, delta: i32) {
+        Kms::step_vt(self, delta)
     }
 }

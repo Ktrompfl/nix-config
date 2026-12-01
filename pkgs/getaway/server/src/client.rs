@@ -1,9 +1,9 @@
 use crate::{
-    Caps, ClientId, State,
+    Caps, ClientId, Key, State,
     buffer::Buffer,
-    constraints, dmabuf, dnd,
+    caps, constraints, dmabuf, dnd,
     privileged::{
-        capture, foreign_toplevel, gamma, idle_notify, output_management, session_lock, virtual_input, workspaces,
+        capture, foreign_toplevel, gamma, idle_notify, output_management, output_power, session_lock, workspaces,
     },
     scale, seat, selection,
     shm::Pool,
@@ -18,7 +18,7 @@ use rustix::{
 };
 use std::{
     cell::Cell,
-    fs,
+    fs, mem,
     ops::{Deref, DerefMut},
     os::unix::net::UnixStream,
     rc::Rc,
@@ -28,63 +28,170 @@ use wire::*;
 pub struct Client {
     pub conn: Connection<Data>,
     pub caps: Caps,
-    pub keymap: Option<Option<crate::Key>>,
     pub pools: Rc<Cell<usize>>,
 }
 
-#[derive(Default)]
-pub enum Data {
-    #[default]
-    None,
+pub trait Slot: Sized + 'static {
+    const CAPS: Caps = caps::NONE;
+
+    fn of(data: &Data) -> Option<&Self>;
+
+    fn of_mut(data: &mut Data) -> Option<&mut Self>;
+
+    fn take(data: &mut Data) -> Option<Self>;
+}
+
+macro_rules! data {
+    ($($variant:ident($ty:ty) $(: $caps:ident)?,)*) => {
+        #[derive(Default)]
+        pub enum Data {
+            #[default]
+            None,
+            $($variant($ty),)*
+        }
+
+        $(
+            impl Slot for $ty {
+                $(const CAPS: Caps = caps::$caps;)?
+
+                fn of(data: &Data) -> Option<&Self> {
+                    if let Data::$variant(x) = data { Some(x) } else { None }
+                }
+
+                fn of_mut(data: &mut Data) -> Option<&mut Self> {
+                    if let Data::$variant(x) = data { Some(x) } else { None }
+                }
+
+                fn take(data: &mut Data) -> Option<Self> {
+                    match mem::take(data) {
+                        Data::$variant(x) => Some(x),
+                        other => {
+                            *data = other;
+                            None
+                        }
+                    }
+                }
+            }
+
+            impl From<$ty> for Data {
+                fn from(x: $ty) -> Self {
+                    Data::$variant(x)
+                }
+            }
+        )*
+    };
+}
+
+data! {
     Region(geom::Region),
     Positioner(xdg::Positioner),
+    XdgSurface(xdg::XdgSurface),
+    Icon(xdg::Icon),
     Pool(Rc<Pool>),
     Buffer(Rc<Buffer>),
     Params(dmabuf::Params),
     Timeline(Rc<Timeline>),
-    Output(Option<OutputId>, Option<scale::Shown>),
-    XdgOutput(u32, Option<wm::Rect>),
-    Token(Option<u32>, bool),
+    Output(scale::WlOutput),
+    XdgOutput(scale::XdgOutput),
+    Token(xdg::Token),
+    Exported(xdg::Exported),
+    Imported(xdg::Imported),
+    ShortcutsInhibitor(seat::ShortcutsInhibitor),
     Source(selection::Source),
     Offer(selection::Offer),
-    ToplevelDrag(u32),
-    VirtualKeyboard(virtual_input::VirtualKeyboard),
-    VirtualPointer(virtual_input::VirtualPointer),
-    Gamma(OutputId, u32),
-    Power(OutputId),
-    Notification(idle_notify::Notification),
-    CaptureSource(capture::Source),
-    Session(capture::Session),
-    Frame(capture::Frame),
-    CursorSession,
-    Toplevels(Vec<u64>),
-    Handle(foreign_toplevel::Handle),
-    Head(output_management::Head),
-    Config(output_management::Configuration),
-    ConfigHead(u32, OutputId),
-    Workspaces(workspaces::Manager),
-    WorkspaceGroup(workspaces::Group),
-    Workspace(workspaces::Workspace),
+    ToplevelDrag(dnd::ToplevelDrag),
+    Gamma(gamma::Control): GAMMA,
+    Power(output_power::Control): OUTPUT_POWER,
+    Notification(idle_notify::Notification): IDLE_NOTIFY,
+    CaptureSource(capture::Source): SCREENCOPY,
+    Session(capture::Session): SCREENCOPY,
+    Frame(capture::Frame): SCREENCOPY,
+    CursorSession(capture::CursorSession): SCREENCOPY,
+    Toplevels(foreign_toplevel::List): FOREIGN_TOPLEVEL,
+    Handle(foreign_toplevel::Handle): FOREIGN_TOPLEVEL,
+    Head(output_management::Head): OUTPUT_MANAGEMENT,
+    Config(output_management::Configuration): OUTPUT_MANAGEMENT,
+    ConfigHead(output_management::ConfigHead): OUTPUT_MANAGEMENT,
+    Workspaces(workspaces::Manager): WORKSPACES,
+    WorkspaceGroup(workspaces::Group): WORKSPACES,
+    Workspace(workspaces::Workspace): WORKSPACES,
 }
 
 impl Client {
-    fn new(stream: UnixStream, caps: Caps) -> Self {
-        Self { conn: Connection::new(stream), caps, keymap: None, pools: Default::default() }
+    pub fn state<T: Slot>(&self, id: u32) -> Option<&T> {
+        T::of(&self.get(id)?.state)
+    }
+
+    pub fn states<T: Slot>(&self) -> impl Iterator<Item = (Obj, &T)> {
+        self.objects().filter_map(|o| Some((o.obj, T::of(&o.state)?)))
+    }
+
+    pub fn each_state<T: Slot>(&mut self, mut f: impl FnMut(&mut Out, Obj, &mut T)) {
+        self.each_mut(|out, o| {
+            if let Some(x) = T::of_mut(&mut o.state) {
+                f(out, o.obj, x);
+            }
+        });
+    }
+
+    pub fn forget<T: Slot>(&mut self, gone: impl Fn(&T) -> bool, mut f: impl FnMut(&mut Out, Obj)) {
+        self.each_mut(|out, o| {
+            if T::of(&o.state).is_some_and(&gone) {
+                o.state = Data::None;
+                f(out, o.obj);
+            }
+        });
     }
 
     pub fn output(&self, id: u32) -> Option<OutputId> {
-        match self.get_of(id, Interface::WlOutput)?.state {
-            Data::Output(output, _) => output,
-            _ => None,
-        }
+        self.state::<scale::WlOutput>(id)?.output
     }
 
     pub fn outputs(&self) -> Vec<(Obj, Option<OutputId>)> {
-        let outputs = self.objects().filter_map(|o| match o.state {
-            Data::Output(output, _) => Some((o.obj, output)),
-            _ => None,
-        });
-        outputs.collect()
+        self.states::<scale::WlOutput>().map(|(obj, o)| (obj, o.output)).collect()
+    }
+}
+
+impl State {
+    pub(crate) fn clients_with<T: Slot>(&mut self) -> impl Iterator<Item = &mut Client> {
+        self.clients.values_mut().filter(|c| c.caps & T::CAPS == T::CAPS)
+    }
+
+    pub(crate) fn get<T: Slot>(&self, key: Key) -> Option<&T> {
+        self.clients.get(&key.0)?.state(key.1)
+    }
+
+    pub(crate) fn get_mut<T: Slot>(&mut self, key: Key) -> Option<&mut T> {
+        T::of_mut(&mut self.clients.get_mut(&key.0)?.get_mut(key.1)?.state)
+    }
+
+    pub(crate) fn take<T: Slot>(&mut self, key: Key) -> Option<T> {
+        T::take(&mut self.clients.get_mut(&key.0)?.get_mut(key.1)?.state)
+    }
+
+    pub(crate) fn set(&mut self, key: Key, data: impl Into<Data>) {
+        if let Some(o) = self.clients.get_mut(&key.0).and_then(|c| c.get_mut(key.1)) {
+            o.state = data.into();
+        }
+    }
+
+    pub(crate) fn states<T: Slot>(&self) -> impl Iterator<Item = (ClientId, Obj, &T)> {
+        let clients = self.clients.iter().filter(|c| c.1.caps & T::CAPS == T::CAPS);
+        clients.flat_map(|(&c, client)| client.states().map(move |(obj, x)| (c, obj, x)))
+    }
+
+    pub(crate) fn each<T: Slot>(&mut self, mut f: impl FnMut(&mut Out, Obj, &mut T)) {
+        self.clients_with::<T>().for_each(|client| client.each_state(&mut f));
+    }
+
+    pub(crate) fn forget<T: Slot>(&mut self, gone: impl Fn(&T) -> bool, mut f: impl FnMut(&mut Out, Obj)) {
+        self.clients_with::<T>().for_each(|client| client.forget(&gone, &mut f));
+    }
+
+    pub(crate) fn each_of(&mut self, c: ClientId, interface: Interface, f: impl FnMut(&mut Out, Obj)) {
+        if let Some(client) = self.clients.get_mut(&c) {
+            client.each(interface, f);
+        }
     }
 }
 
@@ -133,7 +240,7 @@ pub fn accept(st: &mut State) {
         }
         let exe = executable(&stream).unwrap_or_default();
         let caps = (st.client_caps)(&exe);
-        st.clients.insert(c, Client::new(stream, caps));
+        st.clients.insert(c, Client { conn: Connection::new(stream), caps, pools: Default::default() });
         log::debug!("client {c} connected: {exe} caps {caps:#x}");
     }
 }
@@ -198,14 +305,16 @@ fn destroyed(st: &mut State, c: ClientId, o: Object<Data>) {
         (Interface::ZwpIdleInhibitorV1 | Interface::WpFractionalScaleV1 | Interface::WpLinuxDrmSyncobjSurfaceV1, _) => {
             surface::extension_gone(st, surface, o.interface)
         }
-        (Interface::ZwpVirtualKeyboardV1, _) => seat::virtual_keyboard_gone(st, key),
         (Interface::ExtSessionLockV1, _) => session_lock::lock_gone(st, c, o.obj),
         (_, Data::Source(_)) => selection::source_gone(st, key),
         (_, Data::Offer(offer)) => dnd::offer_gone(st, o.obj, offer),
-        (_, Data::Gamma(output, _)) => gamma::set(st, output, None),
+        (_, Data::Gamma(control)) => gamma::set(st, control.output, None),
         (_, Data::Session(session)) => capture::session_gone(st, c, session),
         (_, Data::Frame(frame)) => capture::frame_gone(st, key, frame),
         (_, Data::Config(_)) => output_management::config_gone(st, key),
+        (_, Data::Exported(e)) => xdg::revoke(st, &e.handle),
+        (_, Data::Imported(i)) => xdg::unparent(st, i),
+        (_, Data::ShortcutsInhibitor(_)) => seat::update_inhibitors(st),
         _ => {}
     }
 }

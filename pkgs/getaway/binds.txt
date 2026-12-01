@@ -1,0 +1,15 @@
+node mode (focus on a window):
+mod + arrow: focus next window in this direction; jump to next output or do nothing if no next window on workspace
+mod + shift + arrow: swap window with next window in this direction
+mod + ctrl + arrow: focus separator segement in this direction
+
+edge mode (focus on a separator):
+mod + arrow:
+- arrow direction parallel to edge: focus next edge in this direction
+- arrow direction orthogonal to edge: move separator segment in this direction
+mod + shift + arrow:
+- arrow direction parallel to edge: move edge (resize adjacent windows) in this direction
+- arrow direction orthogonal to edge: grow/shrink selected separator segements in this direction
+mod + ctrl + arrow: focus window in this direction (which one?)
+
+mod + r: rotate edge

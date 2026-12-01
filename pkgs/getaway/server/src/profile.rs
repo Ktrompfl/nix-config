@@ -95,18 +95,13 @@ impl Profile {
             commits: 0,
             outputs: BTreeMap::new(),
         });
-        let trace = env::var_os("GETAWAY_TRACE").and_then(|path| match File::create(&path) {
-            Ok(file) => {
-                let mut out = BufWriter::new(file);
-                let _ = out.write_all(b"[\n");
-                let mut trace = Trace { out, start: Instant::now(), flushed: Instant::now(), named: vec![] };
-                trace.name(0, "event loop");
-                Some(trace)
-            }
-            Err(e) => {
-                log::warn!("cannot create trace {}: {e}", path.display());
-                None
-            }
+        let trace = env::var_os("GETAWAY_TRACE").and_then(|path| {
+            let file = File::create(&path).inspect_err(|e| log::warn!("cannot create trace {}: {e}", path.display()));
+            let mut out = BufWriter::new(file.ok()?);
+            let _ = out.write_all(b"[\n");
+            let mut trace = Trace { out, start: Instant::now(), flushed: Instant::now(), named: vec![] };
+            trace.name(0, "event loop");
+            Some(trace)
         });
         Self { stats, trace, ..Self::default() }
     }
@@ -144,9 +139,7 @@ impl Profile {
         self.span("render", 100 + output, start);
         if let Some(stats) = &mut self.stats {
             let frames = stats.outputs.entry(output).or_default();
-            if frames.name != name {
-                frames.name = name.to_string();
-            }
+            name.clone_into(&mut frames.name);
             frames.cpu.add(cpu);
             frames.scanout += u32::from(scanout);
         }

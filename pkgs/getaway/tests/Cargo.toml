@@ -1,0 +1,20 @@
+[package]
+name = "getaway-tests"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+backend = { package = "getaway-backend", path = "../backend" }
+gfx = { package = "getaway-gfx", path = "../gfx" }
+geom = { package = "getaway-geom", path = "../geom" }
+kms = { package = "getaway-kms", path = "../kms" }
+wire = { package = "getaway-wire", path = "../wire" }
+getaway = { path = "../getaway" }
+server = { package = "getaway-server", path = "../server" }
+wm = { package = "getaway-wm", path = "../wm" }
+wm-tiles = { package = "getaway-wm-tiles", path = "../wm-tiles" }
+rustix = { workspace = true, features = ["event", "net", "fs", "mm"] }
+log.workspace = true
+quick-xml = "0.38"

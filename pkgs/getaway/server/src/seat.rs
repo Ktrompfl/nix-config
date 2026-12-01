@@ -2,12 +2,12 @@ use crate::{
     ClientId, Key, State, constraints,
     cursor::Cursor,
     dnd,
-    privileged::{idle_notify, layer_shell, session_lock, virtual_input},
+    privileged::{idle_notify, layer_shell, session_lock},
     scene, selection,
     surface::Role,
     xdg,
 };
-use backend::{InputEvent, Scroll};
+use backend::{Gesture, GestureKind, InputEvent, Scroll};
 use kbvm::{
     Components, GroupIndex, Keycode, ModifierMask,
     lookup::LookupTable,
@@ -25,6 +25,9 @@ use std::{
     },
 };
 use wire::*;
+use wire::{
+    zwp_pointer_gesture_hold_v1 as hold, zwp_pointer_gesture_pinch_v1 as pinch, zwp_pointer_gesture_swipe_v1 as swipe,
+};
 use wm::{Hit, Rect};
 
 const REPEAT_DELAY: Duration = Duration::from_millis(600);
@@ -39,19 +42,19 @@ pub struct Seat {
     lookup: Option<LookupTable>,
     machine: Option<(StateMachine, state_machine::State, Components)>,
     mods: [u32; 4],
-    keyboard_focus: Option<Key>,
+    pub keyboard_focus: Option<Key>,
     pointer_focus: Option<Key>,
     layer_focus: Option<Key>,
     pointer: Option<(f64, f64)>,
-    local: (f64, f64),
+    pub local: (f64, f64),
     buttons: u32,
     grab: Option<Key>,
     down: HashSet<u32>,
     logical: HashSet<u32>,
     discrete: [i32; 2],
     swallowed: HashSet<u32>,
-    virtual_active: Option<Key>,
-    enter_serial: u32,
+    pressed: std::collections::HashMap<u32, Key>,
+    pub enter_serial: u32,
     repeat: Option<(u32, u32, Instant)>,
     hit: Hit,
     inactive: bool,
@@ -69,25 +72,13 @@ impl Seat {
         self.pointer_focus.map(|k| k.0)
     }
 
-    pub fn keyboard_focus(&self) -> Option<Key> {
-        self.keyboard_focus
-    }
-
-    pub fn local(&self) -> (f64, f64) {
-        self.local
-    }
-
-    pub fn enter_serial(&self) -> u32 {
-        self.enter_serial
-    }
-
     pub fn pointer(&self) -> Option<(f64, f64)> {
         self.pointer
     }
 }
 
 pub fn pointer_target(st: &State) -> Option<Key> {
-    let lock = |k: &Key| matches!(st.surfaces.get(k).map(|s| &s.role), Some(Role::LockSurface(..)));
+    let lock = |k: &Key| matches!(st.role(*k), Some(Role::LockSurface(..)));
     st.seat.pointer_focus.filter(|k| !session_lock::locked(st) || lock(k))
 }
 
@@ -118,34 +109,26 @@ impl wl_seat::Handler for State {
 
     fn get_keyboard(&mut self, cx: Cx, keyboard: Obj) {
         let c = cx.client;
-        let client = self.client(c);
-        client.keymap = Some(client.keymap.flatten());
-        send_keymap(self, c, keyboard);
+        if let Some(client) = self.clients.get_mut(&c) {
+            send_keymap(&mut client.out, keyboard, &self.seat.keymap);
+        }
         if let Some(focus) = self.seat.keyboard_focus.filter(|f| f.0 == c) {
-            let (serial, mods, keys) = (self.next_serial(), active_mods(self), logical_keys(self));
+            let (serial, mods, keys) = (self.next_serial(), self.seat.mods, logical_keys(self));
             self.send(c, |out| enter(out, keyboard, serial, focus.1, &keys, mods));
         }
     }
 
-    fn get_touch(&mut self, _: Cx, _: Obj) {}
+    fn get_touch(&mut self, cx: Cx, _: Obj) -> Res {
+        Err(cx.error(wl_seat::error::MISSING_CAPABILITY, "the seat has no touch capability"))
+    }
 }
 
-impl wl_keyboard::Handler for State {}
-
-impl wl_touch::Handler for State {}
-
-fn send_keymap(st: &mut State, c: ClientId, keyboard: Obj) {
-    let source = st.clients.get(&c).and_then(|client| virtual_input::keyboard(st, client.keymap.flatten()?));
-    let keymap = source
-        .map(|v| &v.keymap)
-        .or(st.seat.keymap.as_ref())
-        .and_then(|(fd, size)| Some((fd.try_clone().ok()?, *size)));
-    let Some(client) = st.clients.get_mut(&c) else { return };
+fn send_keymap(out: &mut Out, keyboard: Obj, keymap: &Option<(OwnedFd, u32)>) {
     if let Some((fd, size)) = keymap {
-        wl_keyboard::keymap(&mut client.out, keyboard, wl_keyboard::keymap_format::XKB_V1, fd.as_fd(), size);
+        wl_keyboard::keymap(out, keyboard, wl_keyboard::keymap_format::XKB_V1, fd.as_fd(), *size);
     }
     let rate = (1000 / REPEAT_INTERVAL.as_millis().max(1)) as i32;
-    wl_keyboard::repeat_info(&mut client.out, keyboard, rate, REPEAT_DELAY.as_millis() as i32);
+    wl_keyboard::repeat_info(out, keyboard, rate, REPEAT_DELAY.as_millis() as i32);
 }
 
 fn logical_keys(st: &State) -> Vec<u8> {
@@ -158,19 +141,15 @@ fn enter(out: &mut Out, keyboard: Obj, serial: u32, surface: u32, keys: &[u8], m
     wl_keyboard::modifiers(out, keyboard, serial, depressed, latched, locked, group);
 }
 
-fn keyboards(st: &mut State, c: ClientId, f: impl Fn(&mut Out, Obj)) {
-    if let Some(client) = st.clients.get_mut(&c) {
-        client.each(Interface::WlKeyboard, f);
-    }
+fn keyboards(st: &mut State, c: ClientId, f: impl FnMut(&mut Out, Obj)) {
+    st.each_of(c, Interface::WlKeyboard, f);
 }
 
 fn pointers(st: &mut State, c: ClientId, f: impl Fn(&mut Out, Obj)) {
-    if let Some(client) = st.clients.get_mut(&c) {
-        client.each(Interface::WlPointer, |out, pointer| {
-            f(out, pointer);
-            wl_pointer::frame(out, pointer);
-        });
-    }
+    st.each_of(c, Interface::WlPointer, |out, pointer| {
+        f(out, pointer);
+        wl_pointer::frame(out, pointer);
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -193,9 +172,9 @@ pub fn input(st: &mut State, event: InputEvent) {
             }
         }
         InputEvent::Modifiers(mods) => {
-            st.seat.mods = mods;
-            use_keymap(st, None);
-            send_modifiers(st, mods);
+            if std::mem::replace(&mut st.seat.mods, mods) != mods {
+                send_modifiers(st, mods);
+            }
         }
         InputEvent::Motion { output, x, y } => {
             if let Some(r) = crate::output::find(st, output).map(|o| o.rect) {
@@ -211,11 +190,9 @@ pub fn input(st: &mut State, event: InputEvent) {
         }
         InputEvent::RelativeMotion { delta, usec } => {
             constraints::relative_motion(st, delta, usec);
-            if !st.backend.absolute_pointer() {
-                move_pointer(st, delta[0], delta[1]);
-            }
+            move_pointer(st, delta[0], delta[1]);
         }
-        InputEvent::Gesture(gesture) => crate::gestures::event(st, gesture),
+        InputEvent::Gesture(g) => gesture(st, g),
     }
 }
 
@@ -224,81 +201,17 @@ fn keymap(st: &mut State, fd: OwnedFd, size: u32) {
     if text.is_some() && text == st.seat.keymap_text {
         return;
     }
-    st.seat.keymap_text = text;
-    if let Some(keymap) = parse_keymap(&fd, size) {
+    if let Some(keymap) = text.as_deref().and_then(parse_keymap) {
         let builder = keymap.to_builder();
         let machine = builder.build_state_machine();
         let state = machine.create_state();
         st.seat.lookup = Some(builder.build_lookup_table());
         st.seat.machine = Some((machine, state, Components::default()));
     }
-    st.seat.keymap = Some((fd, size));
-    st.seat.virtual_active = None;
-    let clients: Vec<ClientId> = st.clients.keys().copied().collect();
-    for c in clients {
-        st.client(c).keymap = None;
-        sync_keymap(st, c);
+    (st.seat.keymap_text, st.seat.keymap) = (text, Some((fd, size)));
+    for client in st.clients.values_mut() {
+        client.each(Interface::WlKeyboard, |out, keyboard| send_keymap(out, keyboard, &st.seat.keymap));
     }
-}
-
-fn sync_keymap(st: &mut State, c: ClientId) {
-    let active = st.seat.virtual_active;
-    let Some(client) = st.clients.get_mut(&c).filter(|client| client.keymap != Some(active)) else { return };
-    client.keymap = Some(active);
-    for keyboard in client.of(Interface::WlKeyboard).collect::<Vec<_>>() {
-        send_keymap(st, c, keyboard);
-    }
-}
-
-fn use_keymap(st: &mut State, source: Option<Key>) {
-    if st.seat.virtual_active != source {
-        st.seat.virtual_active = source;
-        if let Some(c) = st.seat.keyboard_client() {
-            sync_keymap(st, c);
-        }
-        send_modifiers(st, active_mods(st));
-    }
-}
-
-fn active_mods(st: &State) -> [u32; 4] {
-    st.seat.virtual_active.and_then(|k| virtual_input::keyboard(st, k)).map_or(st.seat.mods, |v| v.mods)
-}
-
-pub fn virtual_keymap_changed(st: &mut State, keyboard: Key) {
-    st.clients.values_mut().filter(|c| c.keymap == Some(Some(keyboard))).for_each(|c| c.keymap = None);
-    if let Some(c) = st.seat.keyboard_client().filter(|_| st.seat.virtual_active == Some(keyboard)) {
-        sync_keymap(st, c);
-    }
-}
-
-pub fn virtual_keyboard_gone(st: &mut State, keyboard: Key) {
-    if st.seat.virtual_active == Some(keyboard) {
-        use_keymap(st, None);
-    }
-}
-
-pub fn virtual_modifiers(st: &mut State, keyboard: Key) {
-    match st.seat.virtual_active == Some(keyboard) {
-        true => send_modifiers(st, active_mods(st)),
-        false => use_keymap(st, Some(keyboard)),
-    }
-}
-
-pub fn virtual_key(st: &mut State, keyboard: Key, key: u32, pressed: bool) {
-    idle_notify::activity(st);
-    let Some(v) = virtual_input::keyboard(st, keyboard) else { return };
-    let (sym, mods) = (v.lookup.as_ref().and_then(|l| lookup(l, v.mods[3], key)), v.mods[0]);
-    if let Some(sym) = sym.filter(|_| pressed)
-        && binding(st, mods, sym).is_some()
-    {
-        st.seat.swallowed.insert(key);
-        return;
-    }
-    if !pressed {
-        st.seat.swallowed.remove(&key);
-    }
-    use_keymap(st, Some(keyboard));
-    send_key(st, key, pressed);
 }
 
 pub fn initial_keymap(st: &mut State, names: Option<KeymapNames>) -> std::io::Result<()> {
@@ -326,11 +239,7 @@ fn read_keymap(fd: &OwnedFd, size: u32) -> Option<Vec<u8>> {
     Some(text)
 }
 
-fn parse_keymap(fd: &OwnedFd, size: u32) -> Option<kbvm::xkb::Keymap> {
-    parse_keymap_text(&read_keymap(fd, size)?)
-}
-
-pub fn parse_keymap_text(text: &[u8]) -> Option<kbvm::xkb::Keymap> {
+fn parse_keymap(text: &[u8]) -> Option<kbvm::xkb::Keymap> {
     let text = text.strip_suffix(&[0]).unwrap_or(text);
     kbvm::xkb::Context::default().keymap_from_bytes(WriteToLog, None, text).ok()
 }
@@ -348,11 +257,8 @@ fn track_modifiers(st: &mut State, key: u32, pressed: bool) {
 }
 
 fn keysym(st: &State, key: u32) -> Option<u32> {
-    lookup(st.seat.lookup.as_ref()?, st.seat.mods[3], key)
-}
-
-fn lookup(table: &LookupTable, group: u32, key: u32) -> Option<u32> {
-    let lookup = table.lookup(GroupIndex(group), ModifierMask(0), Keycode::from_evdev(key));
+    let lookup =
+        st.seat.lookup.as_ref()?.lookup(GroupIndex(st.seat.mods[3]), ModifierMask(0), Keycode::from_evdev(key));
     lookup.into_iter().next().map(|p| p.keysym().0)
 }
 
@@ -361,6 +267,7 @@ pub fn session(st: &mut State, active: bool) {
     (st.seat.grab, st.seat.discrete) = (None, [0; 2]);
     st.seat.swallowed.clear();
     st.seat.down.clear();
+    st.seat.pressed.clear();
     if let Some((machine, state, components)) = st.seat.machine.as_mut() {
         (*state, *components) = (machine.create_state(), Components::default());
     }
@@ -379,10 +286,9 @@ pub fn session(st: &mut State, active: bool) {
     }
 }
 
-fn send_modifiers(st: &mut State, mods: [u32; 4]) {
+fn send_modifiers(st: &mut State, [depressed, latched, locked, group]: [u32; 4]) {
     let Some(focus) = st.seat.keyboard_focus else { return };
     let serial = st.next_serial();
-    let [depressed, latched, locked, group] = mods;
     keyboards(st, focus.0, |out, k| wl_keyboard::modifiers(out, k, serial, depressed, latched, locked, group));
 }
 
@@ -398,13 +304,10 @@ fn deliver_key(st: &mut State, key: u32, pressed: bool) {
         st.seat.repeat = repeat.then(|| (key, sym, Instant::now() + REPEAT_DELAY));
         return;
     }
-    if st.seat.repeat.is_some_and(|r| r.0 == key) {
-        st.seat.repeat = None;
-    }
+    st.seat.repeat.take_if(|r| r.0 == key);
     if !pressed {
         st.seat.swallowed.remove(&key);
     }
-    use_keymap(st, None);
     send_key(st, key, pressed);
 }
 
@@ -414,7 +317,12 @@ fn toggle(keys: &mut HashSet<u32>, key: u32, pressed: bool) -> bool {
 
 fn binding(st: &mut State, mods: u32, sym: u32) -> Option<bool> {
     let mut cx = wm::Cx::default();
-    let repeat = st.policy.key(mods, sym, session_lock::locked(st), &mut cx)?;
+    let restrict = match (session_lock::locked(st), st.states::<ShortcutsInhibitor>().any(|i| i.2.active)) {
+        (true, _) => wm::Restrict::Locked,
+        (false, true) => wm::Restrict::Inhibited,
+        (false, false) => wm::Restrict::None,
+    };
+    let repeat = st.policy.key(mods, sym, restrict, &mut cx)?;
     st.shell.dirty = true;
     st.run(cx);
     Some(repeat)
@@ -456,7 +364,7 @@ pub fn update_focus(st: &mut State) {
 }
 
 pub fn grabbing_popup(st: &State) -> Option<Key> {
-    let grabs = |k: &Key| matches!(st.surfaces.get(k).map(|s| &s.role), Some(Role::Popup(p)) if p.grab);
+    let grabs = |k: &Key| matches!(st.role(*k), Some(Role::Popup(p)) if p.grab);
     st.popups.iter().rev().copied().find(grabs)
 }
 
@@ -465,7 +373,10 @@ fn set_keyboard_focus(st: &mut State, focus: Option<Key>) {
         return;
     }
     let client_changed = st.seat.keyboard_client() != focus.map(|k| k.0);
-    let serial = st.next_serial();
+    let serial = match focus {
+        Some(new) => input_serial(st, new.0),
+        None => st.next_serial(),
+    };
     if let Some(old) = st.seat.keyboard_focus.take() {
         keyboards(st, old.0, |out, k| wl_keyboard::leave(out, k, serial, old.1));
     }
@@ -475,11 +386,41 @@ fn set_keyboard_focus(st: &mut State, focus: Option<Key>) {
         selection::focus_changed(st);
     }
     if let Some(new) = focus {
-        sync_keymap(st, new.0);
-        let (mods, keys) = (active_mods(st), logical_keys(st));
+        let (mods, keys) = (st.seat.mods, logical_keys(st));
         keyboards(st, new.0, |out, k| enter(out, k, serial, new.1, &keys, mods));
     }
     constraints::update(st);
+    update_inhibitors(st);
+}
+
+pub struct ShortcutsInhibitor {
+    surface: Key,
+    active: bool,
+}
+
+impl zwp_keyboard_shortcuts_inhibit_manager_v1::Handler for State {
+    fn inhibit_shortcuts(&mut self, cx: Cx, id: Obj, surface: u32, _: u32) -> Res {
+        let surface = (cx.client, surface);
+        if self.states::<ShortcutsInhibitor>().any(|i| i.2.surface == surface) {
+            let code = zwp_keyboard_shortcuts_inhibit_manager_v1::error::ALREADY_INHIBITED;
+            return Err(cx.error(code, "the surface already inhibits shortcuts"));
+        }
+        self.set((cx.client, id.id), ShortcutsInhibitor { surface, active: false });
+        update_inhibitors(self);
+        Ok(())
+    }
+}
+
+pub fn update_inhibitors(st: &mut State) {
+    let focus = st.seat.keyboard_focus.filter(|_| !session_lock::locked(st));
+    st.each::<ShortcutsInhibitor>(|out, obj, i| {
+        let active = Some(i.surface) == focus;
+        match (std::mem::replace(&mut i.active, active), active) {
+            (false, true) => zwp_keyboard_shortcuts_inhibitor_v1::active(out, obj),
+            (true, false) => zwp_keyboard_shortcuts_inhibitor_v1::inactive(out, obj),
+            _ => {}
+        }
+    });
 }
 
 pub fn motion(st: &mut State, x: f64, y: f64) {
@@ -496,9 +437,8 @@ pub fn rehover(st: &mut State) {
     if let Some((surface, true)) = constraints::active(st)
         && let Some(r) = scene::surface_rect(st, surface).filter(|r| r.w > 0 && r.h > 0)
     {
-        let pin = |from: i32, local: f64, to: i32| (f64::from(from) + local).clamp(from.into(), f64::from(to - 1));
         let (sx, sy) = st.seat.local;
-        st.seat.pointer = Some((pin(r.x, sx, r.right()), pin(r.y, sy, r.bottom())));
+        st.seat.pointer = Some(constraints::clamp(r, (f64::from(r.x) + sx, f64::from(r.y) + sy)));
     }
     if let Some((x, y)) = st.seat.pointer {
         hover(st, x, y, false);
@@ -554,8 +494,7 @@ fn hover(st: &mut State, x: f64, y: f64, moved: bool) {
     }
     let (time, warp) = (st.time(), !moved && !entered);
     let locked = constraints::active(st) == Some((focus, true));
-    let Some(client) = st.clients.get_mut(&focus.0) else { return };
-    client.each(Interface::WlPointer, |out, p| {
+    st.each_of(focus.0, Interface::WlPointer, |out, p| {
         match (warp && p.version >= 11, locked) {
             (true, _) => wl_pointer::warp(out, p, sx.into(), sy.into()),
             (false, false) => wl_pointer::motion(out, p, time, sx.into(), sy.into()),
@@ -576,8 +515,7 @@ pub fn warp_to_center(st: &mut State, r: Rect) {
     }
     let (x, y) = (f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
     constraints::yield_to_warp(st, x, y);
-    hover(st, x, y, false);
-    st.render_dirty = true;
+    warp_to(st, x, y);
 }
 
 pub fn move_pointer(st: &mut State, dx: f64, dy: f64) {
@@ -587,35 +525,36 @@ pub fn move_pointer(st: &mut State, dx: f64, dy: f64) {
     });
     let Some((x, y)) = start else { return };
     let (nx, ny) = (x + dx, y + dy);
-    let target = match crate::output::at(st, nx, ny) {
-        Some(_) => (nx, ny),
-        None => match crate::output::at(st, x, y).map(|o| o.rect) {
-            Some(r) => {
-                (nx.clamp(r.x.into(), f64::from(r.right() - 1)), ny.clamp(r.y.into(), f64::from(r.bottom() - 1)))
-            }
-            None => return,
-        },
+    let target = match (crate::output::at(st, nx, ny), crate::output::at(st, x, y)) {
+        (Some(_), _) => (nx, ny),
+        (None, Some(o)) => constraints::clamp(o.rect, (nx, ny)),
+        (None, None) => return,
     };
     motion(st, target.0, target.1);
 }
 
 impl wp_pointer_warp_v1::Handler for State {
     fn warp_pointer(&mut self, cx: Cx, surface: u32, _: u32, x: Fixed, y: Fixed, serial: u32) {
-        if self.seat.pointer_client() == Some(cx.client)
+        let key = (cx.client, surface);
+        if self.seat.pointer_focus == Some(key)
             && serial == self.seat.enter_serial
-            && !matches!(constraints::active(self), Some((_, true)))
-            && let Some(rect) = scene::surface_rect(self, (cx.client, surface))
+            && let Some(rect) = scene::surface_rect(self, key)
         {
             let (x, y) = (f64::from(rect.x) + f64::from(x), f64::from(rect.y) + f64::from(y));
-            if rect.contains(x, y) {
+            let allowed = match constraints::active(self) {
+                Some((_, true)) => false,
+                Some((k, false)) => constraints::confine(self, k, (x, y)) == (x, y),
+                None => true,
+            };
+            if allowed && rect.contains(x, y) {
                 warp_to(self, x, y);
             }
         }
     }
 }
 
-pub fn holds_button(st: &State, c: ClientId) -> bool {
-    st.seat.buttons > 0 && st.seat.pointer_client() == Some(c)
+pub fn grabbed(st: &State, key: Key, serial: u32) -> bool {
+    st.seat.buttons > 0 && st.seat.grab.or(st.seat.pointer_focus) == Some(key) && recent_input(st, key.0, serial)
 }
 
 pub fn leave_focus(st: &mut State) {
@@ -636,10 +575,10 @@ pub fn button(st: &mut State, button: u32, pressed: bool) {
         }
         return;
     }
-    if pressed && !session_lock::locked(st) {
-        click(st);
-    }
     if !session_lock::locked(st) {
+        if pressed {
+            click(st);
+        }
         let mut cx = wm::Cx::default();
         let consumed = st.policy.wm().button(st.seat.hit, button, pressed, &mut cx);
         st.shell.dirty = true;
@@ -658,7 +597,11 @@ fn deliver_button(st: &mut State, button: u32, pressed: bool) {
     if !pressed && st.seat.swallowed.remove(&button) || st.seat.swallowed.contains(&button) {
         return;
     }
-    let Some(focus) = pointer_target(st) else { return };
+    let target = if pressed { pointer_target(st) } else { st.seat.pressed.remove(&button) };
+    let Some(focus) = target else { return };
+    if pressed {
+        st.seat.pressed.insert(button, focus);
+    }
     let (serial, time) = (input_serial(st, focus.0), st.time());
     let state = if pressed { wl_pointer::button_state::PRESSED } else { wl_pointer::button_state::RELEASED };
     pointers(st, focus.0, |out, p| wl_pointer::button(out, p, serial, time, button, state));
@@ -702,7 +645,7 @@ pub fn scroll(st: &mut State, scroll: Scroll) {
 
 fn click(st: &mut State) {
     let target = st.seat.pointer_focus;
-    let role = target.and_then(|k| st.surfaces.get(&k)).map(|s| &s.role);
+    let role = target.and_then(|k| st.role(k));
     let (popup, layer) = (matches!(role, Some(Role::Popup(_))), matches!(role, Some(Role::Layer(_))));
     let window = target.and_then(|k| xdg::window_of(st, k));
     if !popup && st.popups.iter().any(|k| Some(k.0) != target.map(|t| t.0)) {
@@ -717,13 +660,46 @@ pub fn surface_gone(st: &mut State, key: Key) {
     if matches!(st.cursor, Cursor::Surface { key: k, .. } if k == key) {
         st.cursor = Cursor::Named("default");
     }
-    for focus in [&mut st.seat.keyboard_focus, &mut st.seat.layer_focus] {
-        if *focus == Some(key) {
-            *focus = None;
-        }
+    st.seat.layer_focus.take_if(|k| *k == key);
+    if st.seat.keyboard_focus == Some(key) {
+        set_keyboard_focus(st, None);
     }
     if st.seat.pointer_focus == Some(key) {
+        if matches!(st.cursor, Cursor::Surface { key: k, .. } if k.0 == key.0) {
+            st.cursor = Cursor::Named("default");
+        }
         (st.seat.pointer_focus, st.seat.grab) = (None, None);
         rehover(st);
     }
+}
+
+fn gesture(st: &mut State, gesture: Gesture) {
+    idle_notify::activity(st);
+    if let Gesture::Begin(kind, _) = gesture {
+        st.seat.gesture = pointer_target(st).map(|surface| (kind, surface));
+    }
+    let locked = session_lock::locked(st);
+    let Some((kind, surface)) = st.seat.gesture.filter(|g| !locked || pointer_target(st) == Some(g.1)) else { return };
+    if let Gesture::End(_) = gesture {
+        st.seat.gesture = None;
+    }
+    let (serial, time) = (st.next_serial(), st.time());
+    let interface = match kind {
+        GestureKind::Swipe => Interface::ZwpPointerGestureSwipeV1,
+        GestureKind::Pinch => Interface::ZwpPointerGesturePinchV1,
+        GestureKind::Hold => Interface::ZwpPointerGestureHoldV1,
+    };
+    st.each_of(surface.0, interface, |out, obj| match (kind, gesture) {
+        (GestureKind::Swipe, Gesture::Begin(_, n)) => swipe::begin(out, obj, serial, time, surface.1, n),
+        (GestureKind::Swipe, Gesture::Update { dx, dy, .. }) => swipe::update(out, obj, time, dx.into(), dy.into()),
+        (GestureKind::Swipe, Gesture::End(c)) => swipe::end(out, obj, serial, time, c.into()),
+        (GestureKind::Pinch, Gesture::Begin(_, n)) => pinch::begin(out, obj, serial, time, surface.1, n),
+        (GestureKind::Pinch, Gesture::Update { dx, dy, scale, rotation }) => {
+            pinch::update(out, obj, time, dx.into(), dy.into(), scale.into(), rotation.into())
+        }
+        (GestureKind::Pinch, Gesture::End(c)) => pinch::end(out, obj, serial, time, c.into()),
+        (GestureKind::Hold, Gesture::Begin(_, n)) => hold::begin(out, obj, serial, time, surface.1, n),
+        (GestureKind::Hold, Gesture::End(c)) => hold::end(out, obj, serial, time, c.into()),
+        (GestureKind::Hold, Gesture::Update { .. }) => {}
+    });
 }

@@ -13,7 +13,6 @@ use std::{
 use wire::{DISPLAY, Error, wl_display, wl_shm};
 
 const MAX_CLIENT_POOLS: usize = 256;
-const MAX_SIZE: i32 = 16384;
 
 struct Slot {
     start: AtomicUsize,
@@ -81,10 +80,10 @@ impl Pool {
         Ok(pool)
     }
 
-    pub fn resize(&self, size: i32) -> Result<(), (u32, String)> {
+    pub fn resize(&self, size: i32) -> Result<(), String> {
         match usize::try_from(size) {
-            Ok(len) if len >= self.len.get() => self.map(size).map_err(|e| (wl_shm::error::INVALID_FD, e)),
-            _ => Err((wl_shm::error::INVALID_STRIDE, format!("pools cannot shrink to {size}"))),
+            Ok(len) if len >= self.len.get() => self.map(size),
+            _ => Err(format!("pools cannot shrink to {size}")),
         }
     }
 
@@ -131,7 +130,7 @@ pub struct ShmBuffer {
     offset: usize,
     size: (i32, i32),
     stride: usize,
-    opaque: bool,
+    pub opaque: bool,
 }
 
 impl ShmBuffer {
@@ -142,14 +141,11 @@ impl ShmBuffer {
             _ => return Err((wl_shm::error::INVALID_FORMAT, format!("unsupported format {format}"))),
         };
         let (w, h) = size;
-        let valid = |v| (1..=MAX_SIZE).contains(&v);
-        let fits = valid(w) && valid(h) && offset >= 0 && i64::from(stride) >= i64::from(w) * 4;
+        let fits = w > 0 && h > 0 && offset >= 0 && i64::from(stride) >= i64::from(w) * 4;
         let end = i64::from(offset) + i64::from(stride) * i64::from(h - 1) + i64::from(w) * 4;
         if !fits || end > pool.len.get() as i64 {
-            return Err((
-                wl_shm::error::INVALID_STRIDE,
-                format!("buffer {w}x{h} stride {stride} offset {offset} exceeds pool"),
-            ));
+            let message = format!("buffer {w}x{h} stride {stride} offset {offset} exceeds pool");
+            return Err((wl_shm::error::INVALID_STRIDE, message));
         }
         Ok(Self { pool, offset: offset as usize, size, stride: stride as usize, opaque })
     }

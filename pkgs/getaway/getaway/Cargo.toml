@@ -10,4 +10,4 @@ env_logger = { version = "0.11", default-features = false }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 server = { package = "getaway-server", path = "../server" }
 wm = { package = "getaway-wm", path = "../wm" }
-wm-tree = { package = "getaway-wm-tree", path = "../wm-tree" }
+wm-tiles = { package = "getaway-wm-tiles", path = "../wm-tiles" }

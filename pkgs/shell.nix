@@ -1,5 +1,5 @@
 # the development shell for all rust projects under pkgs/ (`nix develop .#rust`,
-# or direnv through pkgs/.envrc); the test tools run getaway nested in a headless sway
+# or direnv through pkgs/.envrc); getaway's tests run in-process (cargo test -p getaway-tests)
 { inputs, pkgs }:
 let
   rustBin = inputs.rust-overlay.lib.mkRustBin { } pkgs;
@@ -28,13 +28,10 @@ pkgs.mkShell {
     shaderc
     pkg-config
 
-    sway-unwrapped
     grim
-    wtype
     foot
     wayland-utils
     wl-clipboard
-    wlrctl
     wlr-randr
     xwayland-satellite
     xwayland

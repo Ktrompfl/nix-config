@@ -1,5 +1,5 @@
 [package]
-name = "getaway-wm-tree"
+name = "getaway-wm-tiles"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

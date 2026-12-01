@@ -62,21 +62,18 @@ const PROTOCOLS: &[&str] = &[
     "wayland-protocols/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml",
     "wayland-protocols/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml",
     "wayland-protocols/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml",
+    "wayland-protocols/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml",
+    "wayland-protocols/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml",
     "wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml",
     "wayland-protocols/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml",
     "wayland-protocols/unstable/primary-selection/primary-selection-unstable-v1.xml",
     "wayland-protocols/unstable/relative-pointer/relative-pointer-unstable-v1.xml",
     "wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml",
     "wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml",
-    "wlr-protocols/unstable/wlr-data-control-unstable-v1.xml",
-    "wlr-protocols/unstable/wlr-foreign-toplevel-management-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-gamma-control-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-output-management-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-output-power-management-unstable-v1.xml",
-    "wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml",
-    "plasma-wayland-protocols/server-decoration.xml",
-    "wlroots/virtual-keyboard-unstable-v1.xml",
 ];
 
 const UNSERVED: &[&str] = &["wl_shell", "wl_shell_surface"];
@@ -91,7 +88,8 @@ fn main() {
         interfaces.extend(parse(&xml).into_iter().filter(|i| !UNSERVED.contains(&i.name.as_str())));
     }
     let mut code = String::new();
-    interfaces.iter().for_each(|i| emit(&mut code, i));
+    let known: std::collections::HashSet<&str> = interfaces.iter().map(|i| i.name.as_str()).collect();
+    interfaces.iter().for_each(|i| emit(&mut code, i, &known));
     emit_dispatch(&mut code, &interfaces);
     fs::write(Path::new(&env::var("OUT_DIR").unwrap()).join("protocols.rs"), code).unwrap();
 }
@@ -120,17 +118,14 @@ fn parse(xml: &str) -> Vec<Interface> {
             }),
             tag @ (b"request" | b"event") => {
                 in_event = tag == b"event";
-                let message = Message {
+                let current = current.unwrap();
+                let messages = if in_event { &mut current.events } else { &mut current.requests };
+                messages.push(Message {
                     name: attr(&e, "name").unwrap(),
                     since: attr(&e, "since").map_or(1, |s| s.parse().unwrap()),
                     destructor: attr(&e, "type").as_deref() == Some("destructor"),
                     args: vec![],
-                };
-                let current = current.unwrap();
-                match in_event {
-                    true => current.events.push(message),
-                    false => current.requests.push(message),
-                }
+                });
             }
             b"arg" => {
                 let current = current.unwrap();
@@ -152,11 +147,11 @@ fn parse(xml: &str) -> Vec<Interface> {
     }
 }
 
-fn emit(code: &mut String, i: &Interface) {
+fn emit(code: &mut String, i: &Interface, known: &std::collections::HashSet<&str>) {
     let name = &i.name;
     writeln!(code, "pub mod {name} {{\n#![allow(clippy::all, unused)]\nuse crate::*;").unwrap();
     writeln!(code, "pub const NAME: &str = \"{name}\";\npub const VERSION: u32 = {};", i.version).unwrap();
-    emit_requests(code, &i.requests);
+    emit_requests(code, &i.requests, known);
     for (opcode, event) in i.events.iter().enumerate() {
         emit_event(code, opcode, event);
     }
@@ -171,17 +166,11 @@ fn emit(code: &mut String, i: &Interface) {
     code.push_str("}\n");
 }
 
-fn emit_requests(code: &mut String, requests: &[Message]) {
+fn emit_requests(code: &mut String, requests: &[Message], known: &std::collections::HashSet<&str>) {
     code.push_str("pub trait Handler {\n");
     for r in requests {
-        let name = ident(&r.name);
-        if r.destructor {
-            let params: String = r.args.iter().map(|a| format!(", _: {}", request_arg(a).0)).collect();
-            writeln!(code, "fn {name}(&mut self, _: Cx{params}) -> impl Reply {{}}").unwrap();
-            continue;
-        }
         let params: String = r.args.iter().map(|a| format!(", {}: {}", ident(&a.name), request_arg(a).0)).collect();
-        writeln!(code, "fn {name}(&mut self, cx: Cx{params}) -> impl Reply;").unwrap();
+        writeln!(code, "fn {}(&mut self, cx: Cx{params}) -> impl Reply {{}}", ident(&r.name)).unwrap();
     }
     code.push_str(
         "}\npub fn dispatch<H: Handler + Server>(h_: &mut H, cx_: Cx, m_: &mut Msg) -> Result<bool, Error> {\n",
@@ -198,6 +187,17 @@ fn emit_requests(code: &mut String, requests: &[Message]) {
             writeln!(code, "let {name} = a_.{}.map_err(bad_)?;", request_arg(a).1).unwrap();
         }
         for (a, name) in r.args.iter().zip(&names) {
+            if let ("object", Some(interface)) = (a.ty.as_str(), &a.interface)
+                && known.contains(interface.as_str())
+            {
+                let value = if a.nullable { name.clone() } else { format!("Some({name})") };
+                let interface = camel(interface);
+                writeln!(
+                    code,
+                    "if let Some(id_) = {value} && h_.connection(cx_.client).get_of(id_, Interface::{interface}).is_none() {{ return Err(Error::new(DISPLAY.id, wl_display::error::INVALID_OBJECT, format!(\"{{id_}} is not a {{}}\", Interface::{interface}.name()))); }}"
+                )
+                .unwrap();
+            }
             if let ("new_id", Some(interface)) = (a.ty.as_str(), &a.interface) {
                 let interface = camel(interface);
                 writeln!(

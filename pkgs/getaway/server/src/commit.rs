@@ -1,7 +1,5 @@
 use crate::{
-    Key, State,
-    client::Data,
-    output,
+    Key, State, output,
     surface::{self, Pending},
     sys::{self, Drm, Timeline},
 };
@@ -17,20 +15,29 @@ use wire::*;
 pub type Point = (Rc<Timeline>, u64);
 
 const MARGIN: u64 = 1_000_000;
+const MAX_QUEUED: usize = 32;
 
 pub struct Queued {
     pub pending: Pending,
     fences: Vec<u64>,
-    wait_barrier: bool,
-    not_before: Option<u64>,
 }
 
-pub fn submit(st: &mut State, key: Key, pending: Pending) {
-    let fences = fences(&pending).into_iter().filter(|f| !sys::signaled(f)).filter_map(|f| watch(st, key, f)).collect();
-    let (wait_barrier, not_before) = (pending.fifo_wait, pending.timestamp);
+pub fn submit(st: &mut State, key: Key, mut pending: Pending) {
     let Some(s) = st.surfaces.get_mut(&key) else { return };
-    s.queue.push_back(Queued { pending, fences, wait_barrier, not_before });
-    st.queued.insert(key);
+    if s.queue.len() >= MAX_QUEUED
+        && let Some(mut older) = s.queue.pop_back()
+    {
+        for token in older.fences {
+            if let Some((_, fence)) = st.fences.remove(&token) {
+                let _ = epoll::delete(&st.epoll, &fence);
+            }
+        }
+        surface::merge(st, key.0, &mut older.pending, pending);
+        pending = older.pending;
+    }
+    let fences = fences(&pending).into_iter().filter(|f| !sys::signaled(f)).filter_map(|f| watch(st, key, f)).collect();
+    let Some(s) = st.surfaces.get_mut(&key) else { return };
+    s.queue.push_back(Queued { pending, fences });
     advance(st, key);
 }
 
@@ -71,28 +78,18 @@ pub fn signaled(st: &mut State, token: u64) {
 fn advance(st: &mut State, key: Key) {
     loop {
         let now = monotonic_ns();
-        let Some(s) = st.surfaces.get(&key) else {
-            st.queued.remove(&key);
-            return;
-        };
+        let Some(s) = st.surfaces.get(&key) else { return };
         let ready = s.queue.front().and_then(|q| latchable(q, s)).is_some_and(|t| latch_at(st, key, t, now) <= now);
         if !ready {
-            if s.queue.is_empty() {
-                st.queued.remove(&key);
-            }
             return;
         }
         let q = st.surfaces.get_mut(&key).and_then(|s| s.queue.pop_front()).expect("ready implies a queued commit");
-        if q.pending.fifo_barrier {
-            let barrier = barrier(st, key);
-            st.surfaces.get_mut(&key).expect("checked above").barrier = barrier;
-        }
         st.profile.commit();
         surface::latch(st, key, q.pending);
     }
 }
 
-fn barrier(st: &State, key: Key) -> Vec<(OutputId, u64)> {
+pub fn barrier(st: &State, key: Key) -> Vec<(OutputId, u64)> {
     let on = st.surfaces.get(&key).map(|s| s.outputs.as_slice()).unwrap_or_default();
     let outputs = st.outputs.iter().filter(|o| o.enabled && !o.off && (on.is_empty() || on.contains(&o.id)));
     outputs.map(|o| (o.id, o.frames + 1 + u64::from(!st.backend.ready(o.id)))).collect()
@@ -115,7 +112,7 @@ pub fn presented(st: &mut State, output: OutputId) {
 }
 
 fn latchable(q: &Queued, s: &surface::Surface) -> Option<u64> {
-    (q.fences.is_empty() && !(q.wait_barrier && !s.barrier.is_empty())).then_some(q.not_before.unwrap_or(0))
+    (q.fences.is_empty() && !(q.pending.fifo_wait && !s.barrier.is_empty())).then_some(q.pending.timestamp.unwrap_or(0))
 }
 
 fn latch_at(st: &State, key: Key, target: u64, now: u64) -> u64 {
@@ -136,31 +133,27 @@ fn next_vblank(st: &State, key: Key, now: u64) -> Option<(u64, u64)> {
     Some((next + period * u64::from(!st.backend.ready(o.id)), period))
 }
 
-fn due(st: &State) -> impl Iterator<Item = (Key, u64)> + '_ {
-    let now = monotonic_ns();
-    st.queued.iter().filter_map(move |&key| {
-        let s = st.surfaces.get(&key)?;
-        Some((key, latch_at(st, key, latchable(s.queue.front()?, s)?, now)))
-    })
+fn due(st: &State, now: u64) -> impl Iterator<Item = (Key, u64)> + '_ {
+    st.surfaces.iter().filter_map(move |(&key, s)| Some((key, latch_at(st, key, latchable(s.queue.front()?, s)?, now))))
 }
 
 pub fn check(st: &mut State) {
     let now = monotonic_ns();
-    let due: Vec<Key> = due(st).filter(|d| d.1 <= now).map(|d| d.0).collect();
+    let due: Vec<Key> = due(st, now).filter(|d| d.1 <= now).map(|d| d.0).collect();
     due.into_iter().for_each(|k| advance(st, k));
 }
 
 pub fn deadline(st: &State) -> Option<Instant> {
-    let wait = due(st).map(|d| d.1).min()?.saturating_sub(monotonic_ns());
+    let now = monotonic_ns();
+    let wait = due(st, now).map(|d| d.1).min()?.saturating_sub(now);
     Some(Instant::now() + std::time::Duration::from_nanos(wait))
 }
 
 pub fn queued(st: &State) -> usize {
-    st.queued.iter().filter_map(|k| st.surfaces.get(k)).map(|s| s.queue.len()).sum()
+    st.surfaces.values().map(|s| s.queue.len()).sum()
 }
 
 pub fn forget(st: &mut State, key: Key) {
-    st.queued.remove(&key);
     for (_, (_, fence)) in st.fences.extract_if(|_, f| f.0 == key) {
         let _ = epoll::delete(&st.epoll, &fence);
     }
@@ -191,33 +184,25 @@ impl wp_linux_drm_syncobj_manager_v1::Handler for State {
             self.drm = Some(Drm::open(self.renderer.render_node()).map_err(invalid)?);
         }
         let timeline = Timeline::import(self.drm.as_ref().expect("opened above"), &fd).map_err(invalid)?;
-        self.set((cx.client, id.id), Data::Timeline(Rc::new(timeline)));
+        self.set((cx.client, id.id), Rc::new(timeline));
         Ok(())
     }
 }
 
-impl wp_linux_drm_syncobj_timeline_v1::Handler for State {}
-
-fn sync_point(st: &mut State, cx: Cx, timeline: u32, hi: u32, lo: u32) -> Option<Point> {
-    let Some(Data::Timeline(timeline)) = st.data_mut((cx.client, timeline)) else { return None };
-    Some((timeline.clone(), (u64::from(hi) << 32) | u64::from(lo)))
+fn set_point(st: &mut State, cx: Cx, id: u32, hi: u32, lo: u32, slot: fn(&mut Pending) -> &mut Option<Point>) -> Res {
+    let Some(timeline) = st.get::<Rc<Timeline>>((cx.client, id)) else { return Ok(()) };
+    let point = (timeline.clone(), (u64::from(hi) << 32) | u64::from(lo));
+    let code = Some(wp_linux_drm_syncobj_surface_v1::error::NO_SURFACE);
+    surface::with_pending(st, cx, code, |p| *slot(p) = Some(point))
 }
 
 impl wp_linux_drm_syncobj_surface_v1::Handler for State {
     fn set_acquire_point(&mut self, cx: Cx, timeline: u32, point_hi: u32, point_lo: u32) -> Res {
-        let point = sync_point(self, cx, timeline, point_hi, point_lo);
-        if let Some(s) = surface::extended(self, cx, Some(wp_linux_drm_syncobj_surface_v1::error::NO_SURFACE))? {
-            s.pending.acquire = point;
-        }
-        Ok(())
+        set_point(self, cx, timeline, point_hi, point_lo, |p| &mut p.acquire)
     }
 
     fn set_release_point(&mut self, cx: Cx, timeline: u32, point_hi: u32, point_lo: u32) -> Res {
-        let point = sync_point(self, cx, timeline, point_hi, point_lo);
-        if let Some(s) = surface::extended(self, cx, Some(wp_linux_drm_syncobj_surface_v1::error::NO_SURFACE))? {
-            s.pending.release = point;
-        }
-        Ok(())
+        set_point(self, cx, timeline, point_hi, point_lo, |p| &mut p.release.point)
     }
 }
 
@@ -226,7 +211,7 @@ pub fn check_points(s: &surface::Surface, pending: &Pending) -> Res {
     let Some(id) = s.syncobj else { return Ok(()) };
     let error = |code, message| Err(Error::new(id, code, message));
     let buffer = pending.attached();
-    match (buffer, &pending.acquire, &pending.release) {
+    match (buffer, &pending.acquire, &pending.release.point) {
         (None, None, None) => Ok(()),
         (None, ..) => error(NO_BUFFER, "sync points without a buffer"),
         (Some(b), ..) if b.dmabuf().is_none() => error(UNSUPPORTED_BUFFER, "explicit sync needs a dmabuf"),
@@ -247,17 +232,11 @@ impl wp_fifo_manager_v1::Handler for State {
 
 impl wp_fifo_v1::Handler for State {
     fn set_barrier(&mut self, cx: Cx) -> Res {
-        if let Some(s) = surface::extended(self, cx, Some(wp_fifo_v1::error::SURFACE_DESTROYED))? {
-            s.pending.fifo_barrier = true;
-        }
-        Ok(())
+        surface::with_pending(self, cx, Some(wp_fifo_v1::error::SURFACE_DESTROYED), |p| p.fifo_barrier = true)
     }
 
     fn wait_barrier(&mut self, cx: Cx) -> Res {
-        if let Some(s) = surface::extended(self, cx, Some(wp_fifo_v1::error::SURFACE_DESTROYED))? {
-            s.pending.fifo_wait = true;
-        }
-        Ok(())
+        surface::with_pending(self, cx, Some(wp_fifo_v1::error::SURFACE_DESTROYED), |p| p.fifo_wait = true)
     }
 }
 
@@ -274,9 +253,8 @@ impl wp_commit_timer_v1::Handler for State {
         let Some(s) = surface::extended(self, cx, Some(SURFACE_DESTROYED))? else { return Ok(()) };
         cx.error_if(s.pending.timestamp.is_some(), TIMESTAMP_EXISTS, "timestamp already set")?;
         let sec = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
-        let ns = sec.checked_mul(1_000_000_000).and_then(|ns| ns.checked_add(u64::from(tv_nsec)));
-        let ns = ns.filter(|_| tv_nsec < 1_000_000_000);
-        s.pending.timestamp = Some(ns.ok_or(cx.error(INVALID_TIMESTAMP, "timestamp out of range"))?);
+        cx.error_if(tv_nsec >= 1_000_000_000, INVALID_TIMESTAMP, "tv_nsec out of range")?;
+        s.pending.timestamp = Some(sec.saturating_mul(1_000_000_000).saturating_add(u64::from(tv_nsec)));
         Ok(())
     }
 }
@@ -290,16 +268,11 @@ impl wp_tearing_control_manager_v1::Handler for State {
 
 impl wp_tearing_control_v1::Handler for State {
     fn set_presentation_hint(&mut self, cx: Cx, hint: u32) -> Res {
-        if let Some(s) = surface::extended(self, cx, None)? {
-            s.pending.state.tearing = Some(hint == wp_tearing_control_v1::presentation_hint::ASYNC);
-        }
-        Ok(())
+        let tearing = hint == wp_tearing_control_v1::presentation_hint::ASYNC;
+        surface::with_pending(self, cx, None, |p| p.state.tearing = Some(tearing))
     }
 
     fn destroy(&mut self, cx: Cx) -> Res {
-        if let Some(s) = surface::extended(self, cx, None)? {
-            s.pending.state.tearing = Some(false);
-        }
-        Ok(())
+        surface::with_pending(self, cx, None, |p| p.state.tearing = Some(false))
     }
 }

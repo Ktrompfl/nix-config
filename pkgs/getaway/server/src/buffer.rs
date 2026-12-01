@@ -20,6 +20,7 @@ static SERIALS: AtomicU64 = AtomicU64::new(0);
 pub struct Buffer {
     pub id: u32,
     pub serial: u64,
+    pub y_invert: bool,
     data: Data,
     texture: Cell<Option<TexId>>,
     damage: Cell<Rect>,
@@ -33,7 +34,7 @@ impl Buffer {
         let serial = SERIALS.fetch_add(1, Relaxed) + 1;
         let damage = Cell::new(Rect::default());
         let (texture, last, sampled) = (Cell::new(texture), Cell::new(None), Cell::new(0));
-        Self { id, serial, data, texture, damage, last, sampled, garbage }
+        Self { id, serial, y_invert: false, data, texture, damage, last, sampled, garbage }
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -41,6 +42,14 @@ impl Buffer {
             Data::Shm(shm) => shm.size(),
             Data::Dmabuf(dmabuf) => dmabuf.size,
             Data::Pixel(_) => (1, 1),
+        }
+    }
+
+    pub fn opaque(&self) -> bool {
+        match &self.data {
+            Data::Shm(shm) => shm.opaque,
+            Data::Dmabuf(dmabuf) => dmabuf.format as u8 == b'X',
+            Data::Pixel(p) => p.data[0] >> 24 == 0xff,
         }
     }
 

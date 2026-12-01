@@ -2,10 +2,9 @@ use crate::commit::{self, Point, Queued};
 use crate::{
     ClientId, Key, State,
     buffer::Buffer,
-    client::Data,
     constraints,
     privileged::{
-        layer_shell::{self, Layer, LayerChanges},
+        layer_shell::{self, Layer},
         session_lock,
     },
     seat, shell,
@@ -18,7 +17,6 @@ use wm::{Rect, Region};
 pub mod configure;
 
 const HISTORY: usize = 8;
-const MAX_QUEUED: usize = 32;
 const MAX_DAMAGE: i64 = 1 << 20;
 
 macro_rules! double_buffered {
@@ -42,8 +40,6 @@ macro_rules! double_buffered {
         }
     };
 }
-pub(crate) use double_buffered;
-
 double_buffered! {
     Changes => Latched {
         scale: i32 = 1,
@@ -58,17 +54,21 @@ double_buffered! {
         configure: Option<u32> = None,
         pointer_hint: Option<(u32, (f64, f64))> = None,
         pointer_region: Option<(u32, Option<Region>)> = None,
+        layer_size: (u32, u32) = (0, 0),
+        anchor: u32 = 0,
+        zone: i32 = 0,
+        margin: [i32; 4] = [0; 4],
+        keyboard: u32 = 0,
+        layer: u32 = 0,
     }
 }
 
 #[derive(Default)]
 pub struct Pending {
     pub state: Changes,
-    pub layer: LayerChanges,
     buffer: Option<Option<Rc<Buffer>>>,
-    releases: Vec<u32>,
     pub acquire: Option<Point>,
-    pub release: Option<Point>,
+    pub release: Release,
     callbacks: Vec<u32>,
     pub feedbacks: Vec<u32>,
     offset: (i32, i32),
@@ -91,7 +91,7 @@ impl Pending {
 
 #[derive(Default)]
 pub struct Release {
-    point: Option<Point>,
+    pub point: Option<Point>,
     callbacks: Vec<u32>,
 }
 
@@ -104,7 +104,7 @@ pub struct Surface {
     cached: Option<Pending>,
     pub state: Latched,
     pub buffer: Option<Rc<Buffer>>,
-    releases: Vec<u32>,
+    release: Release,
     pub callbacks: Vec<u32>,
     pub feedbacks: Vec<u32>,
     pub children: Vec<u32>,
@@ -117,8 +117,8 @@ pub struct Surface {
     pub constraint: Option<constraints::Constraint>,
     pub queue: VecDeque<Queued>,
     pub barrier: Vec<(backend::OutputId, u64)>,
-    release_point: Option<Point>,
     pub commits: u64,
+    pub drawn: u64,
     history: VecDeque<Rect>,
     pub outputs: Vec<backend::OutputId>,
     pub entered: Vec<u32>,
@@ -146,23 +146,23 @@ impl Surface {
     pub fn source(&self) -> [f64; 4] {
         let (w, h) = self.buffer.as_ref().map_or((0, 0), |b| b.size());
         let (w, h) = (f64::from(w), f64::from(h));
-        let Some(source) = self.state.source else { return [0.0, 0.0, w, h] };
-        let [x, y, sw, sh] = source.map(|v| v * f64::from(self.state.scale));
-        match self.state.transform {
-            1 => [y, h - x - sw, sh, sw],
-            2 => [w - x - sw, h - y - sh, sw, sh],
-            3 => [w - y - sh, x, sh, sw],
-            4 => [w - x - sw, y, sw, sh],
-            5 => [y, x, sh, sw],
-            6 => [x, h - y - sh, sw, sh],
-            7 => [w - y - sh, h - x - sw, sh, sw],
-            _ => [x, y, sw, sh],
+        let [x, y, sw, sh] = self.state.source.map_or([0.0, 0.0, w, h], |source| {
+            let [x, y, sw, sh] = source.map(|v| v * f64::from(self.state.scale));
+            match self.state.transform {
+                1 => [y, h - x - sw, sh, sw],
+                2 => [w - x - sw, h - y - sh, sw, sh],
+                3 => [w - y - sh, x, sh, sw],
+                4 => [w - x - sw, y, sw, sh],
+                5 => [y, x, sh, sw],
+                6 => [x, h - y - sh, sw, sh],
+                7 => [w - y - sh, h - x - sw, sh, sw],
+                _ => [x, y, sw, sh],
+            }
+        });
+        match self.buffer.as_ref().is_some_and(|b| b.y_invert) {
+            true => [x, h - y, sw, -sh],
+            false => [x, y, sw, sh],
         }
-    }
-
-    fn stack(&self) -> Vec<Option<u32>> {
-        let (below, above) = self.children.split_at(self.below.min(self.children.len()));
-        below.iter().copied().map(Some).chain([None]).chain(above.iter().copied().map(Some)).collect()
     }
 
     fn all_children(&self) -> Vec<u32> {
@@ -204,15 +204,13 @@ pub enum Role {
     DndIcon,
 }
 
-impl Role {
-    pub fn take_toplevel(&mut self) -> Option<Toplevel> {
-        match mem::take(self) {
-            Role::Toplevel(t) => Some(t),
-            other => {
-                *self = other;
-                None
-            }
-        }
+impl State {
+    pub fn role(&self, key: Key) -> Option<&Role> {
+        Some(&self.surfaces.get(&key)?.role)
+    }
+
+    pub fn role_mut(&mut self, key: Key) -> Option<&mut Role> {
+        Some(&mut self.surfaces.get_mut(&key)?.role)
     }
 }
 
@@ -222,20 +220,22 @@ fn clamped(x: i64, y: i64, w: i64, h: i64) -> Rect {
 }
 
 impl wl_surface::Handler for State {
+    fn destroy(&mut self, cx: Cx) -> Res {
+        let live = matches!(self.role(cx.key()), Some(Role::Subsurface { id, .. }) if *id != 0);
+        cx.error_if(live, wl_surface::error::DEFUNCT_ROLE_OBJECT, "surface destroyed before its wl_subsurface")
+    }
+
     fn attach(&mut self, cx: Cx, buffer: Option<u32>, x: i32, y: i32) -> Res {
         if cx.obj.version >= 5 && (x, y) != (0, 0) {
             let message = "attach offset requires offset request";
             return Err(cx.error(wl_surface::error::INVALID_OFFSET, message));
         }
-        let unknown = |id| Error::new(DISPLAY.id, wl_display::error::INVALID_OBJECT, format!("{id} is not a buffer"));
-        let buffer = match buffer.map(|id| (id, self.data_mut((cx.client, id)))) {
-            None => None,
-            Some((_, Some(Data::Buffer(b)))) => Some(b.clone()),
-            Some((id, _)) => return Err(unknown(id)),
-        };
+        let buffer = buffer.and_then(|id| self.get::<Rc<Buffer>>((cx.client, id)).cloned());
         let pending = pending(self, cx);
         pending.buffer = Some(buffer);
-        pending.offset = (pending.offset.0 + x, pending.offset.1 + y);
+        if cx.obj.version < 5 {
+            pending.offset = (x, y);
+        }
         Ok(())
     }
 
@@ -249,8 +249,6 @@ impl wl_surface::Handler for State {
         pending(self, cx).callbacks.push(callback.id);
     }
 
-    fn set_opaque_region(&mut self, _: Cx, _: Option<u32>) {}
-
     fn set_input_region(&mut self, cx: Cx, region: Option<u32>) {
         let region = crate::base::region(self, cx.client, region);
         pending(self, cx).state.input = Some(region);
@@ -259,11 +257,8 @@ impl wl_surface::Handler for State {
     fn commit(&mut self, cx: Cx) -> Res {
         let key = cx.key();
         let s = self.surfaces.get(&key).expect("surface object has state");
-        if !s.pending.releases.is_empty() && s.pending.attached().is_none() {
+        if !s.pending.release.callbacks.is_empty() && s.pending.attached().is_none() {
             return Err(cx.error(wl_surface::error::NO_BUFFER, "release requested without a buffer"));
-        }
-        if s.queue.len() >= MAX_QUEUED {
-            return Err(Error::new(DISPLAY.id, wl_display::error::NO_MEMORY, "too many queued commits"));
         }
         commit::check_points(s, &s.pending)?;
         let next = upcoming(s).fold(s.state.clone(), |base, p| p.state.over(base));
@@ -271,7 +266,7 @@ impl wl_surface::Handler for State {
         let viewport = || extension(self, key, Interface::WpViewport).map_or(0, |v| v.id);
         check_buffer(cx.obj, viewport, s, &next, buffer)?;
         let size = buffer.and(size(&next, buffer));
-        layer_shell::check_commit(self, key, size)?;
+        layer_shell::check_commit(self, key, &next, size)?;
         let configure = xdg::check_commit(self, key, size.is_some())?;
         session_lock::check_commit(self, key, size)?;
         pending(self, cx).state.configure = Some(configure);
@@ -297,12 +292,11 @@ impl wl_surface::Handler for State {
     }
 
     fn offset(&mut self, cx: Cx, x: i32, y: i32) {
-        let pending = pending(self, cx);
-        pending.offset = (pending.offset.0 + x, pending.offset.1 + y);
+        pending(self, cx).offset = (x, y);
     }
 
     fn get_release(&mut self, cx: Cx, callback: Obj) {
-        pending(self, cx).releases.push(callback.id);
+        pending(self, cx).release.callbacks.push(callback.id);
     }
 }
 
@@ -323,7 +317,7 @@ fn check_buffer(obj: Obj, viewport: impl Fn() -> u32, s: &Surface, next: &Latche
     Ok(())
 }
 
-pub fn upcoming(s: &Surface) -> impl DoubleEndedIterator<Item = &Pending> {
+fn upcoming(s: &Surface) -> impl DoubleEndedIterator<Item = &Pending> {
     s.held.iter().chain(s.queue.iter().map(|q| &q.pending)).chain(&s.cached).chain([&s.pending])
 }
 
@@ -342,13 +336,14 @@ fn commit(st: &mut State, key: Key) {
     if !synced(st, key) {
         return commit::submit(st, key, pending);
     }
+    pending.fifo_wait = false;
     let mut cached = st.surfaces.get_mut(&key).and_then(|s| s.cached.take()).unwrap_or_default();
     merge(st, key.0, &mut cached, pending);
     st.surfaces.get_mut(&key).expect("surface object has state").cached = Some(cached);
 }
 
 fn synced(st: &State, key: Key) -> bool {
-    match st.surfaces.get(&key).map(|s| &s.role) {
+    match st.role(key) {
         Some(&Role::Subsurface { parent, sync, .. }) if st.surfaces.contains_key(&(key.0, parent)) => {
             sync || synced(st, (key.0, parent))
         }
@@ -369,7 +364,7 @@ fn desynced(st: &mut State, key: Key) {
 }
 
 fn child_of(st: &State, key: Key, child: u32) -> bool {
-    matches!(st.surfaces.get(&(key.0, child)).map(|s| &s.role), Some(&Role::Subsurface { parent, .. }) if parent == key.1)
+    parent_of(st, (key.0, child)) == Some(key.1)
 }
 
 pub fn latch(st: &mut State, key: Key, pending: Pending) {
@@ -381,6 +376,7 @@ pub fn latch(st: &mut State, key: Key, pending: Pending) {
 pub fn apply(st: &mut State, key: Key, pending: Pending) {
     let added: Vec<u32> = pending.added.iter().copied().filter(|&child| child_of(st, key, child)).collect();
     position_children(st, key, pending.positions);
+    let barrier = pending.fifo_barrier.then(|| commit::barrier(st, key));
     let Some(surface) = st.surfaces.get_mut(&key) else { return };
     for child in added {
         if !surface.children.contains(&child) {
@@ -388,9 +384,15 @@ pub fn apply(st: &mut State, key: Key, pending: Pending) {
         }
     }
     surface.commits += 1;
+    if let Some(barrier) = barrier {
+        surface.barrier = barrier;
+    }
     surface.callbacks.extend(pending.callbacks);
     let replaced = mem::replace(&mut surface.feedbacks, pending.feedbacks);
+    let look = |s: &Latched| (s.scale, s.transform, s.source, s.destination, s.alpha);
+    let before = look(&surface.state);
     pending.state.apply(&mut surface.state);
+    let restyled = before != look(&surface.state);
     if let Some(order) = pending.order {
         restack(surface, order);
     }
@@ -414,17 +416,16 @@ pub fn apply(st: &mut State, key: Key, pending: Pending) {
     if let Some(new) = &pending.buffer {
         surface.buffer = new.clone();
     }
-    track_damage(surface, key, old.as_ref(), pending.buffer.is_some(), damage);
+    if track_damage(surface, key, old.as_ref(), pending.buffer.is_some(), damage) || restyled {
+        surface.drawn += 1;
+    }
     if let Some(new) = pending.buffer {
-        let release = Release {
-            point: mem::replace(&mut surface.release_point, pending.release),
-            callbacks: mem::replace(&mut surface.releases, pending.releases),
-        };
+        let release = mem::replace(&mut surface.release, pending.release);
         let reattached = old.as_ref().zip(new.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(a, b));
         if new.is_none()
             && let (Some(old), Some(w)) = (&old, xdg::window_of(st, key))
         {
-            shell::detached(st, w, old.clone());
+            xdg::withdraw(st, w, Some(old.clone()));
         }
         match old.filter(|_| !reattached) {
             Some(old) => retire(st, key.0, old, release),
@@ -433,6 +434,9 @@ pub fn apply(st: &mut State, key: Key, pending: Pending) {
     }
     for (child, state) in pending.subsurfaces {
         match child_of(st, key, child) {
+            true if st.surfaces.get(&(key.0, child)).is_some_and(|s| !s.queue.is_empty()) => {
+                commit::submit(st, (key.0, child), state)
+            }
             true => apply(st, (key.0, child), state),
             false => abandon(st, key.0, state),
         }
@@ -440,13 +444,14 @@ pub fn apply(st: &mut State, key: Key, pending: Pending) {
     st.render_dirty = true;
     constraints::update(st);
     xdg::committed(st, key);
-    layer_shell::committed(st, key, pending.layer);
+    layer_shell::committed(st, key);
 }
 
-fn track_damage(surface: &mut Surface, key: Key, old: Option<&Rc<Buffer>>, attached: bool, damage: Rect) {
+fn track_damage(surface: &mut Surface, key: Key, old: Option<&Rc<Buffer>>, attached: bool, damage: Rect) -> bool {
     let Some(buffer) = surface.buffer.clone() else {
         surface.history.push_front(clamped(0, 0, MAX_DAMAGE, MAX_DAMAGE));
-        return surface.history.truncate(HISTORY);
+        surface.history.truncate(HISTORY);
+        return old.is_some();
     };
     let (w, h) = buffer.size();
     let full = Rect::new(0, 0, w, h);
@@ -468,6 +473,7 @@ fn track_damage(surface: &mut Surface, key: Key, old: Option<&Rc<Buffer>>, attac
     buffer.set_last(key, surface.commits);
     surface.history.push_front(damage);
     surface.history.truncate(HISTORY);
+    !region.is_empty()
 }
 
 fn restack(surface: &mut Surface, order: Vec<Option<u32>>) {
@@ -487,7 +493,7 @@ fn restack(surface: &mut Surface, order: Vec<Option<u32>>) {
 
 fn position_children(st: &mut State, key: Key, positions: Vec<(u32, (i32, i32))>) {
     for (child, position) in positions {
-        if let Some(Role::Subsurface { parent, x, y, .. }) = st.surfaces.get_mut(&(key.0, child)).map(|s| &mut s.role)
+        if let Some(Role::Subsurface { parent, x, y, .. }) = st.role_mut((key.0, child))
             && *parent == key.1
         {
             (*x, *y) = position;
@@ -497,7 +503,6 @@ fn position_children(st: &mut State, key: Key, positions: Vec<(u32, (i32, i32))>
 
 pub fn merge(st: &mut State, c: ClientId, into: &mut Pending, mut pending: Pending) {
     pending.state.merge(mem::take(&mut into.state));
-    pending.layer.merge(mem::take(&mut into.layer));
     pending.callbacks.splice(0..0, into.callbacks.drain(..));
     pending.offset = (pending.offset.0 + into.offset.0, pending.offset.1 + into.offset.1);
     pending.damage = pending.damage.union(into.damage);
@@ -506,26 +511,20 @@ pub fn merge(st: &mut State, c: ClientId, into: &mut Pending, mut pending: Pendi
     pending.positions.splice(0..0, into.positions.drain(..));
     pending.added.splice(0..0, into.added.drain(..));
     pending.subsurfaces.splice(0..0, into.subsurfaces.drain(..));
+    pending.fifo_barrier |= into.fifo_barrier;
+    pending.fifo_wait |= into.fifo_wait;
+    pending.timestamp = pending.timestamp.max(into.timestamp);
     let older = mem::replace(into, pending);
     discard(st, c, older.feedbacks);
     let Some(new) = &into.buffer else {
-        (into.buffer, into.releases, into.release, into.acquire) =
-            (older.buffer, older.releases, older.release, older.acquire);
+        (into.buffer, into.release, into.acquire) = (older.buffer, older.release, older.acquire);
         return;
     };
-    commit::release(older.release);
     let reattached = |old: &Rc<Buffer>| new.as_ref().is_some_and(|n| Rc::ptr_eq(n, old));
-    if let Some(Some(old)) = older.buffer.filter(|old| !old.as_ref().is_some_and(reattached))
-        && !in_use(st, &old)
-    {
+    if let Some(Some(old)) = older.buffer.filter(|old| !old.as_ref().is_some_and(reattached)) {
         release(st, c, &old);
     }
-    callbacks_done(st, c, older.releases);
-}
-
-fn in_use(st: &State, buffer: &Rc<Buffer>) -> bool {
-    let shown = st.surfaces.values().filter_map(|s| s.buffer.as_ref());
-    shown.chain(st.retired.iter().map(|r| &r.1)).any(|b| Rc::ptr_eq(b, buffer))
+    fire(st, c, older.release);
 }
 
 fn callbacks_done(st: &mut State, c: ClientId, callbacks: Vec<u32>) {
@@ -564,16 +563,20 @@ pub fn release_retired(st: &mut State) {
         return;
     }
     let (scanned_out, renderer) = (st.backend.scanned_out(), &st.renderer);
-    let done: Vec<_> =
+    let mut done: Vec<_> =
         st.retired.extract_if(.., |r| !r.1.busy(renderer) && !scanned_out.contains(&r.1.serial)).collect();
-    for (c, buffer, rel) in done {
-        release(st, c, &buffer);
+    while let Some((c, buffer, rel)) = done.pop() {
+        if !done.iter().any(|d| Rc::ptr_eq(&d.1, &buffer)) {
+            release(st, c, &buffer);
+        }
         fire(st, c, rel);
     }
 }
 
 pub fn release(st: &mut State, c: ClientId, buffer: &Rc<Buffer>) {
-    if matches!(st.data_mut((c, buffer.id)), Some(Data::Buffer(b)) if Rc::ptr_eq(b, buffer)) {
+    let shown = st.surfaces.values().filter_map(|s| s.buffer.as_ref());
+    let in_use = shown.chain(st.retired.iter().map(|r| &r.1)).any(|b| Rc::ptr_eq(b, buffer));
+    if !in_use && st.get::<Rc<Buffer>>((c, buffer.id)).is_some_and(|b| Rc::ptr_eq(b, buffer)) {
         st.send(c, |out| wl_buffer::release(out, Obj { id: buffer.id, version: 1 }));
     }
 }
@@ -590,24 +593,22 @@ pub fn destroy(st: &mut State, key: Key) {
     }
     let children = surface.all_children();
     for &child in &children {
-        if let Some(Role::Subsurface { parent, .. }) = st.surfaces.get_mut(&(key.0, child)).map(|s| &mut s.role)
+        if let Some(Role::Subsurface { parent, .. }) = st.role_mut((key.0, child))
             && *parent == key.1
         {
             *parent = 0;
         }
     }
     children.into_iter().for_each(|child| desynced(st, (key.0, child)));
-    let rel = Release { point: surface.release_point, callbacks: surface.releases };
     match surface.buffer {
-        Some(buffer) => retire(st, key.0, buffer, rel),
-        None => fire(st, key.0, rel),
+        Some(buffer) => retire(st, key.0, buffer, surface.release),
+        None => fire(st, key.0, surface.release),
     }
     commit::forget(st, key);
     let committed = surface.held.into_iter().chain(surface.cached).chain(surface.queue.into_iter().map(|q| q.pending));
     committed.for_each(|pending| abandon(st, key.0, pending));
     let pending = surface.pending;
-    callbacks_done(st, key.0, pending.releases);
-    commit::release(pending.release);
+    fire(st, key.0, pending.release);
     discard(st, key.0, [surface.feedbacks, pending.feedbacks].concat());
     forget_callbacks(st, key.0, [surface.callbacks, pending.callbacks].concat());
     seat::surface_gone(st, key);
@@ -618,11 +619,10 @@ pub fn destroy(st: &mut State, key: Key) {
 
 fn abandon(st: &mut State, c: ClientId, pending: Pending) {
     for pending in flatten(pending) {
-        if let Some(buffer) = pending.attached().filter(|b| !in_use(st, b)) {
+        if let Some(buffer) = pending.attached() {
             release(st, c, buffer);
         }
-        callbacks_done(st, c, pending.releases);
-        commit::release(pending.release);
+        fire(st, c, pending.release);
         discard(st, c, pending.feedbacks);
         forget_callbacks(st, c, pending.callbacks);
     }
@@ -646,6 +646,15 @@ fn detach(st: &mut State, key: Key, parent: u32) {
         parent.children.remove(at);
         parent.below -= usize::from(at < parent.below);
     }
+    let upcoming = parent.held.iter_mut().chain(parent.queue.iter_mut().map(|q| &mut q.pending));
+    let mut stale = vec![];
+    for p in upcoming.chain(&mut parent.cached).chain([&mut parent.pending]) {
+        p.positions.retain(|e| e.0 != key.1);
+        p.added.retain(|&e| e != key.1);
+        p.order.iter_mut().for_each(|o| o.retain(|&e| e != Some(key.1)));
+        stale.extend(p.subsurfaces.extract_if(.., |e| e.0 == key.1).map(|e| e.1));
+    }
+    stale.into_iter().for_each(|p| abandon(st, key.0, p));
 }
 
 pub fn extension(st: &State, key: Key, interface: Interface) -> Option<Obj> {
@@ -655,15 +664,11 @@ pub fn extension(st: &State, key: Key, interface: Interface) -> Option<Obj> {
 
 pub fn add_extension(st: &mut State, cx: Cx, id: Obj, surface: u32, code: u32) -> Result<&mut Surface, Error> {
     let interface = st.client(cx.client).get(id.id).expect("new object exists").interface;
-    if !st.surfaces.contains_key(&(cx.client, surface)) {
-        let message = format!("{surface} is not a surface");
-        return Err(Error::new(DISPLAY.id, wl_display::error::INVALID_OBJECT, message));
-    }
     if extension(st, (cx.client, surface), interface).is_some() {
         return Err(cx.error(code, format!("surface already has a {}", interface.name())));
     }
     st.client(cx.client).set_data(id.id, surface);
-    Ok(st.surfaces.get_mut(&(cx.client, surface)).expect("checked above"))
+    Ok(st.surfaces.get_mut(&(cx.client, surface)).expect("surface object has state"))
 }
 
 pub fn extension_gone(st: &mut State, key: Key, interface: Interface) {
@@ -682,6 +687,13 @@ pub fn extended(st: &mut State, cx: Cx, gone: Option<u32>) -> Result<Option<&mut
     }
 }
 
+pub fn with_pending(st: &mut State, cx: Cx, gone: Option<u32>, set: impl FnOnce(&mut Pending)) -> Res {
+    if let Some(s) = extended(st, cx, gone)? {
+        set(&mut s.pending);
+    }
+    Ok(())
+}
+
 impl wp_alpha_modifier_v1::Handler for State {
     fn get_surface(&mut self, cx: Cx, id: Obj, surface: u32) -> Res {
         add_extension(self, cx, id, surface, wp_alpha_modifier_v1::error::ALREADY_CONSTRUCTED).map(drop)
@@ -690,17 +702,12 @@ impl wp_alpha_modifier_v1::Handler for State {
 
 impl wp_alpha_modifier_surface_v1::Handler for State {
     fn destroy(&mut self, cx: Cx) -> Res {
-        if let Some(s) = extended(self, cx, None)? {
-            s.pending.state.alpha = Some(1.0);
-        }
-        Ok(())
+        with_pending(self, cx, None, |p| p.state.alpha = Some(1.0))
     }
 
     fn set_multiplier(&mut self, cx: Cx, factor: u32) -> Res {
-        if let Some(s) = extended(self, cx, Some(wp_alpha_modifier_surface_v1::error::NO_SURFACE))? {
-            s.pending.state.alpha = Some(f64::from(factor) / f64::from(u32::MAX));
-        }
-        Ok(())
+        let alpha = f64::from(factor) / f64::from(u32::MAX);
+        with_pending(self, cx, Some(wp_alpha_modifier_surface_v1::error::NO_SURFACE), |p| p.state.alpha = Some(alpha))
     }
 }
 
@@ -712,39 +719,32 @@ impl wp_content_type_manager_v1::Handler for State {
 
 impl wp_content_type_v1::Handler for State {
     fn destroy(&mut self, cx: Cx) -> Res {
-        if let Some(s) = extended(self, cx, None)? {
-            s.pending.state.content_type = Some(wp_content_type_v1::r#type::NONE);
-        }
-        Ok(())
+        with_pending(self, cx, None, |p| p.state.content_type = Some(wp_content_type_v1::r#type::NONE))
     }
 
     fn set_content_type(&mut self, cx: Cx, content_type: u32) -> Res {
-        if let Some(s) = extended(self, cx, None)? {
-            s.pending.state.content_type = Some(content_type);
-        }
-        Ok(())
+        with_pending(self, cx, None, |p| p.state.content_type = Some(content_type))
     }
 }
 
 pub fn assign_role(st: &mut State, key: Key, role: Role) -> Result<(), &'static str> {
     let surface = st.surfaces.get_mut(&key).ok_or("unknown surface")?;
-    if !matches!(surface.role, Role::None) {
+    let allowed = match (&surface.role, &role) {
+        (Role::Subsurface { id: 0, .. }, Role::Subsurface { .. }) => true,
+        (Role::Cursor, Role::Cursor) | (Role::DndIcon, Role::DndIcon) => true,
+        (old, _) => matches!(old, Role::None),
+    };
+    if !allowed {
         return Err("surface already has a role");
     }
     surface.role = role;
     Ok(())
 }
 
-fn descends(st: &State, c: ClientId, from: u32, ancestor: u32) -> bool {
-    let mut at = from;
-    loop {
-        if at == ancestor {
-            return true;
-        }
-        match st.surfaces.get(&(c, at)).map(|s| &s.role) {
-            Some(&Role::Subsurface { parent, .. }) => at = parent,
-            _ => return false,
-        }
+fn parent_of(st: &State, key: Key) -> Option<u32> {
+    match st.surfaces.get(&key)?.role {
+        Role::Subsurface { parent, .. } => Some(parent),
+        _ => None,
     }
 }
 
@@ -752,38 +752,34 @@ impl wl_subcompositor::Handler for State {
     fn get_subsurface(&mut self, cx: Cx, id: Obj, surface: u32, parent: u32) -> Res {
         use wl_subcompositor::error::{BAD_PARENT, BAD_SURFACE};
         let c = cx.client;
-        if !self.surfaces.contains_key(&(c, parent)) {
-            let message = format!("{parent} is not a surface");
-            return Err(Error::new(DISPLAY.id, wl_display::error::INVALID_OBJECT, message));
-        }
-        cx.error_if(descends(self, c, parent, surface), BAD_PARENT, "parent is the surface or one of its descendants")?;
+        let descends = std::iter::successors(Some(parent), |&at| parent_of(self, (c, at))).any(|at| at == surface);
+        cx.error_if(descends, BAD_PARENT, "parent is the surface or one of its descendants")?;
         self.client(c).set_data(id.id, surface);
         let role = Role::Subsurface { id: id.id, parent, x: 0, y: 0, sync: true };
         assign_role(self, (c, surface), role).map_err(|m| cx.error(BAD_SURFACE, m))?;
-        self.surfaces.get_mut(&(c, parent)).expect("checked above").pending.added.push(surface);
+        self.surfaces.get_mut(&(c, parent)).expect("surface object has state").pending.added.push(surface);
         Ok(())
     }
 }
 
-fn subsurface(st: &mut State, cx: Cx) -> Option<(&mut bool, u32)> {
+fn subsurface(st: &mut State, cx: Cx) -> Option<(&mut u32, &mut u32, &mut bool)> {
     match &mut st.surfaces.get_mut(&cx.surface())?.role {
-        Role::Subsurface { id, parent, sync, .. } if *id == cx.obj.id => Some((sync, *parent)),
+        Role::Subsurface { id, parent, sync, .. } if *id == cx.obj.id => Some((id, parent, sync)),
         _ => None,
     }
 }
 
 impl wl_subsurface::Handler for State {
     fn destroy(&mut self, cx: Cx) {
-        let Some((_, parent)) = subsurface(self, cx) else { return };
-        if let Some(s) = self.surfaces.get_mut(&cx.surface()) {
-            s.role = Role::None;
-        }
+        let Some((id, parent, _)) = subsurface(self, cx) else { return };
+        let parent = mem::take(parent);
+        *id = 0;
         detach(self, cx.surface(), parent);
         desynced(self, cx.surface());
     }
 
     fn set_position(&mut self, cx: Cx, x: i32, y: i32) {
-        let Some((_, parent)) = subsurface(self, cx) else { return };
+        let Some((_, &mut parent, _)) = subsurface(self, cx) else { return };
         if let Some(p) = self.surfaces.get_mut(&(cx.client, parent)) {
             p.pending.positions.push((cx.data, (x, y)));
         }
@@ -798,51 +794,41 @@ impl wl_subsurface::Handler for State {
     }
 
     fn set_sync(&mut self, cx: Cx) {
-        if let Some((sync, _)) = subsurface(self, cx) {
+        if let Some((.., sync)) = subsurface(self, cx) {
             *sync = true;
         }
     }
 
     fn set_desync(&mut self, cx: Cx) {
-        let Some((sync, _)) = subsurface(self, cx) else { return };
+        let Some((.., sync)) = subsurface(self, cx) else { return };
         *sync = false;
         desynced(self, cx.surface());
     }
 }
 
 fn place(st: &mut State, cx: Cx, sibling: u32, above: usize) -> Res {
-    let Some((_, parent)) = subsurface(st, cx) else { return Ok(()) };
     let (c, surface) = cx.surface();
-    let sibling_of = |s: &Surface| matches!(s.role, Role::Subsurface { parent: p, .. } if p == parent);
-    let valid = sibling != surface && (sibling == parent || st.surfaces.get(&(c, sibling)).is_some_and(sibling_of));
+    let Some((_, &mut parent, _)) = subsurface(st, cx) else { return Ok(()) };
+    if !st.surfaces.contains_key(&(c, parent)) {
+        return Ok(());
+    }
+    let valid = sibling != surface && (sibling == parent || parent_of(st, (c, sibling)) == Some(parent));
     let Some(p) = st.surfaces.get_mut(&(c, parent)).filter(|_| valid) else {
         return Err(cx.error(wl_subsurface::error::BAD_SURFACE, "not a sibling or the parent"));
     };
-    let mut order = p.pending.order.take().unwrap_or_else(|| p.stack());
+    let mut order = p.pending.order.take().unwrap_or_else(|| {
+        let (below, above) = p.children.split_at(p.below.min(p.children.len()));
+        below.iter().copied().map(Some).chain([None]).chain(above.iter().copied().map(Some)).collect()
+    });
+    for &added in &p.pending.added {
+        if !order.contains(&Some(added)) {
+            order.push(Some(added));
+        }
+    }
     order.retain(|&e| e != Some(surface));
     let target = (sibling != parent).then_some(sibling);
     let at = order.iter().position(|&e| e == target).map_or(order.len(), |at| at + above);
     order.insert(at, Some(surface));
     p.pending.order = Some(order);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restack_tracks_the_parent_and_keeps_new_children_on_top() {
-        let mut s = Surface::new(1);
-        s.children = vec![2, 3, 4];
-        restack(&mut s, vec![Some(4), None, Some(2), Some(9)]);
-        assert_eq!((s.children.clone(), s.below), (vec![4, 2, 3], 1));
-        assert_eq!(s.stack(), vec![Some(4), None, Some(2), Some(3)]);
-    }
-
-    #[test]
-    fn damage_is_clamped() {
-        let r = clamped(-1 << 40, 0, i64::from(i32::MAX) * 4, 5);
-        assert_eq!(r, Rect::new(-MAX_DAMAGE as i32, 0, MAX_DAMAGE as i32, 5));
-    }
 }

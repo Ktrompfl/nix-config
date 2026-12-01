@@ -84,22 +84,48 @@ fn region(st: &State, surface: Key) -> Option<&Region> {
 }
 
 pub fn confine(st: &State, surface: Key, (x, y): (f64, f64)) -> (f64, f64) {
-    let (Some(visible), Some(full)) = (scene::visible_rect(st, surface), scene::surface_rect(st, surface)) else {
+    let (Some(visible), Some(full), Some(s)) =
+        (scene::visible_rect(st, surface), scene::surface_rect(st, surface), st.surfaces.get(&surface))
+    else {
         return (x, y);
     };
-    let region = region(st, surface).map(Region::bounds);
-    let r = region.map_or(visible, |b| visible.intersect(Rect::new(full.x + b.x, full.y + b.y, b.w, b.h)));
-    if r.is_empty() {
-        return (x, y);
-    }
-    (x.clamp(f64::from(r.x), f64::from(r.right() - 1)), y.clamp(f64::from(r.y), f64::from(r.bottom() - 1)))
+    let region = region(st, surface);
+    let (fx, fy) = (f64::from(full.x), f64::from(full.y));
+    let snap = |(x, y): (f64, f64)| (fx + f64::from(Fixed::from(x - fx)), fy + f64::from(Fixed::from(y - fy)));
+    let allowed = |p: (f64, f64)| {
+        let (x, y) = snap(p);
+        let (lx, ly) = (x - fx, y - fy);
+        visible.contains(x, y)
+            && region.is_none_or(|r| r.contains(lx, ly))
+            && s.input.as_ref().is_none_or(|r| r.contains(lx, ly))
+    };
+    let Some(from) = st.seat.pointer().filter(|&p| allowed(p)) else {
+        let r = visible.intersect(region.map_or(visible, |b| {
+            let b = b.bounds();
+            Rect::new(full.x + b.x, full.y + b.y, b.w, b.h)
+        }));
+        return if r.is_empty() { (x, y) } else { clamp(r, (x, y)) };
+    };
+    let toward = |to: (f64, f64)| {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        let at = |t: f64| (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+        if allowed(to) {
+            return to;
+        }
+        for _ in 0..20 {
+            let mid = (lo + hi) / 2.0;
+            if allowed(at(mid)) { lo = mid } else { hi = mid }
+        }
+        snap(at(lo))
+    };
+    let (moved, slid_x, slid_y) = (toward((x, y)), toward((x, from.1)), toward((from.0, y)));
+    let distance = |p: (f64, f64)| (p.0 - x).powi(2) + (p.1 - y).powi(2);
+    [moved, slid_x, slid_y].into_iter().min_by(|a, b| distance(*a).total_cmp(&distance(*b))).unwrap_or(from)
 }
 
-impl zwp_relative_pointer_manager_v1::Handler for State {
-    fn get_relative_pointer(&mut self, _: Cx, _: Obj, _: u32) {}
+pub fn clamp(r: Rect, (x, y): (f64, f64)) -> (f64, f64) {
+    (x.clamp(r.x.into(), f64::from(r.right() - 1)), y.clamp(r.y.into(), f64::from(r.bottom() - 1)))
 }
-
-impl zwp_relative_pointer_v1::Handler for State {}
 
 pub fn gone(st: &mut State, surface: Key, obj: Obj) {
     if constraint(st, surface).is_some_and(|k| k.obj == obj) {
@@ -113,9 +139,6 @@ pub fn remove(st: &mut State, surface: Key) {
         s.constraint = None;
     }
     let released = st.seat.constrained.take_if(|&mut k| k == surface).is_some();
-    if released {
-        st.backend.constrain(None);
-    }
     update(st);
     if released {
         restore(st, surface, hint);
@@ -123,8 +146,8 @@ pub fn remove(st: &mut State, surface: Key) {
 }
 
 pub fn update(st: &mut State) {
-    let (pointer, keyboard) = (seat::pointer_target(st), st.seat.keyboard_focus());
-    let (x, y) = st.seat.local();
+    let (pointer, keyboard) = (seat::pointer_target(st), st.seat.keyboard_focus);
+    let (x, y) = st.seat.local;
     let active = st.seat.constrained;
     let wanted = pointer.filter(|&k| {
         let inside = active == Some(k) || region(st, k).is_none_or(|r| r.contains(x, y));
@@ -141,8 +164,6 @@ pub fn update(st: &mut State) {
         notify(st, k, true);
     }
     st.seat.constrained = wanted;
-    let lock = wanted.and_then(|k| constraint(st, k)).map(|k| k.lock);
-    st.backend.constrain(lock);
     if let Some((surface, hint)) = released {
         restore(st, surface, hint);
     }
@@ -177,7 +198,6 @@ pub fn yield_to_warp(st: &mut State, x: f64, y: f64) {
     }
     notify(st, k, false);
     st.seat.constrained = None;
-    st.backend.constrain(None);
 }
 
 pub fn active(st: &State) -> Option<(Key, bool)> {
@@ -185,11 +205,11 @@ pub fn active(st: &State) -> Option<(Key, bool)> {
 }
 
 pub fn relative_motion(st: &mut State, delta: [f64; 4], usec: u64) {
-    let Some(client) = seat::pointer_target(st).and_then(|k| st.clients.get_mut(&k.0)) else { return };
+    let Some((c, _)) = seat::pointer_target(st) else { return };
     let (hi, lo) = ((usec >> 32) as u32, usec as u32);
     let [dx, dy, dx_raw, dy_raw] = delta.map(Fixed::from);
-    client.each(Interface::ZwpRelativePointerV1, |out, relative| {
+    st.each_of(c, Interface::ZwpRelativePointerV1, |out, relative| {
         zwp_relative_pointer_v1::relative_motion(out, relative, hi, lo, dx, dy, dx_raw, dy_raw)
     });
-    client.each(Interface::WlPointer, wl_pointer::frame);
+    st.each_of(c, Interface::WlPointer, wl_pointer::frame);
 }

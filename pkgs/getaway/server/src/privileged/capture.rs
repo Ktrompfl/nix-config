@@ -1,8 +1,6 @@
 use crate::{
     ClientId, Key, State,
     buffer::Buffer,
-    caps,
-    client::Data,
     output,
     privileged::{foreign_toplevel, session_lock},
     render,
@@ -19,6 +17,7 @@ const FORMATS: [(u32, u32); 2] = [(0x3432_5258, wl_shm::format::XRGB8888), (0x34
 pub enum Source {
     Output(OutputId),
     Window(WindowId),
+    Cursor(Key),
     Gone,
 }
 
@@ -27,9 +26,8 @@ pub struct Session {
     source: Source,
     cursors: bool,
     size: (i32, i32),
-    fresh: bool,
-    damaged: bool,
-    seen: u64,
+    damage: wm::Rect,
+    tracker: output::Damage,
     frame: Option<u32>,
 }
 
@@ -43,46 +41,23 @@ pub struct Frame {
 impl ext_output_image_capture_source_manager_v1::Handler for State {
     fn create_source(&mut self, cx: Cx, source: Obj, output: u32) {
         let found = self.client(cx.client).output(output).map_or(Source::Gone, Source::Output);
-        self.set((cx.client, source.id), Data::CaptureSource(found));
+        self.set((cx.client, source.id), found);
     }
 }
 
 impl ext_foreign_toplevel_image_capture_source_manager_v1::Handler for State {
     fn create_source(&mut self, cx: Cx, source: Obj, toplevel_handle: u32) {
         let window = foreign_toplevel::window_of(self, (cx.client, toplevel_handle));
-        self.set((cx.client, source.id), Data::CaptureSource(window.map_or(Source::Gone, Source::Window)));
+        self.set((cx.client, source.id), window.map_or(Source::Gone, Source::Window));
     }
 }
 
-impl ext_image_capture_source_v1::Handler for State {}
-
-fn session(st: &State, key: Key) -> Option<&Session> {
-    match st.data(key)? {
-        Data::Session(s) => Some(s),
-        _ => None,
-    }
+fn capture_source(st: &State, key: Key) -> Source {
+    st.get(key).copied().unwrap_or(Source::Gone)
 }
 
-fn session_mut(st: &mut State, key: Key) -> Option<&mut Session> {
-    match st.data_mut(key)? {
-        Data::Session(s) => Some(s),
-        _ => None,
-    }
-}
-
-fn frame(st: &State, key: Key) -> Option<&Frame> {
-    match st.data(key)? {
-        Data::Frame(f) => Some(f),
-        _ => None,
-    }
-}
-
-fn sessions(st: &State, f: impl Fn(&State, &Session) -> bool) -> Vec<Key> {
-    let sessions = st.objects(caps::SCREENCOPY).filter_map(|(c, o)| match &o.state {
-        Data::Session(s) if f(st, s) => Some((c, o.obj.id)),
-        _ => None,
-    });
-    sessions.collect()
+fn sessions(st: &State, f: impl Fn(&Session) -> bool) -> Vec<Key> {
+    st.states::<Session>().filter(|s| f(s.2)).map(|(c, obj, _)| (c, obj.id)).collect()
 }
 
 impl ext_image_copy_capture_manager_v1::Handler for State {
@@ -91,56 +66,127 @@ impl ext_image_copy_capture_manager_v1::Handler for State {
         if options & !PAINT_CURSORS != 0 {
             return Err(cx.error(ext_image_copy_capture_manager_v1::error::INVALID_OPTION, "unknown capture options"));
         }
-        let source = match self.data((cx.client, source)) {
-            Some(&Data::CaptureSource(source)) => source,
-            _ => Source::Gone,
-        };
-        create_session(self, cx, session, source, options & PAINT_CURSORS != 0);
+        create_session(self, cx, session, capture_source(self, (cx.client, source)), options & PAINT_CURSORS != 0);
         Ok(())
     }
 
-    fn create_pointer_cursor_session(&mut self, _: Cx, _: Obj, _: u32, _: u32) {}
+    fn create_pointer_cursor_session(&mut self, cx: Cx, session: Obj, source: u32, _: u32) {
+        let source = capture_source(self, (cx.client, source));
+        let size = render::ops(self, Source::Cursor((cx.client, session.id)), &[]).map_or((1, 1), |ops| ops.size());
+        let cursor = CursorSession { obj: session, source, size, shown: None, captured: false };
+        self.set((cx.client, session.id), cursor);
+        self.render_dirty = true;
+    }
+}
+
+pub struct CursorSession {
+    obj: Obj,
+    source: Source,
+    size: (i32, i32),
+    shown: Option<((i32, i32), (i32, i32))>,
+    captured: bool,
 }
 
 impl ext_image_copy_capture_cursor_session_v1::Handler for State {
     fn get_capture_session(&mut self, cx: Cx, session: Obj) -> Res {
-        let previous = self.data_mut(cx.key()).map(|d| std::mem::replace(d, Data::CursorSession));
-        if matches!(previous, Some(Data::CursorSession)) {
+        let Some(cursor) = self.get_mut::<CursorSession>(cx.key()) else { return Ok(()) };
+        if std::mem::replace(&mut cursor.captured, true) {
             let code = ext_image_copy_capture_cursor_session_v1::error::DUPLICATE_SESSION;
             return Err(cx.error(code, "capture session already created"));
         }
-        create_session(self, cx, session, Source::Gone, false);
+        create_session(self, cx, session, Source::Cursor(cx.key()), false);
         Ok(())
     }
 }
 
+pub fn cursors(st: &mut State) {
+    let keys: Vec<Key> = st.states::<CursorSession>().map(|(c, obj, _)| (c, obj.id)).collect();
+    if keys.is_empty() {
+        return;
+    }
+    let image = render::ops(st, Source::Cursor(keys[0]), &[]).filter(|_| !session_lock::locked(st));
+    for key in keys {
+        let Some(&CursorSession { source, .. }) = st.get(key) else { continue };
+        let shown = image.as_ref().zip(st.seat.pointer()).and_then(|(i, (x, y))| {
+            let (bounds, ((ox, oy), scale)) = (source_size(st, source)?, placement(st, source)?);
+            let at = |v: f64, origin: i32| ((v - f64::from(origin)) * scale).round() as i32;
+            let position = (at(x, ox), at(y, oy));
+            let image = wm::Rect::new(position.0 - i.hotspot.0, position.1 - i.hotspot.1, i.size().0, i.size().1);
+            let visible = !image.intersect(wm::Rect::new(0, 0, bounds.0, bounds.1)).is_empty();
+            visible.then_some((position, i.hotspot))
+        });
+        let Some(cursor) = st.get_mut::<CursorSession>(key) else { continue };
+        let (obj, old) = (cursor.obj, std::mem::replace(&mut cursor.shown, shown));
+        cursor.size = image.as_ref().map_or(cursor.size, |i| i.size());
+        st.send(key.0, |out| match (old, shown) {
+            (Some(_), None) => ext_image_copy_capture_cursor_session_v1::leave(out, obj),
+            (old, Some((position, hotspot))) => {
+                if old.is_none() {
+                    ext_image_copy_capture_cursor_session_v1::enter(out, obj);
+                }
+                if old.is_none_or(|o| o.0 != position) {
+                    ext_image_copy_capture_cursor_session_v1::position(out, obj, position.0, position.1);
+                }
+                if old.is_none_or(|o| o.1 != hotspot) {
+                    ext_image_copy_capture_cursor_session_v1::hotspot(out, obj, hotspot.0, hotspot.1);
+                }
+            }
+            (None, None) => {}
+        });
+    }
+    let Some(ops) = image else { return };
+    for key in sessions(st, |s| matches!(s.source, Source::Cursor(_))) {
+        if let Some(s) = st.get::<Session>(key) {
+            frames(st, s.source, &ops);
+        }
+    }
+}
+
 fn create_session(st: &mut State, cx: Cx, obj: Obj, source: Source, cursors: bool) {
-    let session = Session { obj, source, cursors, size: (0, 0), fresh: true, damaged: false, seen: 0, frame: None };
-    st.set((cx.client, obj.id), Data::Session(session));
+    let (damage, tracker) = Default::default();
+    let session = Session { obj, source, cursors, size: (0, 0), damage, tracker, frame: None };
+    st.set((cx.client, obj.id), session);
     constrain(st, (cx.client, obj.id));
+}
+
+fn stop(st: &mut State, key: Key) {
+    let Some(s) = st.get_mut::<Session>(key) else { return };
+    s.source = Source::Gone;
+    let obj = s.obj;
+    st.send(key.0, |out| ext_image_copy_capture_session_v1::stopped(out, obj));
+    if let Some((frame, _)) = pending(st, key) {
+        finish(st, frame, Err(ext_image_copy_capture_frame_v1::failure_reason::STOPPED));
+    }
 }
 
 fn source_size(st: &State, source: Source) -> Option<(i32, i32)> {
     match source {
         Source::Output(o) => output::find(st, o).filter(|o| o.enabled).map(|o| o.frame().logical_size()),
         Source::Window(w) => {
-            let s = st.surfaces.get(st.windows.get(&w)?)?;
-            let g = Some(s.geometry).filter(|g| !g.is_empty()).unwrap_or(wm::Rect::new(0, 0, s.size().0, s.size().1));
-            let size = g.scaled(s.preferred_scale);
+            let key = *st.windows.get(&w)?;
+            let size = crate::scene::geometry(st, key).scaled(st.surfaces.get(&key)?.preferred_scale);
             Some((size.w, size.h))
         }
+        Source::Cursor(key) => st.get::<CursorSession>(key).map(|c| c.size),
         Source::Gone => None,
     }
 }
 
+fn placement(st: &State, source: Source) -> Option<((i32, i32), f64)> {
+    match source {
+        Source::Output(o) => output::find(st, o).map(|o| ((o.rect.x, o.rect.y), o.scale)),
+        Source::Window(w) => {
+            let key = *st.windows.get(&w)?;
+            Some((crate::scene::geometry_origin(st, key)?, st.surfaces.get(&key)?.preferred_scale))
+        }
+        _ => None,
+    }
+}
+
 fn constrain(st: &mut State, key: Key) {
-    let Some(&Session { obj, source, .. }) = session(st, key) else { return };
-    let Some((w, h)) = source_size(st, source) else {
-        session_mut(st, key).into_iter().for_each(|s| s.source = Source::Gone);
-        st.send(key.0, |out| ext_image_copy_capture_session_v1::stopped(out, obj));
-        return fail_pending(st, key, ext_image_copy_capture_frame_v1::failure_reason::STOPPED);
-    };
-    session_mut(st, key).into_iter().for_each(|s| s.size = (w, h));
+    let Some(&Session { obj, source, .. }) = st.get(key) else { return };
+    let Some((w, h)) = source_size(st, source) else { return stop(st, key) };
+    st.get_mut::<Session>(key).into_iter().for_each(|s| (s.size, s.damage) = ((w, h), wm::Rect::new(0, 0, w, h)));
     let device = st.renderer.render_node().to_ne_bytes();
     let modifiers = |format: u32| -> Vec<u8> {
         let formats = st.renderer.target_formats().iter().filter(|f| f.0 == format);
@@ -162,13 +208,13 @@ fn constrain(st: &mut State, key: Key) {
 
 impl ext_image_copy_capture_session_v1::Handler for State {
     fn create_frame(&mut self, cx: Cx, frame: Obj) -> Res {
-        let Some(s) = session_mut(self, cx.key()) else { return Ok(()) };
+        let Some(s) = self.get_mut::<Session>(cx.key()) else { return Ok(()) };
         if s.frame.replace(frame.id).is_some() {
             let code = ext_image_copy_capture_session_v1::error::DUPLICATE_FRAME;
             return Err(cx.error(code, "a frame is already pending"));
         }
         let frame_state = Frame { session: cx.obj.id, obj: frame, buffer: None, captured: false };
-        self.set((cx.client, frame.id), Data::Frame(frame_state));
+        self.set((cx.client, frame.id), frame_state);
         Ok(())
     }
 }
@@ -180,27 +226,23 @@ pub fn session_gone(st: &mut State, c: ClientId, session: Session) {
 }
 
 pub fn frame_gone(st: &mut State, key: Key, frame: Frame) {
-    if let Some(s) = session_mut(st, (key.0, frame.session)).filter(|s| s.frame == Some(key.1)) {
+    if let Some(s) = st.get_mut::<Session>((key.0, frame.session)).filter(|s| s.frame == Some(key.1)) {
         s.frame = None;
     }
 }
 
 fn uncaptured(st: &mut State, cx: Cx) -> Result<Option<&mut Frame>, Error> {
-    match st.data_mut(cx.key()) {
-        Some(Data::Frame(f)) if f.captured => {
+    match st.get_mut::<Frame>(cx.key()) {
+        Some(f) if f.captured => {
             Err(cx.error(ext_image_copy_capture_frame_v1::error::ALREADY_CAPTURED, "frame was already captured"))
         }
-        Some(Data::Frame(f)) => Ok(Some(f)),
-        _ => Ok(None),
+        frame => Ok(frame),
     }
 }
 
 impl ext_image_copy_capture_frame_v1::Handler for State {
     fn attach_buffer(&mut self, cx: Cx, buffer: u32) -> Res {
-        let buffer = match self.data((cx.client, buffer)) {
-            Some(Data::Buffer(b)) => Some(b.clone()),
-            _ => None,
-        };
+        let buffer = self.get::<Rc<Buffer>>((cx.client, buffer)).cloned();
         if let Some(frame) = uncaptured(self, cx)? {
             frame.buffer = buffer;
         }
@@ -222,7 +264,8 @@ impl ext_image_copy_capture_frame_v1::Handler for State {
         };
         frame.captured = true;
         let owner = (cx.client, frame.session);
-        let reason = match session(self, owner).filter(|s| s.frame == Some(cx.obj.id)).map(|s| (s.source, s.size)) {
+        let reason = match self.get::<Session>(owner).filter(|s| s.frame == Some(cx.obj.id)).map(|s| (s.source, s.size))
+        {
             None | Some((Source::Gone, _)) => Some(STOPPED),
             Some((_, size)) if !fits(self, &buffer, size) => Some(BUFFER_CONSTRAINTS),
             Some(_) => None,
@@ -250,22 +293,20 @@ fn fits(st: &State, buffer: &Buffer, size: (i32, i32)) -> bool {
 }
 
 fn pending(st: &State, session: Key) -> Option<(Key, Rc<Buffer>)> {
-    let key = (session.0, self::session(st, session)?.frame?);
-    let frame = frame(st, key).filter(|f| f.captured)?;
+    let key = (session.0, st.get::<Session>(session)?.frame?);
+    let frame = st.get::<Frame>(key).filter(|f| f.captured)?;
     Some((key, frame.buffer.clone()?))
 }
 
-fn finish(st: &mut State, key: Key, result: Result<(), u32>) {
-    let Some(Data::Frame(frame)) = st.data_mut(key) else { return };
-    let (obj, session) = (frame.obj, frame.session);
+fn finish(st: &mut State, key: Key, result: Result<wm::Rect, u32>) {
+    let Some(frame) = st.get_mut::<Frame>(key) else { return };
+    let obj = frame.obj;
     frame.buffer = None;
-    let size = self::session(st, (key.0, session)).map(|s| s.size);
     let (sec, nsec) = crate::monotonic();
     st.send(key.0, |out| match result {
-        Ok(()) => {
-            let (w, h) = size.unwrap_or_default();
+        Ok(d) => {
             ext_image_copy_capture_frame_v1::transform(out, obj, wl_output::transform::NORMAL);
-            ext_image_copy_capture_frame_v1::damage(out, obj, 0, 0, w, h);
+            ext_image_copy_capture_frame_v1::damage(out, obj, d.x, d.y, d.w, d.h);
             ext_image_copy_capture_frame_v1::presentation_time(out, obj, (sec >> 32) as u32, sec as u32, nsec);
             ext_image_copy_capture_frame_v1::ready(out, obj);
         }
@@ -274,54 +315,42 @@ fn finish(st: &mut State, key: Key, result: Result<(), u32>) {
 }
 
 fn fail_frame(st: &mut State, frame: Key, reason: u32) {
-    if self::frame(st, frame).is_some_and(|f| f.captured && f.buffer.is_some()) {
-        finish(st, frame, Err(reason));
-    }
-}
-
-fn fail_pending(st: &mut State, session: Key, reason: u32) {
-    if let Some((frame, _)) = pending(st, session) {
+    if st.get::<Frame>(frame).is_some_and(|f| f.captured && f.buffer.is_some()) {
         finish(st, frame, Err(reason));
     }
 }
 
 fn deliver(st: &mut State, session: Key, ops: &[Op], size: (i32, i32)) {
     let Some((frame, buffer)) = pending(st, session) else { return };
-    if self::session(st, session).is_some_and(|s| s.size != size) {
+    if st.get::<Session>(session).is_some_and(|s| s.size != size) {
         constrain(st, session);
         return finish(st, frame, Err(ext_image_copy_capture_frame_v1::failure_reason::BUFFER_CONSTRAINTS));
     }
     let drawn = render::draw_into(st, ops, size, &buffer);
-    if let Some(s) = session_mut(st, session) {
-        (s.fresh, s.damaged) = (false, false);
-    }
+    let damage = st.get_mut::<Session>(session).map_or_else(Default::default, |s| std::mem::take(&mut s.damage));
     let failed = ext_image_copy_capture_frame_v1::failure_reason::UNKNOWN;
-    finish(st, frame, if drawn { Ok(()) } else { Err(failed) });
+    finish(st, frame, if drawn { Ok(damage) } else { Err(failed) });
 }
 
 fn due(st: &State, key: Key) -> bool {
-    session(st, key).is_some_and(|s| s.fresh || s.damaged) && pending(st, key).is_some()
+    st.get::<Session>(key).is_some_and(|s| !s.damage.is_empty()) && pending(st, key).is_some()
 }
 
 pub fn wants(st: &State, output: OutputId) -> bool {
-    sessions(st, |_, s| s.source == Source::Output(output)).into_iter().any(|k| due(st, k))
+    sessions(st, |s| s.source == Source::Output(output)).into_iter().any(|k| due(st, k))
 }
 
-pub fn output_frames(
-    st: &mut State,
-    output: OutputId,
-    size: (i32, i32),
-    (scene, pointer): (&[Op], &[Op]),
-    damaged: bool,
-    cursor_changed: bool,
-) {
-    for key in sessions(st, |_, s| s.source == Source::Output(output)) {
-        let Some(s) = session_mut(st, key) else { continue };
-        s.damaged |= damaged || (s.cursors && cursor_changed);
-        let cursors = s.cursors;
+pub fn pending_on(st: &State, output: OutputId) -> bool {
+    sessions(st, |s| s.source == Source::Output(output)).into_iter().any(|k| pending(st, k).is_some())
+}
+
+pub fn frames(st: &mut State, source: Source, ops: &render::Ops) {
+    for key in sessions(st, |s| s.source == source) {
+        let Some(s) = st.get_mut::<Session>(key) else { continue };
+        let (shown, contents) = ops.shown(s.cursors);
+        s.damage = s.damage.union(s.tracker.update(contents));
         if due(st, key) {
-            let ops: Vec<Op> = scene.iter().chain(pointer.iter().filter(|_| cursors)).copied().collect();
-            deliver(st, key, &ops, size);
+            deliver(st, key, shown, ops.size());
         }
     }
 }
@@ -330,47 +359,37 @@ pub fn window_frames(st: &mut State) {
     if session_lock::locked(st) {
         return;
     }
-    for key in sessions(st, |_, s| matches!(s.source, Source::Window(_))) {
-        let Some(&Session { source: Source::Window(window), fresh, seen, .. }) = session(st, key) else { continue };
-        let Some(&surface) = st.windows.get(&window) else {
+    let mut due = vec![];
+    for key in sessions(st, |s| matches!(s.source, Source::Window(_))) {
+        let Some(&Session { source: source @ Source::Window(window), .. }) = st.get(key) else { continue };
+        if !st.windows.contains_key(&window) {
             constrain(st, key);
-            continue;
-        };
-        let generation = content(st, surface);
-        if !(fresh || seen != generation) || pending(st, key).is_none() {
-            continue;
+        } else if pending(st, key).is_some() && !due.contains(&source) {
+            due.push(source);
         }
-        let scale = st.surfaces.get(&surface).map_or(1.0, |s| s.preferred_scale);
-        if let Some((ops, size)) = render::window_ops(st, surface, scale) {
-            session_mut(st, key).into_iter().for_each(|s| s.seen = generation);
-            deliver(st, key, &ops, size);
+    }
+    for source in due {
+        if let Some(ops) = render::ops(st, source, &[]) {
+            frames(st, source, &ops);
         }
     }
 }
 
-fn content(st: &State, key: Key) -> u64 {
-    let Some(s) = st.surfaces.get(&key) else { return 0 };
-    s.children.iter().fold(s.commits, |sum, &child| sum.wrapping_add(content(st, (key.0, child))))
-}
-
 pub fn outputs_changed(st: &mut State) {
-    let gone = sessions(st, |st, s| matches!(s.source, Source::Output(_)) && source_size(st, s.source).is_none());
+    let gone = sessions(st, |s| matches!(s.source, Source::Output(_)) && source_size(st, s.source).is_none());
     gone.into_iter().for_each(|k| constrain(st, k));
 }
 
 pub fn source_gone(st: &mut State, source: Source) {
-    sessions(st, |_, s| s.source == source).into_iter().for_each(|k| constrain(st, k));
+    sessions(st, |s| s.source == source).into_iter().for_each(|k| constrain(st, k));
 }
 
 pub fn toplevel_closed(st: &mut State, w: WindowId) {
-    let (gone, mut stopped) = (Source::Window(w), vec![]);
-    st.each_object(caps::SCREENCOPY, |c, _, o| match &mut o.state {
-        Data::CaptureSource(s) if *s == gone => *s = Source::Gone,
-        Data::Session(s) if s.source == gone => {
-            s.source = Source::Gone;
-            stopped.push((c, o.obj.id));
+    let gone = Source::Window(w);
+    st.each(|_, _, s: &mut Source| {
+        if *s == gone {
+            *s = Source::Gone;
         }
-        _ => {}
     });
-    stopped.into_iter().for_each(|k| constrain(st, k));
+    sessions(st, |s| s.source == gone).into_iter().for_each(|k| stop(st, k));
 }

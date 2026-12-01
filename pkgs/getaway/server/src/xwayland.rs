@@ -1,9 +1,13 @@
 use crate::{State, sys};
+use rustix::{
+    event::epoll::{self, EventData, EventFlags},
+    process::{Pid, PidfdFlags, pidfd_open},
+};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, OwnedFd},
         linux::net::SocketAddrExt,
         unix::{
             fs::{OpenOptionsExt, PermissionsExt},
@@ -21,14 +25,14 @@ pub struct Xwayland {
     pub display: String,
     sockets: [UnixListener; 2],
     files: [String; 2],
-    child: Option<Child>,
+    child: Option<(Child, OwnedFd)>,
     started: Instant,
     failures: u32,
 }
 
 impl Drop for Xwayland {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
+        if let Some((child, _)) = &mut self.child {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -46,16 +50,9 @@ fn claim(n: u32) -> Option<Xwayland> {
         let _ = fs::remove_file(&path);
         Ok::<_, std::io::Error>([abstract_socket, UnixListener::bind(&path)?])
     };
-    match bind() {
-        Ok(sockets) => {
-            let (display, files) = (format!(":{n}"), [lock, path]);
-            Some(Xwayland { display, sockets, files, child: None, started: Instant::now(), failures: 0 })
-        }
-        Err(_) => {
-            let _ = fs::remove_file(&lock);
-            None
-        }
-    }
+    let sockets = bind().inspect_err(|_| drop(fs::remove_file(&lock))).ok()?;
+    let (display, files) = (format!(":{n}"), [lock, path]);
+    Some(Xwayland { display, sockets, files, child: None, started: Instant::now(), failures: 0 })
 }
 
 pub fn start(st: &mut State) {
@@ -77,7 +74,13 @@ fn spawn(st: &mut State) {
         command.arg("-listenfd").arg(fd.to_string());
     }
     sys::inherit(&mut command, fds);
-    match command.spawn() {
+    let watched = command.spawn().and_then(|child| {
+        let pidfd = pidfd_open(Pid::from_child(&child), PidfdFlags::empty())?;
+        epoll::add(&st.epoll, &pidfd, EventData::new_u64(crate::CHILD), EventFlags::IN)?;
+        Ok((child, pidfd))
+    });
+    let Some(x) = &mut st.xwayland else { return };
+    match watched {
         Ok(child) => (x.child, x.started) = (Some(child), Instant::now()),
         Err(e) => {
             log::warn!("cannot spawn xwayland-satellite: {e}");
@@ -88,11 +91,16 @@ fn spawn(st: &mut State) {
 
 pub fn reap(st: &mut State) {
     let Some(x) = &mut st.xwayland else { return };
-    let Some(status) = x.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) else { return };
+    let Some(status) = x.child.as_mut().and_then(|c| c.0.wait().ok()) else { return };
     x.child = None;
     x.failures = if x.started.elapsed() < QUICK { x.failures + 1 } else { 0 };
     if x.failures >= 3 {
-        return log::error!("xwayland-satellite keeps exiting ({status}), giving up");
+        log::error!("xwayland-satellite keeps exiting ({status}), giving up");
+        st.xwayland = None;
+        if st.backend.session() {
+            let _ = std::process::Command::new("systemctl").args(["--user", "unset-environment", "DISPLAY"]).status();
+        }
+        return;
     }
     log::warn!("xwayland-satellite exited ({status}), restarting");
     spawn(st);

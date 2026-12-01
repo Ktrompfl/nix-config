@@ -129,10 +129,9 @@ impl Timeline {
         Ok(fd)
     }
 
-    pub fn signal(&self, point: u64) {
-        let (handle, mut point) = (self.handle, point);
+    pub fn signal(&self, mut point: u64) {
         let mut arg = TimelineArray {
-            handles: &handle as *const u32 as u64,
+            handles: &self.handle as *const u32 as u64,
             points: &mut point as *mut u64 as u64,
             count: 1,
             flags: 0,

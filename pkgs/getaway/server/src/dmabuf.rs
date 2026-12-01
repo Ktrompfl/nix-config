@@ -13,8 +13,6 @@ use std::{
 };
 use wire::*;
 
-const MAX_SIZE: i32 = 16384;
-
 #[derive(Default)]
 pub struct Params {
     planes: [Option<Plane>; 4],
@@ -63,7 +61,7 @@ pub fn bound(st: &mut State, c: ClientId, obj: Obj) {
 
 impl zwp_linux_dmabuf_v1::Handler for State {
     fn create_params(&mut self, cx: Cx, params_id: Obj) {
-        self.set((cx.client, params_id.id), Data::Params(Params::default()));
+        self.set((cx.client, params_id.id), Params::default());
     }
 
     fn get_default_feedback(&mut self, cx: Cx, feedback: Obj) {
@@ -74,8 +72,6 @@ impl zwp_linux_dmabuf_v1::Handler for State {
         send_feedback(self, cx.client, feedback);
     }
 }
-
-impl zwp_linux_dmabuf_feedback_v1::Handler for State {}
 
 fn send_feedback(st: &mut State, c: ClientId, feedback: Obj) {
     let device = st.renderer.render_node().to_ne_bytes();
@@ -97,7 +93,7 @@ impl zwp_linux_buffer_params_v1::Handler for State {
     fn add(&mut self, cx: Cx, fd: OwnedFd, plane_idx: u32, offset: u32, stride: u32, hi: u32, lo: u32) -> Res {
         use zwp_linux_buffer_params_v1::error::*;
         let error = |code, message| Err(cx.error(code, message));
-        let Some(Data::Params(params)) = self.data_mut(cx.key()) else {
+        let Some(params) = self.get_mut::<Params>(cx.key()) else {
             return error(ALREADY_USED, "params already used");
         };
         let Some(plane) = params.planes.get_mut(plane_idx as usize) else {
@@ -131,8 +127,7 @@ impl zwp_linux_buffer_params_v1::Handler for State {
     fn create_immed(&mut self, cx: Cx, buffer_id: Obj, width: i32, height: i32, format: u32, flags: u32) -> Res {
         let dmabuf = take(self, cx, (width, height), format)?;
         let invalid = |e| cx.error(zwp_linux_buffer_params_v1::error::INVALID_WL_BUFFER, e);
-        import(self, cx.client, dmabuf, Some(buffer_id.id), flags).map_err(invalid)?;
-        Ok(())
+        import(self, cx.client, dmabuf, Some(buffer_id.id), flags).map(drop).map_err(invalid)
     }
 
     fn set_sampling_device(&mut self, cx: Cx, device: Vec<u8>) -> Res {
@@ -146,27 +141,34 @@ impl zwp_linux_buffer_params_v1::Handler for State {
 fn take(st: &mut State, cx: Cx, size: (i32, i32), format: u32) -> Result<Dmabuf, Error> {
     use zwp_linux_buffer_params_v1::error::*;
     let obj = cx.obj;
-    let Some(Data::Params(params)) = st.data_mut(cx.key()).map(std::mem::take) else {
+    let Some(params) = st.take::<Params>(cx.key()) else {
         return Err(Error::new(obj.id, ALREADY_USED, "params already used"));
     };
-    let count = params.planes.iter().take_while(|p| p.is_some()).count();
-    if count == 0 || params.planes[count..].iter().any(Option::is_some) {
-        return Err(Error::new(obj.id, INCOMPLETE, "missing planes"));
+    let error = |code, message: String| Err(Error::new(obj.id, code, message));
+    let [Some(plane), None, None, None] = params.planes else { return error(INCOMPLETE, "expected one plane".into()) };
+    let modifier = params.modifier;
+    if !st.renderer.formats().iter().any(|&(f, m)| f == format && (obj.version < 4 || m == modifier)) {
+        return error(INVALID_FORMAT, format!("format {format:#x} modifier {modifier:#x} is not supported"));
     }
-    if !(1..=MAX_SIZE).contains(&size.0) || !(1..=MAX_SIZE).contains(&size.1) {
-        return Err(Error::new(obj.id, INVALID_DIMENSIONS, format!("invalid size {}x{}", size.0, size.1)));
+    if size.0 < 1 || size.1 < 1 {
+        return error(INVALID_DIMENSIONS, format!("invalid size {}x{}", size.0, size.1));
     }
-    let planes = params.planes.into_iter().flatten().collect();
-    Ok(Dmabuf { size, format, modifier: params.modifier, planes })
+    let end = u64::from(plane.offset) + u64::from(plane.stride) * size.1 as u64;
+    if rustix::fs::seek(&plane.fd, rustix::fs::SeekFrom::End(0)).is_ok_and(|len| end > len) {
+        return error(OUT_OF_BOUNDS, format!("plane ends at {end}, beyond the dmabuf"));
+    }
+    let planes = vec![plane];
+    Ok(Dmabuf { size, format, modifier, planes })
 }
 
 fn import(st: &mut State, c: ClientId, dmabuf: Dmabuf, id: Option<u32>, flags: u32) -> Result<u32, String> {
-    if flags != 0 {
+    if flags & !zwp_linux_buffer_params_v1::flags::Y_INVERT != 0 {
         return Err(format!("unsupported buffer flags {flags:#x}"));
     }
     let texture = st.renderer.import(&dmabuf, false).map_err(|e| e.to_string())?;
     let id = id.unwrap_or_else(|| st.client(c).add_server(Interface::WlBuffer, 1, Data::None).id);
-    let buffer = Buffer::new(id, buffer::Data::Dmabuf(dmabuf), Some(texture), st.garbage.clone());
-    st.set((c, id), Data::Buffer(Rc::new(buffer)));
+    let mut buffer = Buffer::new(id, buffer::Data::Dmabuf(dmabuf), Some(texture), st.garbage.clone());
+    buffer.y_invert = flags != 0;
+    st.set((c, id), Rc::new(buffer));
     Ok(id)
 }

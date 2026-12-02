@@ -1,5 +1,8 @@
 { config, pkgs, ... }: {
-  packages = [ pkgs.vesktop ];
+  packages = [
+    pkgs.vesktop
+    pkgs.discord
+  ];
 
   preservation.preserveAt.state-dir.directories = [ ".config/vesktop" ];
 
@@ -13,6 +16,7 @@
       generator = (pkgs.formats.json { }).generate "vesktop-settings.json";
       value = {
         hardwareAcceleration = true;
+        nativeTitleBar = true;
         tray = false;
         minimizeToTray = false;
       };

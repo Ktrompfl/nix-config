@@ -25,6 +25,9 @@ server-decoration, wlr virtual-pointer and zwp virtual-keyboard.
   tile and is not raised.
 - `wl_surface.set_opaque_region` ignored; no occlusion culling. Idle-inhibit
   visibility only considers fully opaque buffers above the inhibitor.
+- A `wl_buffer` destroyed while an `xdg_toplevel_icon_v1` still holds it is dropped from the
+  icon instead of raising `no_buffer`: Wine's Wayland driver (11.x) does exactly that whenever a
+  window's icon changes, which disconnected every Proton Wayland game at startup.
 - `wp_content_type_v1` stored, never used.
 - dmabuf surface feedback ignores the surface (no scanout tranche, never
   re-sent); `set_sampling_device` only checks the size.

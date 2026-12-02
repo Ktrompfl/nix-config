@@ -867,10 +867,17 @@ fn mutable(st: &mut State, cx: Cx) -> Result<&mut Vec<u32>, Error> {
     }
 }
 
-pub fn buffer_gone(st: &mut State, cx: Cx) -> Res {
-    match st.client(cx.client).states::<Icon>().find(|i| i.1.buffers.contains(&cx.obj.id)) {
-        Some((icon, _)) => Err(Error::new(icon.id, xdg_toplevel_icon_v1::error::NO_BUFFER, "icon buffer destroyed")),
-        None => Ok(()),
+/// A destroyed buffer leaves the icons it was added to. The spec makes that a `no_buffer` error,
+/// but Wine's Wayland driver (11.x, wayland_surface_set_icon_buffer) destroys the old icon buffer
+/// before it replaces the icon, and icons are never drawn here.
+pub fn buffer_gone(st: &mut State, cx: Cx) {
+    let id = cx.obj.id;
+    let icons: Vec<u32> =
+        st.client(cx.client).states::<Icon>().filter(|i| i.1.buffers.contains(&id)).map(|i| i.0.id).collect();
+    for icon in icons {
+        if let Some(icon) = st.get_mut::<Icon>((cx.client, icon)) {
+            icon.buffers.retain(|&b| b != id);
+        }
     }
 }
 

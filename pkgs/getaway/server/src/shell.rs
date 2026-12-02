@@ -70,7 +70,11 @@ fn arrange(st: &mut State) {
         xdg::dismiss_popups(st);
     }
     st.shell.changed |= next != st.shell.target;
+    let pointer_held = next.pointer_held != st.shell.target.pointer_held;
     st.shell.target = next;
+    if pointer_held {
+        seat::rehover(st);
+    }
 }
 
 fn finish(st: &mut State) {

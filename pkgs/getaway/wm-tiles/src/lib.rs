@@ -1097,5 +1097,7 @@ impl WindowManager for TileWm {
         self.focus_frame(out);
         out.pointer = self.pointer_rect();
         out.warps = self.warps;
+        // holding the modifier means compositor business, the mouse included
+        out.pointer_held = self.held;
     }
 }

@@ -1595,17 +1595,27 @@ fn non_square_icon_buffer_is_invalid_buffer() {
 }
 
 #[test]
-fn icon_buffer_destroyed_before_the_icon_is_no_buffer() {
+fn icon_buffers_destroyed_before_the_icon_are_tolerated_as_wine_does() {
     let comp = Compositor::new();
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let manager = c.bind_latest("xdg_toplevel_icon_manager_v1");
+    let w = Window::unmapped(&mut c, &g);
+    // wayland_surface_set_icon_buffer drops the old buffer while its icon is still alive, and
+    // wayland_surface_assign_icon replaces the icon only afterwards
     let icon = c.send(manager, "create_icon", args![]);
-    let buffer = g.shm.buffer(&mut c, (16, 16), GREEN);
-    c.send(icon, "add_buffer", args![buffer, 1]);
-    c.send(buffer, "destroy", args![]);
-    c.expect_error(icon, "xdg_toplevel_icon_v1", "error.no_buffer");
-    comp.alive_and_serving();
+    let old = g.shm.buffer(&mut c, (16, 16), GREEN);
+    c.send(icon, "add_buffer", args![old, 1]);
+    c.send(manager, "set_icon", args![w.toplevel, icon]);
+    c.send(old, "destroy", args![]);
+    let new = g.shm.buffer(&mut c, (32, 32), GREEN);
+    c.send(manager, "set_icon", args![w.toplevel, None::<Id>]);
+    c.send(icon, "destroy", args![]);
+    let icon = c.send(manager, "create_icon", args![]);
+    c.send(icon, "add_buffer", args![new, 1]);
+    c.send(manager, "set_icon", args![w.toplevel, icon]);
+    sync(&mut c);
+    c.ok();
 }
 
 #[test]

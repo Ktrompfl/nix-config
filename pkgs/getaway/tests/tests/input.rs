@@ -1033,3 +1033,34 @@ fn client_dying_with_keys_held_leaves_a_consistent_keyboard_state() {
     assert!(keys.ends_with(&[(KEY_A, 1), (KEY_A, 0)]), "{keys:?}");
     comp.alive_and_serving();
 }
+
+const KEY_LEFTMETA: u32 = 125;
+const BTN_LEFT: u32 = 0x110;
+
+#[test]
+fn holding_the_modifier_takes_the_pointer_and_lifts_its_lock_until_released() {
+    let comp = Compositor::new();
+    let (mut a, mut b) = two(&comp);
+    at(&comp, LEFT);
+    sync(&mut [&mut a.c, &mut b.c]);
+    let constraints = a.c.bind("zwp_pointer_constraints_v1", 1);
+    let lock = a.c.send(constraints, "lock_pointer", args![a.w.surface, a.seat.pointer, None::<Id>, 2u32]);
+    a.c.ok();
+    assert_eq!(a.c.count(lock, "locked"), 1);
+    let m = a.c.mark();
+    comp.input(key(KEY_LEFTMETA, true));
+    a.c.ok();
+    assert_eq!(names(&of(&a.c, lock, m)), ["unlocked"]);
+    assert!(of(&a.c, a.seat.pointer, m).iter().any(|e| e.name == "leave"));
+    let m = a.c.mark();
+    at(&comp, (250.0, 320.0));
+    comp.input(InputEvent::Button { button: BTN_LEFT, pressed: true });
+    comp.input(InputEvent::Button { button: BTN_LEFT, pressed: false });
+    a.c.ok();
+    assert_eq!(names(&of(&a.c, a.seat.pointer, m)), Vec::<&str>::new(), "no pointer events while held");
+    let m = a.c.mark();
+    comp.input(key(KEY_LEFTMETA, false));
+    a.c.ok();
+    assert!(of(&a.c, a.seat.pointer, m).iter().any(|e| e.name == "enter"));
+    assert_eq!(names(&of(&a.c, lock, m)), ["locked"], "a persistent lock comes back");
+}

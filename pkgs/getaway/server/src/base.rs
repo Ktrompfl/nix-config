@@ -226,7 +226,7 @@ fn add_buffer(st: &mut State, cx: Cx, id: Obj, data: buffer::Data) {
 }
 
 impl wl_buffer::Handler for State {
-    fn destroy(&mut self, cx: Cx) -> Res {
+    fn destroy(&mut self, cx: Cx) {
         crate::xdg::buffer_gone(self, cx)
     }
 }

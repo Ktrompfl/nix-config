@@ -459,6 +459,7 @@ fn hover(st: &mut State, x: f64, y: f64, moved: bool) {
     let grab = grabbing_popup(st).map(|k| k.0);
     let held = st.seat.grab.and_then(|k| scene::surface_origin(st, k).map(|(ox, oy)| (k, ox, oy)));
     let hit = match held {
+        _ if st.shell.target.pointer_held && !session_lock::locked(st) => None,
         Some((k, ox, oy)) => Some((k, x - f64::from(ox), y - f64::from(oy))),
         None => scene::surface_at(st, x, y).filter(|h| grab.is_none_or(|c| c == h.0.0)),
     };

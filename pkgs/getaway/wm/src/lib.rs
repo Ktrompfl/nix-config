@@ -61,6 +61,9 @@ pub struct Arrangement {
     pub focus: Option<WindowId>,
     pub pointer: Option<Rect>,
     pub warps: u64,
+    /// The compositor holds the pointer: no client gets pointer events, and pointer locks and
+    /// confinements are lifted until it lets go.
+    pub pointer_held: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

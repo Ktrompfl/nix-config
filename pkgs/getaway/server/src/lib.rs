@@ -415,7 +415,7 @@ impl State {
 
     fn command(&self, program: &str) -> Command {
         let mut command = Command::new(program);
-        command.env("WAYLAND_DISPLAY", &self.socket.name).env_remove("NOTIFY_SOCKET");
+        command.env("WAYLAND_DISPLAY", &self.socket.name).env_remove("NOTIFY_SOCKET").env_remove("RUST_LOG");
         command.env("XDG_CURRENT_DESKTOP", "getaway").env("XDG_SESSION_TYPE", "wayland");
         command.env("_JAVA_AWT_WM_NONREPARENTING", "1");
         if let Some(x) = &self.xwayland {

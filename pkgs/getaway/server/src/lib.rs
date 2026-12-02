@@ -121,7 +121,6 @@ pub struct State {
     cursor: cursor::Cursor,
     cursor_theme: cursor::Theme,
     presented_feedback: Vec<(Key, OutputId)>,
-    texts: HashMap<render::TextKey, render::Text>,
     xwayland: Option<xwayland::Xwayland>,
     xwayland_wanted: bool,
     renderer: gfx::Renderer,
@@ -270,7 +269,6 @@ impl State {
             cursor: cursor::Cursor::Named("default"),
             cursor_theme: Default::default(),
             presented_feedback: vec![],
-            texts: HashMap::new(),
             xwayland: None,
             xwayland_wanted: config.xwayland,
             format_table: dmabuf::FormatTable::new(&renderer)?,
@@ -448,6 +446,7 @@ impl State {
         command.args(["--user", "--scope", "--collect", "--quiet"]);
         command.arg(format!("--unit=getaway-session-{}", std::process::id()));
         command.args(["--property=Upholds=graphical-session.target", "--property=Before=graphical-session.target"]);
+        command.args(["--property=Upholds=graphics-initialized.target"]);
         command.args(["--property=Wants=graphical-session-pre.target", "--", "sleep", "infinity"]);
         sys::die_with_parent(&mut command);
         match command.spawn() {

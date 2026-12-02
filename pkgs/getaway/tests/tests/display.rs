@@ -1212,7 +1212,7 @@ fn feedback_on_the_second_output_syncs_to_that_output() {
 // Fullscreen
 
 fn themed() -> Theme {
-    Theme { border_width: 3, title_height: 18, show_titles: true, ..headless::theme() }
+    Theme { border_width: 3, ..headless::theme() }
 }
 
 #[test]
@@ -1224,13 +1224,13 @@ fn client_fullscreen_covers_exactly_the_output_without_decorations() {
     let mut b = Window::new(&mut c, &g, BLUE);
     fit(&mut c, &g, &mut a, RED);
     fit(&mut c, &g, &mut b, BLUE);
-    assert!(b.size.0 < 400 && b.size.1 < 600, "decorations take space: {:?}", b.size);
+    assert_eq!(b.size, (400, 600), "nothing between the tiles");
     let tiled = snapshot(&comp, 1).unwrap();
     c.send(b.toplevel, "set_fullscreen", args![None::<Id>]);
     let cfg = wait_cfg(&mut c, &b, |cfg| cfg.has(FULLSCREEN));
     assert_eq!(cfg.size, (800, 600));
     respond(&mut c, &g, &mut b, &cfg, BLUE);
-    expect_frame(&comp, 1, "fullscreen window without border or title", |_, _| Some(BLUE));
+    expect_frame(&comp, 1, "fullscreen window without separators", |_, _| Some(BLUE));
     c.send(b.toplevel, "unset_fullscreen", args![]);
     let cfg = wait_cfg(&mut c, &b, |cfg| !cfg.has(FULLSCREEN) && cfg.size.0 > 0);
     respond(&mut c, &g, &mut b, &cfg, BLUE);

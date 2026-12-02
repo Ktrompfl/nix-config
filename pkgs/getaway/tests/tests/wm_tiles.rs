@@ -3,23 +3,11 @@ use wm::*;
 use wm_tiles::*;
 
 const SELECTION: Color = 7;
+const FOCUSED: Color = 2;
 const PINWHEEL: &[&str] = &["AAB", "DEB", "DCC"];
 
 fn theme() -> Theme {
-    Theme {
-        background: 0,
-        border: 1,
-        border_focused: 2,
-        title: 3,
-        title_focused: 4,
-        title_text: 5,
-        title_text_focused: 6,
-        selection: SELECTION,
-        font: "sans 9".into(),
-        border_width: 0,
-        title_height: 4,
-        show_titles: false,
-    }
+    Theme { background: 0, border_focused: FOCUSED, selection: SELECTION, border_width: 0 }
 }
 
 fn output(wm: &mut TileWm, w: i32, h: i32) {
@@ -29,7 +17,7 @@ fn output(wm: &mut TileWm, w: i32, h: i32) {
 
 fn wm_with(templates: &[&[&str]]) -> TileWm {
     let templates = templates.iter().map(|t| Template::parse(t).unwrap()).collect();
-    let mut wm = TileWm::new(theme(), templates);
+    let mut wm = TileWm::new(theme(), templates, LOGO);
     output(&mut wm, 100, 100);
     wm
 }
@@ -276,7 +264,7 @@ fn switching_selects_the_edge_on_that_side_and_moving_it_resizes_both_windows() 
     assert_eq!(wm.selection(), Some(r(60, 0, 0, 100)));
     wm.rearrange(Dir::Left, 30);
     assert_eq!(placed(&wm), [(1, r(0, 0, 30, 100)), (2, r(30, 0, 70, 100))]);
-    assert_eq!(wm.focused(), Some(WindowId(1)));
+    assert_eq!(wm.focused(), None, "the edge has the focus");
 }
 
 #[test]
@@ -290,7 +278,7 @@ fn switching_towards_the_output_border_selects_nothing() {
     add(&mut wm, &[1]);
     wm.switch(Dir::Right);
     assert_eq!(wm.selection(), None);
-    wm.rotate();
+    wm.rotate(true);
     wm.rearrange(Dir::Right, 10);
     assert_eq!(placed(&wm), [(1, r(0, 0, 100, 100))]);
 }
@@ -305,8 +293,6 @@ fn switching_back_prefers_the_window_you_came_from_on_that_side() {
     assert!(!wm.editing());
     assert_eq!(wm.focused(), Some(WindowId(3)));
     edge(&mut wm, 3, Dir::Left);
-    wm.switch(Dir::Up);
-    assert!(wm.editing(), "along the edge there is no window to switch to");
     wm.switch(Dir::Left);
     assert!(!wm.editing());
     assert_eq!(wm.focused(), Some(WindowId(4)));
@@ -344,8 +330,14 @@ fn growing_and_shrinking_a_selection_works_like_a_text_selection() {
         (Dir::Down, r(33, 33, 0, 67)),
         (Dir::Up, r(33, 33, 0, 34)),
         (Dir::Up, r(33, 0, 0, 67)),
-        (Dir::Up, r(33, 0, 0, 67)),
-        (Dir::Down, r(33, 33, 0, 34)),
+        (Dir::Up, r(33, 0, 0, 33)),
+        (Dir::Up, r(33, 0, 0, 33)),
+        (Dir::Down, r(33, 0, 0, 67)),
+        (Dir::Down, r(33, 0, 0, 100)),
+        (Dir::Down, r(33, 33, 0, 67)),
+        (Dir::Down, r(33, 67, 0, 33)),
+        (Dir::Down, r(33, 67, 0, 33)),
+        (Dir::Up, r(33, 33, 0, 67)),
     ];
     for (dir, selected) in steps {
         wm.rearrange(dir, 10);
@@ -370,26 +362,51 @@ fn arrows_on_an_edge_walk_along_its_line_and_across_to_parallel_edges() {
         wm.navigate(dir);
         assert_eq!(wm.selection(), Some(selected), "{dir:?}");
     }
-    assert_eq!(wm.focused(), Some(WindowId(5)));
+    wm.switch(Dir::Right);
+    assert_eq!(wm.focused(), Some(WindowId(5)), "back to the window it started from");
 }
 
 #[test]
-fn rotating_an_edge_turns_side_by_side_into_stacked_and_back() {
+fn rotating_turns_the_two_sides_a_quarter_at_a_time() {
     let mut wm = two();
     edge(&mut wm, 1, Dir::Right);
     wm.rearrange(Dir::Right, 10);
-    wm.rotate();
-    assert_eq!(placed(&wm), [(1, r(0, 0, 100, 60)), (2, r(0, 60, 100, 40))]);
+    let clockwise = [
+        [(1, r(0, 0, 100, 60)), (2, r(0, 60, 100, 40))],
+        [(1, r(40, 0, 60, 100)), (2, r(0, 0, 40, 100))],
+        [(1, r(0, 40, 100, 60)), (2, r(0, 0, 100, 40))],
+        [(1, r(0, 0, 60, 100)), (2, r(60, 0, 40, 100))],
+    ];
+    for (i, expected) in clockwise.iter().enumerate() {
+        wm.rotate(true);
+        assert_eq!(placed(&wm), *expected, "quarter {}", i + 1);
+    }
+    assert_eq!(wm.selection(), Some(r(60, 0, 0, 100)));
+    for expected in clockwise.iter().rev().skip(1) {
+        wm.rotate(false);
+        assert_eq!(placed(&wm), *expected, "counterclockwise undoes clockwise");
+    }
     assert_eq!(wm.selection(), Some(r(0, 60, 100, 0)));
-    wm.rotate();
-    assert_eq!(placed(&wm), [(1, r(0, 0, 60, 100)), (2, r(60, 0, 40, 100))]);
+}
+
+#[test]
+fn flipping_swaps_the_sides_across_the_edge() {
+    let mut wm = new_wm();
+    add(&mut wm, &[1, 2, 3]);
+    edge(&mut wm, 1, Dir::Right);
+    wm.rearrange(Dir::Right, 10);
+    wm.flip();
+    assert_eq!(placed(&wm), [(1, r(40, 0, 60, 100)), (2, r(0, 0, 40, 50)), (3, r(0, 50, 40, 50))]);
+    assert_eq!(wm.selection(), Some(r(40, 0, 0, 100)));
+    wm.flip();
+    assert_eq!(placed(&wm), [(1, r(0, 0, 60, 100)), (2, r(60, 0, 40, 50)), (3, r(60, 50, 40, 50))]);
 }
 
 #[test]
 fn rotating_a_grid_piece_stacks_just_that_row() {
     let mut wm = grid();
     edge(&mut wm, 1, Dir::Right);
-    wm.rotate();
+    wm.rotate(true);
     assert_eq!(
         placed(&wm),
         [(1, r(0, 0, 100, 25)), (2, r(0, 25, 100, 25)), (3, r(50, 50, 50, 50)), (4, r(0, 50, 50, 50))]
@@ -401,7 +418,7 @@ fn rotating_keeps_each_side_arranged_as_it_was() {
     let mut wm = new_wm();
     add(&mut wm, &[1, 2, 3]);
     edge(&mut wm, 1, Dir::Right);
-    wm.rotate();
+    wm.rotate(true);
     assert_eq!(placed(&wm), [(1, r(0, 0, 100, 50)), (2, r(0, 50, 100, 25)), (3, r(0, 75, 100, 25))]);
 }
 
@@ -411,7 +428,9 @@ fn rotating_an_edge_that_does_not_cut_a_rectangle_changes_nothing() {
     edge(&mut wm, 4, Dir::Left);
     assert_eq!(wm.selection(), Some(r(33, 33, 0, 67)));
     let before = placed(&wm);
-    wm.rotate();
+    wm.rotate(true);
+    wm.rotate(false);
+    wm.flip();
     assert_eq!(placed(&wm), before);
     assert_eq!(wm.selection(), Some(r(33, 33, 0, 67)));
 }
@@ -535,14 +554,51 @@ fn hovering_focuses_windows() {
     assert_eq!(wm.focused(), Some(WindowId(1)));
 }
 
+fn fills(decos: &[Deco]) -> Vec<(Rect, Color)> {
+    decos.iter().map(|Deco::Fill(rect, c)| (*rect, *c)).collect()
+}
+
 #[test]
-fn titles_and_borders_frame_each_tile() {
-    let mut wm = TileWm::new(Theme { border_width: 1, show_titles: true, ..theme() }, vec![]);
+fn nothing_is_drawn_between_tiles() {
+    let mut wm = TileWm::new(Theme { border_width: 1, ..theme() }, vec![], LOGO);
     output(&mut wm, 100, 100);
     add(&mut wm, &[1, 2]);
-    assert_eq!(placed(&wm), [(1, r(1, 5, 48, 94)), (2, r(51, 5, 48, 94))]);
+    assert_eq!(placed(&wm), [(1, r(0, 0, 50, 100)), (2, r(50, 0, 50, 100))]);
     let a = arrangement(&wm);
-    assert!(a.decorations.iter().any(|d| matches!(d, Deco::Text { rect, .. } if *rect == r(51, 1, 48, 4))));
+    assert_eq!((a.decorations, a.overlay), (vec![], vec![]));
+}
+
+#[test]
+fn holding_the_modifier_frames_the_focused_window_without_resizing_it() {
+    let mut wm = TileWm::new(Theme { border_width: 1, ..theme() }, vec![], LOGO);
+    output(&mut wm, 100, 100);
+    add(&mut wm, &[1, 2]);
+    let before = placed(&wm);
+    assert!(!wm.modifiers(SHIFT), "other modifiers change nothing");
+    assert_eq!(arrangement(&wm).overlay, []);
+    assert!(wm.modifiers(LOGO | SHIFT));
+    let a = arrangement(&wm);
+    assert_eq!(placed(&wm), before);
+    let frame = [r(50, 0, 50, 4), r(50, 96, 50, 4), r(50, 0, 4, 100), r(96, 0, 4, 100)].map(|r| (r, FOCUSED));
+    assert_eq!(fills(&a.overlay), frame, "over window 2, inside its rectangle");
+    assert!(!wm.modifiers(LOGO), "still held");
+    wm.toggle_fullscreen();
+    assert_eq!(fills(&arrangement(&wm).overlay)[0], (r(0, 0, 100, 4), FOCUSED), "over the fullscreen window");
+    wm.toggle_fullscreen();
+    wm.switch(Dir::Left);
+    assert_eq!(fills(&arrangement(&wm).overlay), [(r(48, 0, 4, 100), SELECTION)], "an edge has the focus");
+    wm.switch(Dir::Right);
+    assert!(wm.modifiers(0));
+    assert_eq!(arrangement(&wm).overlay, []);
+}
+
+#[test]
+fn an_empty_focused_tile_is_framed_only_while_the_modifier_is_held() {
+    let mut wm = wm_with(&[PINWHEEL]);
+    wm.next_template();
+    assert_eq!(arrangement(&wm).decorations, []);
+    wm.modifiers(LOGO);
+    assert_eq!(fills(&arrangement(&wm).overlay)[0], (r(0, 0, 67, 4), FOCUSED));
 }
 
 fn warps(wm: &TileWm) -> u64 {
@@ -555,16 +611,12 @@ fn only_explicit_commands_warp_the_pointer() {
     let a = Output { id: 1, full: r(0, 0, 100, 100), usable: r(0, 0, 100, 100), workspaces: vec![1] };
     let b = Output { id: 2, full: r(100, 0, 50, 100), usable: r(100, 0, 50, 100), workspaces: vec![6] };
     wm.outputs_changed(&[a, b]);
-    let quiet: [&dyn Fn(&mut TileWm); 11] = [
+    let quiet: [&dyn Fn(&mut TileWm); 7] = [
         &|wm| add(wm, &[1, 2, 3]),
         &|wm| remove(wm, 3),
         &|wm| wm.focus(WindowId(1), Cause::Activation),
         &|wm| wm.toggle_fullscreen(),
         &|wm| wm.toggle_fullscreen(),
-        &|wm| wm.switch(Dir::Right),
-        &|wm| wm.navigate(Dir::Down),
-        &|wm| wm.rearrange(Dir::Right, 10),
-        &|wm| wm.rotate(),
         &|wm| wm.activate_workspace("3"),
         &|wm| {
             wm.pointer(Hit::Window(WindowId(2)), &mut Cx::default());
@@ -582,7 +634,11 @@ fn only_explicit_commands_warp_the_pointer() {
         &|wm| wm.focus_previous(),
         &|wm| wm.show(1),
         &|wm| wm.move_to(4),
-        &|wm| wm.focus_output(Dir::Right),
+        &|wm| {
+            wm.show(1);
+            wm.navigate(Dir::Right);
+            wm.navigate(Dir::Right);
+        },
         &|wm| wm.warp_pointer(),
         &|wm| {
             wm.show(1);
@@ -659,7 +715,7 @@ fn random_edits_keep_the_output_exactly_covered_and_every_tile_reachable() {
         let mut log = vec![];
         for _ in 0..80 {
             let dir = DIRS[rng.next(4)];
-            let op = rng.next(12);
+            let op = rng.next(13);
             log.push((op, dir));
             match op {
                 0..=2 => {
@@ -672,7 +728,8 @@ fn random_edits_keep_the_output_exactly_covered_and_every_tile_reachable() {
                 5 | 8 => wm.navigate(dir),
                 6 | 9 => wm.rearrange(dir, rng.next(60) as i32),
                 7 => wm.switch(dir),
-                10 => wm.rotate(),
+                10 => wm.rotate(rng.next(2) == 0),
+                12 => wm.flip(),
                 11 if rng.next(4) == 0 => wm.next_template(),
                 _ => {}
             }
@@ -686,4 +743,132 @@ fn random_edits_keep_the_output_exactly_covered_and_every_tile_reachable() {
         }
         assert_reachable(&mut wm, &format!("seed {seed} after {log:?}"));
     }
+}
+
+/// The nine-tile grid on the left output (100x100) and a stack of two on the right one (50x100).
+fn nine_and_stack() -> TileWm {
+    let mut wm = nine();
+    let a = Output { id: 1, full: r(0, 0, 100, 100), usable: r(0, 0, 100, 100), workspaces: vec![1] };
+    let b = Output { id: 2, full: r(100, 0, 50, 100), usable: r(100, 0, 50, 100), workspaces: vec![6] };
+    wm.outputs_changed(&[a, b]);
+    wm.show(6);
+    add(&mut wm, &[10, 11]);
+    wm.show(1);
+    wm
+}
+
+#[test]
+fn walking_off_the_end_of_a_line_selects_the_line_it_ends_against_and_back() {
+    let mut wm = new_wm();
+    add(&mut wm, &[1, 2, 3]);
+    assert_eq!(placed(&wm), [(1, r(0, 0, 50, 100)), (2, r(50, 0, 50, 50)), (3, r(50, 50, 50, 50))]);
+    edge(&mut wm, 2, Dir::Down);
+    assert_eq!(wm.selection(), Some(r(50, 50, 50, 0)));
+    wm.navigate(Dir::Left);
+    assert_eq!(wm.selection(), Some(r(50, 0, 0, 100)), "the horizontal line ends against the vertical one");
+    wm.navigate(Dir::Right);
+    assert_eq!(wm.selection(), Some(r(50, 50, 50, 0)), "the opposite arrow goes back");
+    wm.navigate(Dir::Left);
+    wm.navigate(Dir::Up);
+    assert_eq!(wm.selection(), Some(r(50, 0, 0, 100)), "the top of the screen, no output beyond");
+    wm.navigate(Dir::Right);
+    assert_eq!(wm.selection(), Some(r(50, 50, 50, 0)), "across, back to where it came from");
+}
+
+#[test]
+fn edges_continue_on_the_next_output_nearest_where_the_move_enters() {
+    let mut wm = nine_and_stack();
+    edge(&mut wm, 6, Dir::Left);
+    assert_eq!(wm.selection(), Some(r(67, 33, 0, 34)));
+    wm.navigate(Dir::Right);
+    assert_eq!(wm.selection(), Some(r(100, 50, 50, 0)), "no vertical line there: the horizontal one");
+    wm.navigate(Dir::Left);
+    assert_eq!(wm.selection(), Some(r(67, 33, 0, 34)), "and back");
+    wm.navigate(Dir::Up);
+    wm.navigate(Dir::Right);
+    assert_eq!(wm.selection(), Some(r(100, 50, 50, 0)));
+    wm.show(1);
+    assert!(!wm.editing(), "the workspace left behind is not editing anymore");
+}
+
+#[test]
+fn switching_at_the_screen_border_selects_an_edge_on_the_next_output() {
+    let mut wm = nine_and_stack();
+    focus(&mut wm, 6);
+    wm.switch(Dir::Right);
+    assert_eq!(wm.selection(), Some(r(100, 50, 50, 0)));
+    wm.switch(Dir::Up);
+    assert!(!wm.editing());
+    assert_eq!(wm.focused(), Some(WindowId(10)));
+    focus(&mut wm, 6);
+    wm.toggle_fullscreen();
+    wm.switch(Dir::Down);
+    assert!(!wm.editing(), "no output below");
+    wm.switch(Dir::Right);
+    assert_eq!(wm.selection(), Some(r(100, 50, 50, 0)), "fullscreen counts as the screen border");
+    remove(&mut wm, 11);
+    focus(&mut wm, 6);
+    wm.switch(Dir::Right);
+    assert!(!wm.editing(), "a single window has no edges");
+}
+
+#[test]
+fn switching_along_an_edge_focuses_the_window_the_line_runs_into() {
+    let mut wm = new_wm();
+    add(&mut wm, &[1, 2, 3]);
+    edge(&mut wm, 2, Dir::Down);
+    wm.switch(Dir::Left);
+    assert_eq!(wm.focused(), Some(WindowId(1)));
+    assert!(!wm.editing());
+    let mut wm = nine_and_stack();
+    edge(&mut wm, 5, Dir::Right);
+    wm.switch(Dir::Up);
+    assert_eq!(wm.focused(), Some(WindowId(2)), "at a crossing, the tile on the side of the window");
+    edge(&mut wm, 6, Dir::Down);
+    assert_eq!(wm.selection(), Some(r(67, 67, 33, 0)));
+    wm.switch(Dir::Right);
+    assert!(!wm.editing());
+    assert_eq!(wm.focused(), Some(WindowId(11)), "at the screen border, the next output");
+}
+
+#[test]
+fn an_edge_takes_the_focus_and_the_pointer() {
+    let mut wm = two();
+    focus(&mut wm, 1);
+    let before = warps(&wm);
+    wm.switch(Dir::Right);
+    let a = arrangement(&wm);
+    assert_eq!((wm.focused(), a.focus), (None, None), "no window has the focus");
+    assert_eq!(a.pointer, Some(r(50, 0, 0, 100)), "the pointer goes to the edge");
+    assert!(a.warps > before);
+    let edits: [fn(&mut TileWm); 3] = [|wm| wm.rearrange(Dir::Right, 10), |wm| wm.rotate(true), |wm| wm.flip()];
+    for edit in edits {
+        let before = warps(&wm);
+        edit(&mut wm);
+        assert!(warps(&wm) > before, "the pointer follows the edge");
+        assert_eq!(arrangement(&wm).pointer, wm.selection());
+    }
+    assert!(wm.pointer(Hit::Window(WindowId(1)), &mut Cx::default()), "hovering a window takes the focus back");
+    assert!(!wm.editing());
+    assert_eq!(wm.focused(), Some(WindowId(1)));
+}
+
+#[test]
+fn focus_moves_to_the_nearest_window_on_the_next_output() {
+    let mut wm = nine_and_stack();
+    focus(&mut wm, 3);
+    wm.navigate(Dir::Right);
+    assert_eq!(wm.focused(), Some(WindowId(10)));
+    focus(&mut wm, 9);
+    wm.navigate(Dir::Right);
+    assert_eq!(wm.focused(), Some(WindowId(11)));
+    focus(&mut wm, 6);
+    wm.navigate(Dir::Right);
+    assert_eq!(wm.focused(), Some(WindowId(11)), "both are as near: the one focused last");
+    focus(&mut wm, 10);
+    focus(&mut wm, 6);
+    wm.navigate(Dir::Right);
+    assert_eq!(wm.focused(), Some(WindowId(10)));
+    wm.navigate(Dir::Left);
+    assert_eq!(wm.focused(), Some(WindowId(3)), "back from the top of the stack: the window beside it");
 }

@@ -101,6 +101,8 @@ in
 
   wayland.services.shikane = {
     description = "Output configuration";
+    # shikane runs each profile's exec through `sh -c`
+    path = [ pkgs.bash ];
     # the path changes with the profiles, which restarts the service
     serviceConfig.ExecStart = "${lib.getExe pkgs.shikane} --config ${configFile}";
     slice = "session";

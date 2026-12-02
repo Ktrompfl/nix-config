@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 use geom::Rect;
-use std::{collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 use wm::{
-    Arrangement, Cause, Cx, Deco, Dir, Hit, Output, OutputId, Placed, Theme, WindowId, WindowInfo, WindowManager,
+    Arrangement, Cause, Cx, Deco, Dir, Hit, Mods, Output, OutputId, Placed, Theme, WindowId, WindowInfo, WindowManager,
     WorkspaceInfo,
 };
 
@@ -56,6 +56,33 @@ fn distance((ax, ay): (i64, i64), (bx, by): (i64, i64)) -> i64 {
     (ax - bx).pow(2) + (ay - by).pow(2)
 }
 
+fn opposite(dir: Dir) -> Dir {
+    match dir {
+        Dir::Left => Dir::Right,
+        Dir::Right => Dir::Left,
+        Dir::Up => Dir::Down,
+        Dir::Down => Dir::Up,
+    }
+}
+
+/// Squared distance in pixels from a point to a (possibly zero-width) rectangle.
+fn distance_to((px, py): (i32, i32), r: Rect) -> i64 {
+    let dx = i64::from((r.x - px).max(px - r.right()).max(0));
+    let dy = i64::from((r.y - py).max(py - r.bottom()).max(0));
+    dx * dx + dy * dy
+}
+
+/// Where a move in `dir` from `(px, py)` enters `r`: on its near border, as close as possible.
+fn entry((px, py): (i32, i32), dir: Dir, r: Rect) -> (i32, i32) {
+    let (x, y) = (px.clamp(r.x, r.right()), py.clamp(r.y, r.bottom()));
+    match dir {
+        Dir::Left => (r.right(), y),
+        Dir::Right => (r.x, y),
+        Dir::Up => (x, r.bottom()),
+        Dir::Down => (x, r.y),
+    }
+}
+
 fn axis(dir: Dir) -> (bool, bool) {
     match dir {
         Dir::Left => (true, false),
@@ -80,6 +107,14 @@ impl Edge {
         match self.vertical {
             true => Rect::new(scale(self.at, r.x, r.w), from, 0, to - from),
             false => Rect::new(from, scale(self.at, r.y, r.h), to - from, 0),
+        }
+    }
+
+    /// The point on this edge's line at `along`, in pixels of `r`.
+    fn point(self, along: i32, r: Rect) -> (i32, i32) {
+        match self.vertical {
+            true => (scale(self.at, r.x, r.w), scale(along, r.y, r.h)),
+            false => (scale(along, r.x, r.w), scale(self.at, r.y, r.h)),
         }
     }
 
@@ -304,12 +339,21 @@ impl Space {
         self.sel.filter(|&e| self.valid(e))
     }
 
+    /// The stretch a move in `dir` selects on this workspace. Along the line: the next stretch of
+    /// it past a crossing, or else the line it ends against. Across: the nearest parallel stretch
+    /// that overlaps. None when the move reaches the screen border.
     fn next_edge(&self, e: Edge, dir: Dir) -> Option<Edge> {
         let (vertical, forward) = axis(dir);
         if vertical != e.vertical {
             let next = self.extend(e, forward);
-            let piece = if forward { Edge { from: e.to, ..next } } else { Edge { to: e.from, ..next } };
-            return (next != e).then_some(piece);
+            if next != e {
+                return Some(if forward { Edge { from: e.to, ..next } } else { Edge { to: e.from, ..next } });
+            }
+            let b = if forward { e.to } else { e.from };
+            return self
+                .pieces()
+                .into_iter()
+                .find(|p| p.vertical != e.vertical && p.at == b && p.from < e.at && e.at < p.to);
         }
         let ahead = |p: &Edge| {
             p.vertical == e.vertical
@@ -321,15 +365,49 @@ impl Space {
         self.pieces().into_iter().filter(ahead).min_by_key(offset)
     }
 
+    /// The first (`forward`) or last stretch of a selection.
+    fn end_stretch(&self, e: Edge, forward: bool) -> Edge {
+        match forward {
+            true => Edge { to: self.extend(Edge { to: e.from, ..e }, true).to.min(e.to), ..e },
+            false => Edge { from: self.extend(Edge { from: e.to, ..e }, false).from.max(e.from), ..e },
+        }
+    }
+
+    /// Moves one end of the selection one stretch in the arrow's direction, like a text selection
+    /// around the stretch it started with (the anchor): the end that was extended past the anchor
+    /// on the other side shrinks back first, otherwise the end in that direction grows, and where
+    /// the line ends the other end shrinks instead. The anchor moves along when that passes it.
     fn resize_selection(&mut self, e: Edge, forward: bool) -> Edge {
         let inside = e.from <= self.anchor.0 && self.anchor.1 <= e.to;
         let (a0, a1) = if inside { self.anchor } else { (e.from, e.to) };
-        self.anchor = (a0, a1);
-        match forward {
-            true if e.from < a0 => Edge { from: self.extend(Edge { to: e.from, ..e }, true).to, ..e },
-            false if e.to > a1 => Edge { to: self.extend(Edge { from: e.to, ..e }, false).from, ..e },
-            _ => self.extend(e, forward),
-        }
+        let shrink = |e: Edge| match forward {
+            true => Edge { from: self.end_stretch(e, true).to, ..e },
+            false => Edge { to: self.end_stretch(e, false).from, ..e },
+        };
+        let past_other_end = if forward { e.from < a0 } else { e.to > a1 };
+        let grown = self.extend(e, forward);
+        let r = if past_other_end || grown == e { shrink(e) } else { grown };
+        let r = if r.from < r.to { r } else { e };
+        self.anchor = match r.from <= a0 && a1 <= r.to {
+            true => (a0, a1),
+            false => {
+                let s = self.end_stretch(r, !forward);
+                (s.from, s.to)
+            }
+        };
+        r
+    }
+
+    /// The tile a line runs into past the end of `e` in that direction (one of two at a
+    /// crossing: the one nearest the focused tile), or None at the screen border.
+    fn beyond(&self, e: Edge, forward: bool) -> Option<usize> {
+        let b = if forward { e.to } else { e.from };
+        let center = self.tiles.get(self.focus).map(|t| t.area.center());
+        let candidates = self.tiles.iter().enumerate().filter(|(_, t)| {
+            let [a0, a1, b0, b1] = t.area.axes(e.vertical);
+            a0 <= e.at && e.at <= a1 && if forward { b0 == b } else { b1 == b }
+        });
+        candidates.min_by_key(|(_, t)| center.map_or(0, |c| distance(t.area.center(), c))).map(|(i, _)| i)
     }
 
     fn beside(&self, e: Edge, dir: Dir) -> Option<usize> {
@@ -371,24 +449,51 @@ impl Space {
         Edge { at: e.at + d, ..e }
     }
 
-    fn rotate(&mut self, e: Edge) -> Option<Edge> {
+    /// The two sides of an edge when together they fill a rectangle: the tiles before and after
+    /// it and the rectangle's extent across the edge.
+    fn block(&self, e: Edge) -> Option<Block> {
         let (before, after) = self.touching(e);
         let ax = |i: usize| self.tiles[i].area.axes(e.vertical);
         let (a0, a1) = (before.iter().map(|&i| ax(i)[0]).min()?, after.iter().map(|&i| ax(i)[1]).max()?);
         let total: i64 = before.iter().chain(&after).map(|&i| self.tiles[i].area.size()).sum();
-        if total != i64::from(a1 - a0) * i64::from(e.to - e.from) {
-            return None;
+        (total == i64::from(a1 - a0) * i64::from(e.to - e.from)).then_some((before, after, (a0, a1)))
+    }
+
+    /// Moves the tiles of one side from one rectangle to another, keeping how they are arranged.
+    fn place_side(&mut self, side: &[usize], vertical: bool, from: [(i32, i32); 2], to: [(i32, i32); 2]) {
+        for &i in side {
+            let [p0, p1, q0, q1] = self.tiles[i].area.axes(vertical);
+            let (p, q) = (|v| lerp(v, from[0], to[0]), |v| lerp(v, from[1], to[1]));
+            self.tiles[i].area = Area::from_axes([p(p0), p(p1), q(q0), q(q1)], vertical);
         }
-        let cut = lerp(e.at, (a0, a1), (e.from, e.to));
-        let blocks = [(before, (a0, e.at), (e.from, cut)), (after, (e.at, a1), (cut, e.to))];
-        for (side, across, along) in blocks {
-            for i in side {
-                let [p0, p1, q0, q1] = self.tiles[i].area.axes(e.vertical);
-                let (p, q) = (|v| lerp(v, across, (a0, a1)), |v| lerp(v, (e.from, e.to), along));
-                self.tiles[i].area = Area::from_axes([p(p0), p(p1), q(q0), q(q1)], e.vertical);
-            }
-        }
+    }
+
+    /// Turns the two sides of an edge a quarter clockwise (or counterclockwise) around the
+    /// rectangle they fill, each keeping its own arrangement and share of the rectangle.
+    fn rotate(&mut self, e: Edge, clockwise: bool) -> Option<Edge> {
+        let (before, after, (a0, a1)) = self.block(e)?;
+        // clockwise, left goes to the top and the top goes to the right
+        let swap = clockwise != e.vertical;
+        let first = if swap { a1 - e.at + a0 } else { e.at };
+        let cut = lerp(first, (a0, a1), (e.from, e.to));
+        let (b, a) = match swap {
+            false => ((e.from, cut), (cut, e.to)),
+            true => ((cut, e.to), (e.from, cut)),
+        };
+        let along = (e.from, e.to);
+        self.place_side(&before, e.vertical, [(a0, e.at), along], [(a0, a1), b]);
+        self.place_side(&after, e.vertical, [(e.at, a1), along], [(a0, a1), a]);
         Some(Edge { vertical: !e.vertical, at: cut, from: a0, to: a1 })
+    }
+
+    /// Swaps the two sides of an edge across it, each keeping its own arrangement and width.
+    fn flip(&mut self, e: Edge) -> Option<Edge> {
+        let (before, after, (a0, a1)) = self.block(e)?;
+        let at = a0 + a1 - e.at;
+        let along = (e.from, e.to);
+        self.place_side(&before, e.vertical, [(a0, e.at), along], [(at, a1), along]);
+        self.place_side(&after, e.vertical, [(e.at, a1), along], [(a0, at), along]);
+        Some(Edge { at, ..e })
     }
 
     fn apply(&mut self, template: Option<&Template>, aspect: (i64, i64)) {
@@ -406,6 +511,12 @@ impl Space {
     }
 }
 
+/// The tiles before and after an edge, and the extent across it of the rectangle they fill.
+type Block = (Vec<usize>, Vec<usize>, (i32, i32));
+
+/// An edge on a workspace.
+type Selected = (usize, Edge);
+
 pub struct TileWm {
     theme: Theme,
     templates: Vec<Template>,
@@ -414,15 +525,19 @@ pub struct TileWm {
     homes: Vec<Option<OutputId>>,
     spaces: Vec<Space>,
     fullscreen: Vec<Option<WindowId>>,
-    titles: HashMap<WindowId, Rc<str>>,
     history: Vec<WindowId>,
     urgent: Vec<WindowId>,
     active: usize,
     warps: u64,
+    /// The modifier of the bindings, and whether it is held: then the focused window is framed.
+    modifier: Mods,
+    held: bool,
+    /// The last edge-mode move: its direction, and where it came from and went to.
+    back: Option<(Dir, Selected, Selected)>,
 }
 
 impl TileWm {
-    pub fn new(theme: Theme, templates: Vec<Template>) -> Self {
+    pub fn new(theme: Theme, templates: Vec<Template>, modifier: Mods) -> Self {
         Self {
             theme,
             templates,
@@ -431,16 +546,20 @@ impl TileWm {
             homes: vec![None; WORKSPACES],
             spaces: (0..WORKSPACES).map(|_| Space::default()).collect(),
             fullscreen: vec![None; WORKSPACES],
-            titles: HashMap::new(),
             history: vec![],
             urgent: vec![],
             active: 1,
             warps: 0,
+            back: None,
+            modifier,
+            held: false,
         }
     }
 
+    /// The focused window; none while an edge has the focus.
     pub fn focused(&self) -> Option<WindowId> {
-        self.fullscreen[self.active].or_else(|| self.spaces[self.active].focused())
+        let editing = self.spaces[self.active].selection().is_some();
+        self.fullscreen[self.active].or_else(|| self.spaces[self.active].focused()).filter(|_| !editing)
     }
 
     pub fn tiles(&self) -> Vec<(Rect, Option<WindowId>)> {
@@ -461,12 +580,8 @@ impl TileWm {
     }
 
     pub fn navigate(&mut self, dir: Dir) {
-        let space = &mut self.spaces[self.active];
-        if let Some(e) = space.selection() {
-            if let Some(next) = space.next_edge(e, dir) {
-                (space.sel, space.anchor) = (Some(next), (next.from, next.to));
-            }
-            return;
+        if let Some(e) = self.spaces[self.active].selection() {
+            return self.navigate_edges(e, dir);
         }
         self.warp_pointer();
         match self.neighbor(dir) {
@@ -474,7 +589,61 @@ impl TileWm {
                 self.spaces[self.active].focus = n;
                 self.note_focus();
             }
-            None => self.focus_output(dir),
+            None => self.focus_output(dir, self.exit_point(dir)),
+        }
+    }
+
+    /// Edge mode: the opposite of the last move goes back; otherwise the next stretch on this
+    /// workspace, or at the screen border the nearest one on the next output.
+    fn navigate_edges(&mut self, e: Edge, dir: Dir) {
+        let here = (self.active, e);
+        let back = self.back.and_then(|(d, from, to)| (d == opposite(dir) && to == here).then_some(from));
+        let back = back.filter(|&(w, edge)| self.output_showing(w).is_some() && self.spaces[w].valid(edge));
+        let next = back.or_else(|| match self.spaces[self.active].next_edge(e, dir) {
+            Some(next) => Some((self.active, next)),
+            None => {
+                let usable = self.usable(self.active);
+                let (vertical, forward) = axis(dir);
+                let along = if vertical == e.vertical {
+                    e.from + (e.to - e.from) / 2
+                } else if forward {
+                    e.to
+                } else {
+                    e.from
+                };
+                self.edge_on_output(dir, e.point(along, usable), e.vertical)
+            }
+        });
+        if let Some(next) = next {
+            self.select(next);
+            self.back = Some((dir, here, next));
+        }
+    }
+
+    /// The stretch on the next output in `dir` nearest to where a move from `from` enters it,
+    /// preferring the given orientation; none when that output shows no separators.
+    fn edge_on_output(&self, dir: Dir, from: (i32, i32), vertical: bool) -> Option<(usize, Edge)> {
+        let workspace = *self.shown.get(&self.output_towards(dir)?)?;
+        let usable = self.usable(workspace);
+        let at = entry(from, dir, usable);
+        let pieces = self.spaces[workspace].pieces().into_iter().filter(|_| self.fullscreen[workspace].is_none());
+        let next = pieces.min_by_key(|p| (p.vertical != vertical, distance_to(at, p.line(usable))))?;
+        Some((workspace, next))
+    }
+
+    /// Selects an edge, on another workspace too; that one becomes active.
+    fn select(&mut self, (workspace, e): (usize, Edge)) {
+        self.set_active(workspace);
+        let space = &mut self.spaces[workspace];
+        (space.sel, space.anchor) = (Some(e), (e.from, e.to));
+        self.warp_pointer();
+    }
+
+    /// Makes a workspace active; the one left behind stops editing.
+    fn set_active(&mut self, workspace: usize) {
+        if workspace != self.active {
+            self.spaces[self.active].sel = None;
+            self.active = workspace;
         }
     }
 
@@ -498,27 +667,61 @@ impl TileWm {
             false => space.resize_selection(e, forward),
         };
         space.sel = Some(e);
+        self.warp_pointer();
     }
 
+    /// Mod+Ctrl+arrow switches between window and edge: from a window to the edge on that side
+    /// (at the screen border or in fullscreen the nearest edge on the next output); from an edge
+    /// to the window on that side, or along it to the window the line runs into (at the screen
+    /// border the next output, as Mod+arrow does).
     pub fn switch(&mut self, dir: Dir) {
-        let space = &mut self.spaces[self.active];
+        let (vertical, forward) = axis(dir);
+        let space = &self.spaces[self.active];
         let Some(e) = space.selection() else {
-            let sel =
-                space.side(space.focus, dir).map(|e| space.piece(e)).filter(|_| self.fullscreen[self.active].is_none());
-            (space.sel, space.anchor) = (sel, sel.map_or((0, 0), |e| (e.from, e.to)));
+            let fullscreen = self.fullscreen[self.active].is_some();
+            let side = space.side(space.focus, dir).filter(|_| !fullscreen);
+            let next = match side {
+                Some(side) => Some((self.active, space.piece(side))),
+                None => self.edge_on_output(dir, self.exit_point(dir), vertical),
+            };
+            if let Some(next) = next {
+                self.select(next);
+            }
             return;
         };
-        if let Some(i) = space.beside(e, dir) {
+        let target = match vertical == e.vertical {
+            true => space.beside(e, dir),
+            false => match space.beyond(e, forward) {
+                Some(i) => Some(i),
+                None => {
+                    let end = e.point(if forward { e.to } else { e.from }, self.usable(self.active));
+                    return self.focus_output(dir, end);
+                }
+            },
+        };
+        if let Some(i) = target {
+            let space = &mut self.spaces[self.active];
             (space.focus, space.sel) = (i, None);
             self.warp_pointer();
             self.note_focus();
         }
     }
 
-    pub fn rotate(&mut self) {
+    /// Turns the two sides of the selected edge a quarter around the rectangle they fill.
+    pub fn rotate(&mut self, clockwise: bool) {
+        self.edit(|space, e| space.rotate(e, clockwise));
+    }
+
+    /// Swaps the two sides of the selected edge across it.
+    pub fn flip(&mut self) {
+        self.edit(Space::flip);
+    }
+
+    fn edit(&mut self, f: impl FnOnce(&mut Space, Edge) -> Option<Edge>) {
         let space = &mut self.spaces[self.active];
-        if let Some(e) = space.selection().and_then(|e| space.rotate(e)) {
+        if let Some(e) = space.selection().and_then(|e| f(space, e)) {
             (space.sel, space.anchor) = (Some(e), (e.from, e.to));
+            self.warp_pointer();
         }
     }
 
@@ -557,20 +760,46 @@ impl TileWm {
             }
         }
         self.spaces[self.active].sel = None;
-        self.active = workspace;
+        self.set_active(workspace);
         self.note_focus();
     }
 
-    pub fn focus_output(&mut self, dir: Dir) {
+    /// Focuses the window on the next output nearest to where a move from `from` enters it; of
+    /// equally near ones the most recently focused. An output without windows just becomes active.
+    fn focus_output(&mut self, dir: Dir, from: (i32, i32)) {
         self.warp_pointer();
-        if let Some(o) = self.output_towards(dir) {
-            self.activate_output(o);
+        let Some(o) = self.output_towards(dir) else { return };
+        let Some(&workspace) = self.shown.get(&o) else { return };
+        let usable = self.usable(workspace);
+        let at = entry(from, dir, usable);
+        let recency = |w: WindowId| self.history.iter().rev().position(|&h| h == w).unwrap_or(usize::MAX);
+        let space = &self.spaces[workspace];
+        let windows = space.tiles.iter().enumerate().filter_map(|(i, t)| Some((i, t.window?, t.area.pixels(usable))));
+        let nearest = windows.min_by_key(|&(_, w, r)| (distance_to(at, r), recency(w))).map(|(i, ..)| i);
+        if let Some(i) = nearest.filter(|_| self.fullscreen[workspace].is_none()) {
+            self.spaces[workspace].focus = i;
+        }
+        self.activate_output(o);
+    }
+
+    /// Where a move in `dir` leaves the focused window: the middle of that side.
+    fn exit_point(&self, dir: Dir) -> (i32, i32) {
+        let usable = self.usable(self.active);
+        let space = &self.spaces[self.active];
+        let tile = space.tiles.get(space.focus).filter(|_| self.fullscreen[self.active].is_none());
+        let r = tile.map_or(usable, |t| t.area.pixels(usable));
+        let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+        match dir {
+            Dir::Left => (r.x, y),
+            Dir::Right => (r.right(), y),
+            Dir::Up => (x, r.y),
+            Dir::Down => (x, r.bottom()),
         }
     }
 
     pub fn activate_output(&mut self, o: OutputId) {
         if let Some(&workspace) = self.shown.get(&o) {
-            self.active = workspace;
+            self.set_active(workspace);
             self.note_focus();
         }
     }
@@ -581,7 +810,7 @@ impl TileWm {
         if let (Some(w), Some(workspace)) = (self.focused(), target) {
             self.remove(w);
             self.insert(workspace, w);
-            self.active = workspace;
+            self.set_active(workspace);
         }
     }
 
@@ -594,6 +823,7 @@ impl TileWm {
     }
 
     pub fn toggle_fullscreen(&mut self) {
+        self.spaces[self.active].sel = None;
         if self.fullscreen[self.active].take().is_none() {
             self.fullscreen[self.active] = self.focused();
         }
@@ -701,40 +931,46 @@ impl TileWm {
         !self.spaces[workspace].has_windows() && self.fullscreen[workspace].is_none()
     }
 
-    fn frame(&self, r: Rect, color: u32, out: &mut Arrangement) {
-        out.decorations.extend(wm::edges(r, self.theme.border_width).map(|edge| Deco::Fill(edge, color)));
+    /// The separator a line in pixels becomes, `width` wide and centred on it.
+    fn separator(line: Rect, vertical: bool, width: i32) -> Rect {
+        match vertical {
+            true => Rect { x: line.x - width / 2, w: width, ..line },
+            false => Rect { y: line.y - width / 2, h: width, ..line },
+        }
+    }
+
+    /// The selected edge and the focus frame: lines this wide are drawn over windows.
+    fn highlight(&self) -> i32 {
+        (2 * self.theme.border_width).max(4)
+    }
+
+    /// While the modifier is held, a frame over the focused window (or empty tile), inside it.
+    fn focus_frame(&self, out: &mut Arrangement) {
+        let Some(output) = self.output_showing(self.active).and_then(|o| self.output(o)) else { return };
+        let space = &self.spaces[self.active];
+        let rect = match out.focus {
+            Some(w) => out.windows.iter().find(|p| p.window == w).map(|p| p.rect),
+            None if space.selection().is_none() => space.tiles.get(space.focus).map(|t| t.area.pixels(output.usable)),
+            None => None,
+        };
+        if let Some(r) = rect.filter(|_| self.held) {
+            let color = self.theme.border_focused;
+            out.overlay.extend(wm::edges(r, self.highlight()).map(|edge| Deco::Fill(edge, color)));
+        }
     }
 
     fn place(&self, workspace: usize, usable: Rect, out: &mut Arrangement) {
+        // nothing is drawn between tiles: only the selected edge, over the windows
         let (t, space, active) = (&self.theme, &self.spaces[workspace], workspace == self.active);
-        for (i, tile) in space.tiles.iter().enumerate() {
+        for tile in &space.tiles {
             let r = tile.area.pixels(usable);
-            let Some(window) = tile.window else {
-                if active && i == space.focus {
-                    self.frame(r, t.border_focused, out);
-                }
-                continue;
-            };
+            let Some(window) = tile.window else { continue };
             let activated = out.focus == Some(window);
-            self.frame(r, if activated { t.border_focused } else { t.border }, out);
-            let mut inner = r.inset(t.border_width);
-            if t.show_titles {
-                let (fg, bg) =
-                    if activated { (t.title_text_focused, t.title_focused) } else { (t.title_text, t.title) };
-                let text = self.titles.get(&window).cloned().unwrap_or_else(|| "".into());
-                let rect = Rect { h: t.title_height, ..inner };
-                out.decorations.push(Deco::Text { rect, text, font: t.font.clone(), fg, bg });
-                inner = Rect { y: inner.y + t.title_height, h: inner.h - t.title_height, ..inner };
-            }
-            let rect = Rect { w: inner.w.max(1), h: inner.h.max(1), ..inner };
+            let rect = Rect { w: r.w.max(1), h: r.h.max(1), ..r };
             out.windows.push(Placed { window, rect, activated, fullscreen: false });
         }
         if let Some(e) = space.selection().filter(|_| active) {
-            let (line, width) = (e.line(usable), (2 * t.border_width).max(4));
-            let rect = match e.vertical {
-                true => Rect { x: line.x - width / 2, w: width, ..line },
-                false => Rect { y: line.y - width / 2, h: width, ..line },
-            };
+            let rect = Self::separator(e.line(usable), e.vertical, self.highlight());
             out.overlay.push(Deco::Fill(rect, t.selection));
         }
     }
@@ -745,6 +981,9 @@ impl TileWm {
             return Some(output.full);
         }
         let space = &self.spaces[self.active];
+        if let Some(e) = space.selection() {
+            return Some(e.line(output.usable));
+        }
         Some(space.tiles.get(space.focus).map_or(output.usable, |t| t.area.pixels(output.usable)))
     }
 }
@@ -755,22 +994,16 @@ impl WindowManager for TileWm {
         self.assign_outputs();
     }
 
-    fn window_added(&mut self, w: WindowId, info: &WindowInfo) {
-        self.titles.insert(w, info.title.as_str().into());
+    fn window_added(&mut self, w: WindowId, _: &WindowInfo) {
         self.spaces[self.active].sel = None;
         self.insert(self.active, w);
     }
 
-    fn window_changed(&mut self, w: WindowId, info: &WindowInfo) -> bool {
-        let changed = self.titles.get(&w).is_none_or(|t| **t != *info.title);
-        if changed {
-            self.titles.insert(w, info.title.as_str().into());
-        }
-        changed
+    fn window_changed(&mut self, _: WindowId, _: &WindowInfo) -> bool {
+        false
     }
 
     fn window_removed(&mut self, w: WindowId) {
-        self.titles.remove(&w);
         self.urgent.retain(|&u| u != w);
         self.remove(w);
     }
@@ -793,7 +1026,7 @@ impl WindowManager for TileWm {
             self.remove(w);
             self.insert(target, w);
             if focused {
-                self.active = target;
+                self.set_active(target);
             }
             i = target;
         }
@@ -843,6 +1076,11 @@ impl WindowManager for TileWm {
         }
     }
 
+    fn modifiers(&mut self, mods: Mods) -> bool {
+        let held = mods & self.modifier == self.modifier;
+        std::mem::replace(&mut self.held, held) != held
+    }
+
     fn arrange(&self, out: &mut Arrangement) {
         out.background = self.theme.background;
         out.focus = self.focused();
@@ -856,6 +1094,7 @@ impl WindowManager for TileWm {
                 None => self.place(workspace, output.usable, out),
             }
         }
+        self.focus_frame(out);
         out.pointer = self.pointer_rect();
         out.warps = self.warps;
     }

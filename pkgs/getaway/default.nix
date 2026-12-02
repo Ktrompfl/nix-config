@@ -7,12 +7,9 @@ let
   craneLib = inputs.crane.mkLib pkgs;
 
   libraries = with pkgs; [
-    cairo
-    glib
     libdrm
     libgbm
     libinput
-    pango
     seatd
     udev
     vulkan-loader

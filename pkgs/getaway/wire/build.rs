@@ -71,6 +71,8 @@ const PROTOCOLS: &[&str] = &[
     "wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml",
     "wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-gamma-control-unstable-v1.xml",
+    // GTK 3 only learns about server-side decorations from this one, not from xdg-decoration
+    "plasma-wayland-protocols/server-decoration.xml",
     "wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-output-management-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-output-power-management-unstable-v1.xml",

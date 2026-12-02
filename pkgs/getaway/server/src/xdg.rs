@@ -426,6 +426,22 @@ impl zxdg_toplevel_decoration_v1::Handler for State {
     }
 }
 
+// The KDE protocol for GTK 3: every surface is decorated by the server, which in a tiling
+// window manager means not at all.
+impl org_kde_kwin_server_decoration_manager::Handler for State {
+    fn create(&mut self, cx: Cx, decoration: Obj, _: u32) {
+        use org_kde_kwin_server_decoration::mode::SERVER;
+        self.send(cx.client, |out| org_kde_kwin_server_decoration::mode(out, decoration, SERVER));
+    }
+}
+
+impl org_kde_kwin_server_decoration::Handler for State {
+    fn request_mode(&mut self, cx: Cx, _: u32) {
+        use org_kde_kwin_server_decoration::mode::SERVER;
+        self.send(cx.client, |out| org_kde_kwin_server_decoration::mode(out, cx.obj, SERVER));
+    }
+}
+
 fn server_side(st: &mut State, c: ClientId, decoration: Obj, toplevel: Option<Key>) {
     let mode = zxdg_toplevel_decoration_v1::mode::SERVER_SIDE;
     st.send(c, |out| zxdg_toplevel_decoration_v1::configure(out, decoration, mode));

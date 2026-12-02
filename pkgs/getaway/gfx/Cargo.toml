@@ -8,9 +8,6 @@ build = "build.rs"
 
 [dependencies]
 geom = { package = "getaway-geom", path = "../geom" }
-cairo-rs = "0.21"
-pango = "0.21"
-pangocairo = "0.21"
 ash = "0.38"
 rustix.workspace = true
 log.workspace = true

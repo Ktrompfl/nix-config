@@ -24,6 +24,7 @@ const GLOBALS: &[(Interface, u32, Caps)] = &[
     (Interface::XdgToplevelIconManagerV1, 1, caps::NONE),
     (Interface::XdgToplevelTagManagerV1, 1, caps::NONE),
     (Interface::XdgSystemBellV1, 1, caps::NONE),
+    (Interface::OrgKdeKwinServerDecorationManager, 1, caps::NONE),
     (Interface::WlSubcompositor, 1, caps::NONE),
     (Interface::WlShm, 3, caps::NONE),
     (Interface::ZwpLinuxDmabufV1, 6, caps::NONE),
@@ -120,6 +121,10 @@ impl wl_registry::Handler for State {
             }
             Interface::ZwlrOutputManagerV1 => crate::privileged::output_management::bound(self, c, bound),
             Interface::XdgToplevelIconManagerV1 => self.send(c, |out| xdg_toplevel_icon_manager_v1::done(out, bound)),
+            Interface::OrgKdeKwinServerDecorationManager => self.send(c, |out| {
+                use org_kde_kwin_server_decoration_manager::mode::SERVER;
+                org_kde_kwin_server_decoration_manager::default_mode(out, bound, SERVER)
+            }),
             _ => {}
         }
         Ok(())

@@ -118,14 +118,18 @@ fn an_edge_selected_with_the_user_bindings_resizes_rotates_and_hands_focus_back(
 }
 
 #[test]
-fn keys_without_the_modifier_reach_the_client_while_an_edge_is_selected() {
+fn keys_reach_no_client_while_an_edge_is_selected() {
     let comp = Compositor::with(headless::user_config());
     let mut a = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::LEFT);
     let keyboard = a.seat.keyboard;
     chord(&comp, &[k::SHIFT], k::RIGHT);
-    a.c.wait(|e| e.is(keyboard, "key") && e.uint(2) == k::RIGHT);
+    chord(&comp, &[k::META, k::CTRL], k::LEFT);
+    chord(&comp, &[], k::LEFT);
+    a.c.wait(|e| e.is(keyboard, "key") && e.uint(2) == k::LEFT);
     a.serve();
+    let right = a.c.events.iter().filter(|e| e.is(keyboard, "key") && e.uint(2) == k::RIGHT).count();
+    assert_eq!(right, 0, "the key pressed on the edge went nowhere");
     assert_eq!((a.size(0), a.size(1)), ((400, 600), (400, 600)));
 }
 
@@ -144,4 +148,23 @@ fn the_selected_edge_is_drawn_until_focus_returns_to_a_window() {
     a.serve();
     frame(&comp);
     assert_eq!(rgb(&comp, (400, 100)), BLUE & 0xffffff);
+}
+
+#[test]
+fn holding_the_modifier_frames_the_focused_window() {
+    let comp = Compositor::with(headless::user_config());
+    let mut a = two_windows(&comp);
+    frame(&comp);
+    assert_eq!(rgb(&comp, (600, 1)), BLUE & 0xffffff);
+    comp.input(key(k::META, true));
+    a.serve();
+    frame(&comp);
+    assert_eq!(rgb(&comp, (600, 1)), headless::theme().border_focused & 0xffffff, "the frame over the window");
+    assert_eq!(rgb(&comp, (600, 300)), BLUE & 0xffffff, "inside it the window");
+    assert_eq!(rgb(&comp, (200, 1)), RED & 0xffffff, "only the focused window");
+    assert_eq!((a.size(0), a.size(1)), ((400, 600), (400, 600)), "nothing resized");
+    comp.input(key(k::META, false));
+    a.serve();
+    frame(&comp);
+    assert_eq!(rgb(&comp, (600, 1)), BLUE & 0xffffff);
 }

@@ -210,20 +210,7 @@ pub fn output_info(id: OutputId, (width, height): (i32, i32)) -> OutputInfo {
 }
 
 pub fn theme() -> Theme {
-    Theme {
-        background: 0xff000000,
-        border: 0xff444444,
-        border_focused: 0xff8888ff,
-        title: 0xff222222,
-        title_focused: 0xff8888ff,
-        title_text: 0xffaaaaaa,
-        title_text_focused: 0xff000000,
-        selection: 0xffff8800,
-        font: "sans-serif 9".into(),
-        border_width: 0,
-        title_height: 0,
-        show_titles: false,
-    }
+    Theme { background: 0xff000000, border_focused: 0xff8888ff, selection: 0xffff8800, border_width: 0 }
 }
 
 impl Compositor {
@@ -260,7 +247,7 @@ impl Compositor {
                     || {
                         let mut b = Bindings::default();
                         bindings(&mut b);
-                        Box::new(Shell::new(TileWm::new(theme(), vec![]), b)) as Box<dyn Policy>
+                        Box::new(Shell::new(TileWm::new(theme(), vec![], wm::LOGO), b)) as Box<dyn Policy>
                     },
                     |f| f(),
                 );

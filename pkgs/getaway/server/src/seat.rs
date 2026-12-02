@@ -174,6 +174,7 @@ pub fn input(st: &mut State, event: InputEvent) {
         InputEvent::Modifiers(mods) => {
             if std::mem::replace(&mut st.seat.mods, mods) != mods {
                 send_modifiers(st, mods);
+                st.shell.dirty |= st.policy.wm().modifiers(mods[0]);
             }
         }
         InputEvent::Motion { output, x, y } => {
@@ -264,6 +265,7 @@ fn keysym(st: &State, key: u32) -> Option<u32> {
 
 pub fn session(st: &mut State, active: bool) {
     (st.seat.repeat, st.seat.buttons, st.seat.mods, st.seat.inactive) = (None, 0, [0; 4], !active);
+    st.shell.dirty |= st.policy.wm().modifiers(0);
     (st.seat.grab, st.seat.discrete) = (None, [0; 2]);
     st.seat.swallowed.clear();
     st.seat.down.clear();

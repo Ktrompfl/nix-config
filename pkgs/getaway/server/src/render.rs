@@ -49,7 +49,6 @@ pub fn render(st: &mut State) {
     if due.is_empty() {
         return;
     }
-    evict_texts(st);
     let presented: Vec<OutputId> = due.into_iter().filter(|&output| render_output(st, output, &items)).collect();
     let Some(&fallback) = presented.first() else { return };
     st.profile.all_latched();
@@ -156,13 +155,6 @@ fn push_items(st: &mut State, items: &[Item], (origin, scale): (Rect, f64), ops:
             Item::Image { ref image, dst } => {
                 if let Some(tex) = image.texture(&mut st.renderer) {
                     ops.texture(tex, (image.pixels.width, image.pixels.height), dst, image.id);
-                }
-            }
-            Item::Text { rect, ref text, ref font, fg, bg } => {
-                let dst = local(rect);
-                let key = (text.clone(), font.clone(), fg, bg, dst.w, dst.h);
-                if let Some(Text { texture, id, .. }) = text_texture(st, key, scale) {
-                    ops.texture(texture, (dst.w, dst.h), dst, id);
                 }
             }
         }
@@ -420,37 +412,6 @@ fn target(renderer: &mut Renderer, targets: &mut HashMap<u64, TexId>, serial: u6
 
 pub fn content_key(key: Key, drawn: u64) -> u64 {
     (key.0 << 40) ^ (u64::from(key.1) << 20) ^ drawn
-}
-
-pub type TextKey = (Rc<str>, Rc<str>, u32, u32, i32, i32);
-
-#[derive(Clone, Copy)]
-pub struct Text {
-    texture: TexId,
-    id: u64,
-    used: bool,
-}
-
-fn text_texture(st: &mut State, key: TextKey, scale: f64) -> Option<Text> {
-    if let Some(cached) = st.texts.get_mut(&key) {
-        cached.used = true;
-        return Some(*cached);
-    }
-    let (text, font, fg, bg, w, h) = &key;
-    let pixels = gfx::text(text, font, *fg, *bg, (*w, *h), scale)?;
-    let texture = st.renderer.upload(None, &pixels).inspect_err(|e| log::warn!("cannot upload text: {e}")).ok()?;
-    let cached = Text { texture, id: content_id(), used: true };
-    st.texts.insert(key, cached);
-    Some(cached)
-}
-
-fn evict_texts(st: &mut State) {
-    if st.texts.len() <= 256 {
-        return;
-    }
-    for (_, text) in st.texts.extract_if(|_, t| !std::mem::take(&mut t.used)) {
-        st.renderer.free(text.texture);
-    }
 }
 
 fn push_surface(st: &mut State, key: Key, (x, y): (i32, i32), clip: Rect, view: (Rect, f64), ops: &mut Ops) {

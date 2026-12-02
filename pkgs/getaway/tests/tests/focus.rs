@@ -1045,10 +1045,14 @@ fn moving_the_focused_window_away_focuses_what_remains() {
 }
 
 #[test]
-fn selecting_an_edge_keeps_focus_on_the_window() {
+fn a_selected_edge_takes_the_focus_from_the_windows_until_one_is_chosen() {
     let comp = Compositor::with(headless::user_config());
     let (mut a, _, right) = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::H);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(a.focus(), None, "keyboard focus");
+    assert_eq!(a.activated(), [], "no window is activated");
+    chord(&comp, &[k::META, k::CTRL], k::L);
     settle(&comp, &mut [&mut a]);
     assert_focus(&mut a, right);
 }

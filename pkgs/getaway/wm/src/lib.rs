@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 pub use geom::{Color, Rect, Region};
-use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindowId(pub u64);
@@ -26,17 +25,10 @@ pub struct Output {
 
 pub struct Theme {
     pub background: Color,
-    pub border: Color,
     pub border_focused: Color,
-    pub title: Color,
-    pub title_focused: Color,
-    pub title_text: Color,
-    pub title_text_focused: Color,
     pub selection: Color,
-    pub font: Rc<str>,
+    /// The overlay lines (the selected edge, the focus frame) are twice this wide, at least 4.
     pub border_width: i32,
-    pub title_height: i32,
-    pub show_titles: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +50,6 @@ pub struct Placed {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Deco {
     Fill(Rect, Color),
-    Text { rect: Rect, text: Rc<str>, font: Rc<str>, fg: Color, bg: Color },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -116,6 +107,10 @@ pub trait WindowManager {
         vec![]
     }
     fn activate_workspace(&mut self, _name: &str) {}
+    /// The modifiers held down changed; true when that changes the arrangement.
+    fn modifiers(&mut self, _mods: Mods) -> bool {
+        false
+    }
     fn arrange(&self, out: &mut Arrangement);
 }
 
@@ -186,6 +181,7 @@ pub mod key {
     pub const J: u32 = 0x6a;
     pub const K: u32 = 0x6b;
     pub const L: u32 = 0x6c;
+    pub const M: u32 = 0x6d;
     pub const G: u32 = 0x67;
     pub const N: u32 = 0x6e;
     pub const P: u32 = 0x70;

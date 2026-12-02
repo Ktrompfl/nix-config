@@ -16,7 +16,6 @@ pub enum Item {
     Fill(Rect, Color),
     Surface { key: Key, origin: (i32, i32), clip: Rect },
     Ghost { window: WindowId, rect: Rect },
-    Text { rect: Rect, text: Rc<str>, font: Rc<str>, fg: Color, bg: Color },
     Image { image: Rc<crate::cursor::CursorImage>, dst: Rect },
 }
 
@@ -37,9 +36,6 @@ pub fn build(st: &State) -> Vec<Item> {
     push_layers(st, LayerKind::Bottom, &mut items, |_| true);
     let deco = |deco: &Deco| match deco {
         Deco::Fill(rect, color) => Item::Fill(*rect, *color),
-        Deco::Text { rect, text, font, fg, bg } => {
-            Item::Text { rect: *rect, text: text.clone(), font: font.clone(), fg: *fg, bg: *bg }
-        }
     };
     items.extend(shown.decorations.iter().map(deco));
     push_layers(st, LayerKind::Top, &mut items, covered);

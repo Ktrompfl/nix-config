@@ -28,6 +28,7 @@ mod k {
     pub const F: u32 = 33;
     pub const G: u32 = 34;
     pub const N: u32 = 49;
+    pub const M: u32 = 50;
     pub const META: u32 = 125;
     pub const R: u32 = 19;
     pub const T: u32 = 20;
@@ -305,7 +306,7 @@ fn among_equal_tiles_the_focused_one_is_split() {
     assert_eq!(rgb(&comp, 1, (790, 580)), c24(GREEN));
 }
 #[test]
-fn rotating_the_selected_edge_stacks_windows_and_back() {
+fn rotating_the_selected_edge_turns_the_windows_clockwise_and_back() {
     let comp = Compositor::with(headless::user_config());
     let (mut a, top, bottom) = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::H);
@@ -315,11 +316,33 @@ fn rotating_the_selected_edge_stacks_windows_and_back() {
     assert_eq!(a.cfg(bottom).size, (800, 300));
     assert_eq!(rgb(&comp, 1, (790, 10)), c24(RED));
     assert_eq!(rgb(&comp, 1, (10, 590)), c24(BLUE));
-    assert_focus(&mut a, bottom);
+    assert_eq!(a.focus(), None, "the edge keeps the focus");
     logo(&comp, k::R);
     settle(&comp, &mut [&mut a]);
     assert_eq!(a.cfg(top).size, (400, 600));
+    assert_eq!(rgb(&comp, 1, (790, 10)), c24(RED), "red went on to the right");
+    assert_eq!(rgb(&comp, 1, (10, 10)), c24(BLUE));
+    for _ in 0..2 {
+        chord(&comp, &[k::META, k::SHIFT], k::R);
+    }
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(rgb(&comp, 1, (10, 10)), c24(RED), "counterclockwise twice: back where it started");
     assert_eq!(rgb(&comp, 1, (790, 10)), c24(BLUE));
+    chord(&comp, &[k::META, k::CTRL], k::L);
+    settle(&comp, &mut [&mut a]);
+    assert_focus(&mut a, bottom);
+}
+
+#[test]
+fn flipping_the_selected_edge_swaps_the_windows() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, left, _) = two_windows(&comp);
+    chord(&comp, &[k::META, k::CTRL], k::H);
+    logo(&comp, k::M);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(a.cfg(left).size, (400, 600));
+    assert_eq!(rgb(&comp, 1, (790, 10)), c24(RED));
+    assert_eq!(rgb(&comp, 1, (10, 10)), c24(BLUE));
 }
 #[test]
 fn the_third_window_splits_the_focused_half_and_focus_moves_between_rows() {
@@ -473,17 +496,17 @@ fn move_to_the_current_workspace_does_nothing() {
 }
 
 #[test]
-fn move_to_output_binding_moves_the_window_and_focus() {
+fn moving_past_the_output_edge_moves_the_window_and_focus() {
     let comp = Compositor::with(two_outputs());
     let (mut a, left, right) = two_windows(&comp);
-    chord(&comp, &[k::META, k::SHIFT, k::CTRL], k::L);
+    chord(&comp, &[k::META, k::SHIFT], k::L);
     settle(&comp, &mut [&mut a]);
     assert_eq!(a.cfg(right).size, (640, 480));
     assert_eq!(a.cfg(left).size, (800, 600));
     assert_focus(&mut a, right);
     assert_eq!(rgb(&comp, 2, (10, 10)), c24(BLUE));
     assert_eq!(rgb(&comp, 1, (790, 10)), c24(RED));
-    chord(&comp, &[k::META, k::SHIFT, k::CTRL], k::LEFT);
+    chord(&comp, &[k::META, k::SHIFT], k::LEFT);
     settle(&comp, &mut [&mut a]);
     assert_eq!(a.cfg(right).size, (400, 600));
     assert_eq!(rgb(&comp, 2, (10, 10)), BACKGROUND);
@@ -510,7 +533,7 @@ fn bounds_follow_the_output_of_the_window() {
     let (mut a, _, right) = two_windows(&comp);
     let bounds = |a: &App| a.c.last(a.wins[right].w.toplevel, "configure_bounds").map(|e| (e.int(0), e.int(1)));
     assert_eq!(bounds(&a), Some((800, 600)));
-    chord(&comp, &[k::META, k::SHIFT, k::CTRL], k::L);
+    chord(&comp, &[k::META, k::SHIFT], k::L);
     settle(&comp, &mut [&mut a]);
     assert_eq!(bounds(&a), Some((640, 480)));
 }
@@ -638,7 +661,7 @@ fn user_laptop_config_mirrors_the_external_output() {
     assert_eq!(rgb(&comp, 1, (10, 10)), c24(RED));
     assert_eq!(rgb(&comp, 2, (10, 10)), c24(RED));
     assert_eq!(rgb(&comp, 2, (790, 10)), c24(BLUE));
-    chord(&comp, &[k::META, k::SHIFT, k::CTRL], k::L);
+    chord(&comp, &[k::META, k::SHIFT], k::L);
     settle(&comp, &mut [&mut a]);
     assert_eq!(a.cfg(right).size, (400, 600), "a mirror is not a separate output");
 }
@@ -767,10 +790,10 @@ fn output_positions_decide_binding_directions() {
     let mut a = App::new(&comp);
     let w = a.open(RED);
     settle(&comp, &mut [&mut a]);
-    chord(&comp, &[k::META, k::SHIFT, k::CTRL], k::L);
+    chord(&comp, &[k::META, k::SHIFT], k::L);
     settle(&comp, &mut [&mut a]);
     assert_eq!(a.cfg(w).size, (800, 600), "nothing lies to the right");
-    chord(&comp, &[k::META, k::SHIFT, k::CTRL], k::H);
+    chord(&comp, &[k::META, k::SHIFT], k::H);
     settle(&comp, &mut [&mut a]);
     assert_eq!(a.cfg(w).size, (640, 480));
     assert_eq!(rgb(&comp, 2, (10, 10)), c24(RED));
@@ -1078,7 +1101,7 @@ fn every_window_binding_is_harmless_without_windows() {
     for code in dirs {
         logo(&comp, code);
         chord(&comp, &[k::META, k::SHIFT], code);
-        chord(&comp, &[k::META, k::SHIFT, k::CTRL], code);
+        chord(&comp, &[k::META, k::SHIFT], code);
     }
     for code in [k::Q, k::F, k::V, k::N, k::B, k::G, k::TAB, k::C] {
         logo(&comp, code);

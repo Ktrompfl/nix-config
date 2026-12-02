@@ -1428,6 +1428,29 @@ fn xdg_decoration_is_server_side_and_reconfigures_the_toplevel() {
 }
 
 #[test]
+fn kde_server_decoration_is_always_server_side_for_gtk3() {
+    let comp = Compositor::new();
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let manager = c.bind_latest("org_kde_kwin_server_decoration_manager");
+    let server = c.value("org_kde_kwin_server_decoration_manager", "mode.Server");
+    let client = c.value("org_kde_kwin_server_decoration", "mode.Client");
+    c.wait(|e| e.is(manager, "default_mode"));
+    assert_eq!(c.last(manager, "default_mode").unwrap().uint(0), server);
+    let w = Window::unmapped(&mut c, &g);
+    let decoration = c.send(manager, "create", args![w.surface]);
+    c.wait(|e| e.is(decoration, "mode"));
+    assert_eq!(c.last(decoration, "mode").unwrap().uint(0), server);
+    c.send(decoration, "request_mode", args![client]);
+    sync(&mut c);
+    assert_eq!(c.count(decoration, "mode"), 2);
+    assert_eq!(c.last(decoration, "mode").unwrap().uint(0), server, "a client-side request is answered server-side");
+    c.send(decoration, "release", args![]);
+    destroy_window(&mut c, &w);
+    c.ok();
+}
+
+#[test]
 fn decoration_with_an_invalid_mode_is_invalid_mode() {
     let comp = Compositor::new();
     let mut c = comp.connect();

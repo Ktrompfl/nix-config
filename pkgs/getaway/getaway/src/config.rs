@@ -8,7 +8,7 @@ use wm_tiles::{Template, TileWm};
 pub type Wm = TileWm;
 
 pub fn wm(theme: Theme) -> Wm {
-    TileWm::new(theme, templates())
+    TileWm::new(theme, templates(), modifier())
 }
 
 pub fn templates() -> Vec<Template> {
@@ -90,17 +90,9 @@ pub fn theme() -> Theme {
     };
     Theme {
         background: color("base00", 0xff1d2021),
-        border: color("base03", 0xff3c3836),
         border_focused: color("base0d", 0xff83a598),
-        title: color("base01", 0xff32302f),
-        title_focused: color("base0d", 0xff83a598),
-        title_text: color("base04", 0xffa89984),
-        title_text_focused: color("base00", 0xff1d2021),
         selection: color("base0a", 0xfffabd2f),
-        font: value("sans_font").unwrap_or_else(|| "sans-serif 9".into()).into(),
         border_width: 1,
-        title_height: 18,
-        show_titles: true,
     }
 }
 
@@ -118,7 +110,6 @@ pub fn bindings(b: &mut Bindings<Wm>) {
             b.repeat(m, k, move |wm, _| wm.navigate(dir));
             b.repeat(m | SHIFT, k, move |wm, _| wm.rearrange(dir, RESIZE_STEP));
             b.bind(m | CTRL, k, move |wm, _| wm.switch(dir));
-            b.repeat(m | SHIFT | CTRL, k, move |wm, _| wm.move_to_output(dir));
         }
     }
     for (workspace, k) in DIGITS.into_iter().enumerate() {
@@ -130,7 +121,9 @@ pub fn bindings(b: &mut Bindings<Wm>) {
     b.bind(m, key::P, |_, cx| cx.spawn(&["power-menu"]));
     b.bind(m, key::Q, |wm, cx| cx.close(wm.focused()));
     b.bind(m, key::F, |wm, _| wm.toggle_fullscreen());
-    b.bind(m, key::R, |wm, _| wm.rotate());
+    b.bind(m, key::R, |wm, _| wm.rotate(true));
+    b.bind(m | SHIFT, key::R, |wm, _| wm.rotate(false));
+    b.bind(m, key::M, |wm, _| wm.flip());
     b.bind(m, key::T, |wm, _| wm.next_template());
     b.repeat(m, key::TAB, |wm, _| wm.focus_previous());
     b.bind(m, key::C, |wm, _| wm.warp_pointer());

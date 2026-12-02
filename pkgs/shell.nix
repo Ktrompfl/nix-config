@@ -42,6 +42,8 @@ pkgs.mkShell {
   RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
   LD_LIBRARY_PATH = "${pkgs.vulkan-loader}/lib";
   XKB_CONFIG_ROOT = "${pkgs.xkeyboard-config}/share/X11/xkb";
+  # compiled into getaway, as in its package
+  GETAWAY_XKB_ROOT = "${pkgs.xkeyboard-config}/share/X11/xkb";
   PROTOCOL_DIR = pkgs.getaway.protocols;
   XCURSOR_PATH = "${pkgs.adwaita-icon-theme}/share/icons";
   XCURSOR_THEME = "Adwaita";

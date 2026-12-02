@@ -310,15 +310,23 @@ fn set_selection_with_an_invalid_serial_is_ignored() {
 }
 
 #[test]
-fn reusing_a_source_is_a_used_source_error() {
+fn reusing_a_source_is_ignored_since_firefox_does_it_on_every_copy() {
     let comp = Compositor::new();
     let mut a = App::new(&comp, 0xff0000ff);
     let serial = focus(&comp, &mut a, LEFT);
+    let mut ctl = Control::new(&comp);
     let s = a.source(&[TEXT]);
     a.c.send(a.dev, "set_selection", args![s, serial]);
+    sync(&mut [&mut a.c, &mut ctl.c]);
+    let m = ctl.c.mark();
     a.c.send(a.dev, "set_selection", args![s, serial]);
-    a.c.expect_error(a.dev, "wl_data_device", "error.used_source");
-    comp.alive_and_serving();
+    sync(&mut [&mut a.c, &mut ctl.c]);
+    assert_eq!(names(&of(&ctl.c, ctl.dev, m)), Vec::<&str>::new(), "the reused source changed nothing");
+    assert_eq!(a.c.count(s, "cancelled"), 0, "the selection is still the source");
+    let ignored = a.source(&[TEXT]);
+    a.c.send(a.dev, "set_selection", args![ignored, serial.wrapping_add(10_000)]);
+    a.c.send(a.dev, "set_selection", args![ignored, serial]);
+    a.c.ok();
 }
 
 #[test]

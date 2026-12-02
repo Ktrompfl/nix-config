@@ -175,12 +175,10 @@ fn set(st: &mut State, cx: Cx, proto: Proto, sel: Sel, source: Option<u32>, seri
         && let Some(s) = st.get_mut::<Source>((c, id))
     {
         if s.used {
-            let code = match proto {
-                Proto::Data => wl_data_device::error::USED_SOURCE,
-                Proto::Ext => ext_data_control_device_v1::error::USED_SOURCE,
-                Proto::Primary => return Ok(()),
+            return match proto {
+                Proto::Ext => Err(cx.error(ext_data_control_device_v1::error::USED_SOURCE, "source already used")),
+                Proto::Data | Proto::Primary => Ok(()),
             };
-            return Err(cx.error(code, "source already used"));
         }
         if s.actions.is_some() {
             return Err(Error::new(id, wl_data_source::error::INVALID_SOURCE, "drag-and-drop source"));

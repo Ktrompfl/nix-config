@@ -1,4 +1,6 @@
-use server::{Accel, Caps, Config, DeviceKind, InputConfig, InputDevice, KeymapNames, OutputConfig, OutputInfo, caps};
+use server::{
+    Accel, Caps, Config, DeviceKind, InputConfig, InputDevice, KeymapNames, OutputConfig, OutputInfo, Repeat, caps,
+};
 use wm::{
     ALT, Bindings, CTRL, Dir, LOGO, SHIFT, Theme,
     key::{self, DIGITS},
@@ -23,6 +25,7 @@ pub fn server() -> Config {
         client_caps,
         xwayland: std::env::var_os("GETAWAY_XWAYLAND").is_none_or(|v| v != "0"),
         keymap: Some(KeymapNames { layout: "us", variant: "altgr-intl", options: &["caps:escape"] }),
+        repeat: Repeat { rate: 25, delay: 600 },
         input,
         outputs,
     }

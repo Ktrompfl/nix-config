@@ -27,13 +27,7 @@ impl Snap {
 }
 
 fn snapshot(comp: &Compositor, output: u32) -> Option<Snap> {
-    let (w, h) = comp.frame_size(output)?;
-    let mut px = Vec::with_capacity((w * h) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            px.push(comp.pixel(output, (x, y)));
-        }
-    }
+    let ((w, h), px) = comp.frame(output)?;
     Some(Snap { w, h, px })
 }
 
@@ -803,6 +797,30 @@ fn cursor_session_enters_when_the_image_overlaps_the_output() {
     assert_eq!(right.c.last(cursor, "position").map(|e| (e.int(0), e.int(1))), Some((802, 100)));
     let _ = app.w.size;
     app.c.ok();
+}
+
+fn first_scale_two(info: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
+    let scale = (info.name == "HEADLESS-1").then_some(2.0);
+    OutputConfig { enabled: true, scale, ..Default::default() }
+}
+
+#[test]
+fn cursor_session_images_use_the_scale_of_the_captured_output() {
+    let comp = Compositor::with(Options { config: first_scale_two, ..two_outputs() });
+    let mut app = App::new(&comp);
+    point(&comp, 1, (396, 100));
+    app.cursor((16, 16), 2, (0, 0));
+    let cap = Capture::new(&mut app.c);
+    let source = cap.output(&mut app.c, 1);
+    let cursor = app.c.send(cap.manager, "create_pointer_cursor_session", args![source, app.seat.pointer]);
+    let session = app.c.send(cursor, "get_capture_session", args![]);
+    app.c.wait(|e| e.is(session, "done"));
+    app.c.ok();
+    settle();
+    app.c.ok();
+    assert_eq!(app.c.count(cursor, "enter"), 1, "the 8x8 logical cursor reaches 4 pixels into output 2");
+    assert_eq!(app.c.last(cursor, "position").map(|e| (e.int(0), e.int(1))), Some((-4, 100)));
+    assert_eq!(app.c.last(session, "buffer_size").map(|e| (e.int(0), e.int(1))), Some((8, 8)));
 }
 
 #[test]

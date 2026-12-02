@@ -1,7 +1,7 @@
 # getaway: known issues
 
 Spec audit of 2026-12-01 against the protocol XML in `pkgs.getaway.protocols`,
-extended by the test suite in `tests/` (727 tests, all passing). Every fixed
+extended by the test suite in `tests/` (759 tests, all passing). Every fixed
 item below is covered by a test that asserts the spec-correct behaviour.
 
 Scope (decided 2026-12-01): desktop tiling only. Out of scope: touch,
@@ -9,73 +9,87 @@ tablets, text-input/input-method, stacking/floating window management,
 native X11 (xwayland-satellite covers it), color management (later, if
 needed). Kept extras: profiling, output mirroring, gamma control, output
 power. Dropped: the nested backend (the test harness replaces it) and the
-legacy duplicates wlr-data-control, wlr-foreign-toplevel-management, KDE
-server-decoration, wlr virtual-pointer and zwp virtual-keyboard.
+legacy duplicates wlr-data-control, wlr-foreign-toplevel-management, wlr
+virtual-pointer and zwp virtual-keyboard. KDE server-decoration was dropped
+too and restored on 2026-12-02: GTK 3 (Firefox) only learns about server-side
+decorations from it.
 
 ## Open
 
 ### Deviations and stubs (spec-permitted, but worth knowing)
 
-- A synchronized subsurface that still has queued commits (fence or
-  timestamp) gets the parent's cached state appended to its own queue, so
-  that child loses atomicity with the parent commit (surface.rs).
+- presentation-time: the frame count is used as MSC when the backend has none
+  (only the headless backend; KMS reports the vblank sequence).
+- dmabuf `set_sampling_device` only checks the size (one GPU).
+- wlr-output-management: `test` checks each output alone, not cross-output
+  CRTC limits; custom modes are passed to the backend, which picks the
+  nearest connector mode.
+- Occlusion culling (render.rs `Ops::cull`) finds every op hidden by a single
+  opaque op above it, but ops hidden only by several together only in scenes
+  of up to 64 ops (16 occluders); beyond that the test would cost too much.
+
+### Decided (deliberate, with the reason)
+
 - The 33rd and later queued commits are merged into the last queued one
-  instead of being kept separately (bounded memory, same final state).
-- A toplevel attached with xdg-toplevel-drag follows the pointer but keeps its
-  tile and is not raised.
-- `wl_surface.set_opaque_region` ignored; no occlusion culling. Idle-inhibit
-  visibility only considers fully opaque buffers above the inhibitor.
-- A `wl_buffer` destroyed while an `xdg_toplevel_icon_v1` still holds it is dropped from the
-  icon instead of raising `no_buffer`: Wine's Wayland driver (11.x) does exactly that whenever a
-  window's icon changes, which disconnected every Proton Wayland game at startup.
-- `wp_content_type_v1` stored, never used.
-- dmabuf surface feedback ignores the surface (no scanout tranche, never
-  re-sent); `set_sampling_device` only checks the size.
-- `preferred_buffer_transform` never sent.
-- presentation feedback never sets `zero_copy`, even on direct scanout.
-- presentation-time: the frame count is used as MSC when the backend has none.
-- xdg_wm_base `ping` is never sent; hung clients are not detected.
-- `xdg_toplevel.set_parent`, xdg-dialog modality, toplevel icons and the
-  system bell are accepted (with all spec errors) but do not affect policy.
-- wlr-output-management: flipped transforms 4-7 fail; `test` checks each
-  output alone, not cross-output CRTC limits; custom modes are passed to the
-  backend, which picks the nearest connector mode.
-- ext-workspace: groups have no capabilities, workspaces only `activate`.
-- Keyboard repeat rate and delay are compiled in.
-- Windows hidden behind the session lock get no frame callbacks until
-  unlock, including windows mapped while locked.
-- Cursor capture sessions size the cursor image with the scale of the output
-  under the pointer; with mixed output scales positions can be off by a
-  pixel at output edges.
-- Pointer relative motion sends `wl_pointer.frame` to every pointer of the
-  client, including ones that got no relative event.
+  instead of being kept separately: bounded memory, same final state.
+- A `wl_buffer` destroyed while an `xdg_toplevel_icon_v1` still holds it is
+  dropped from the icon instead of raising `no_buffer`: Wine's Wayland driver
+  (11.x, `wayland_surface_set_icon_buffer`) does exactly that whenever a
+  window's icon changes, which disconnected every Proton Wayland game at
+  startup.
+- `wl_data_device.set_selection` with an already used source is ignored
+  instead of raising `used_source` (the spec says "may"): Firefox reuses its
+  source on copy and was disconnected every time. ext-data-control, whose
+  spec makes the error mandatory, still raises it; `start_drag` too.
 - A new pointer constraint is accepted while a defunct oneshot constraint
-  object still exists (wlroots raises `already_constrained`).
-- xwayland: stale `/tmp/.X*-lock` files are skipped, not cleaned.
+  object still exists (wlroots raises `already_constrained`): holding the
+  modifier lifts every constraint, so oneshot ones die often, and a client
+  that asks again before destroying the old object should not be killed.
+- Tiling policy: a toplevel attached with xdg-toplevel-drag follows the
+  pointer but keeps its tile and is not raised; `xdg_toplevel.set_parent`,
+  xdg-dialog modality, toplevel icons and the system bell are accepted (with
+  all spec errors) but do not affect placement or drawing.
+- `wp_content_type_v1` is stored but unused: tearing already follows the
+  tearing-control hint, and VRR is per output in `config.rs`.
+- xdg_wm_base `ping` is never sent: without a kill dialog there is nothing to
+  do with a hung client. Worth adding together with a force-close binding.
+- Windows hidden behind the session lock get no frame callbacks until
+  unlock, including windows mapped while locked: nothing is shown, so nothing
+  is rendered.
+- ext-workspace: groups have no capabilities, workspaces only `activate`,
+  which is what a bar needs.
 
 ### Design
 
-- Privileged protocols are gated by the client's `/proc/<pid>/exe` basename
-  (client.rs); spoofable by renaming a binary or pid races. Replace with
-  security-context-v1 or socket-based privilege.
+- Clients on the main socket are still gated by their `/proc/<pid>/exe`
+  basename (client.rs), which a process of the same user can spoof by
+  renaming a binary. Such a process is not confined anyway; sandboxed
+  clients connect through security-context-v1 and get no privileges.
 
 ### Missing protocols in scope
 
-- security-context v1 (sandboxed clients; replaces exe-name gating)
 - drm-lease (only if VR is ever needed)
-
-### Test suite
-
-- `cursor_on_a_rotated_output_is_placed_in_logical_coordinates` timed out
-  once in a full parallel run (3 s deadline over ~480k locked pixel reads per
-  snapshot); it passes alone and in reruns.
 
 ### Untested by the harness
 
-- KMS specifics (direct scanout, plane assignment, gamma blobs, VT switch),
-  libinput event coverage (absolute pointer motion and keyboard LEDs are still
-  unsupported), xwayland-satellite supervision. The headless backend renders
+- KMS specifics (direct scanout, plane assignment, gamma blobs, VT switch,
+  `IN_FORMATS` in the scanout tranche, `zero_copy` presentation feedback),
+  libinput event coverage (absolute pointer motion and keyboard LEDs are
+  handled but only checked through the headless backend), xwayland-satellite
+  supervision. The headless backend renders
   into memory, so these need a real-hardware check.
+
+## Resolved (2026-12-03)
+
+Flipped output transforms 4-7 (renderer and output management);
+security-context-v1 (clients from a context get no capabilities and no
+manager global, listeners outlive their creator and stop on close_fd hangup);
+keyboard LEDs from the keymap's Num/Caps/Scroll Lock indicators via libinput;
+absolute pointer motion mapped onto the output layout; cursor capture images
+use the scale of the captured output or window instead of the output under
+the pointer; a parent commit carrying a synchronized child's state waits until
+that child's queued commits have latched, so both latch atomically. Test
+snapshots copy the frame under one lock (the rotated-cursor timeout).
 
 ## Resolved (2026-12-01)
 
@@ -146,6 +160,32 @@ Mod+arrow walks edges, Mod+Shift+arrow moves it or grows/shrinks the
 selection, Mod+R rotates, Mod+Ctrl+arrow returns to a window). The selected
 edge is drawn in `Arrangement::overlay`, above windows. Arrow keys no longer
 move the hidden tile focus while a window is fullscreen.
+
+Resolved 2026-12-02 from the deviations list: dmabuf surface feedback gets a
+scanout tranche (the display device and the primary plane's opaque formats
+that the renderer imports) while the surface fills a fullscreen window
+covering an output, re-sent whenever that changes; `wl_surface.set_opaque_region`
+is honoured (ARGB buffers whose opaque region covers the surface scan out
+directly, count as occluders, and hide idle inhibitors); occlusion culling of
+ops hidden by opaque ones; presentation feedback sets `zero_copy` for buffers
+scanned out directly; `preferred_buffer_transform` is sent (the outputs'
+transform when they agree); relative motion frames only the wl_pointers that
+got relative events; stale `/tmp/.X*-lock` files (dead pid, display socket
+free) are replaced; key repeat rate and delay are `Config::repeat`.
+
+Also 2026-12-02: window management. Mod+arrow and Mod+Ctrl+arrow continue on
+the next output (nearest window or edge to where the move enters it; ties go
+to the window focused last); an edge has the focus (no window is focused or
+activated, keys go nowhere, the pointer moves to the edge); in edge mode
+Mod+arrow along a line continues on the line it ends against, the opposite
+arrow goes back, Mod+Shift+arrow along grows or shrinks the selection like a
+text selection and shrinks the other end where the line ends; Mod+R and
+Mod+Shift+R turn the two sides of an edge clockwise and counterclockwise,
+Mod+M swaps them; Mod+Shift+Ctrl+arrow is gone. Nothing is drawn between or
+around windows: no titles (text rendering, pango and cairo are gone), no
+separators; holding the modifier frames the focused window in the overlay and
+takes the pointer from all clients (pointer constraints lifted until release).
+Children no longer inherit `RUST_LOG`.
 
 Removed with the dropped protocols: the wlr-data-control v1 offer leak,
 virtual keyboard/pointer stuck keys and buttons, virtual-pointer relative

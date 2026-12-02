@@ -1,4 +1,4 @@
-use backend::{Gesture, GestureKind, Scroll, ScrollAxis};
+use backend::{Gesture, GestureKind, Leds, Scroll, ScrollAxis};
 use getaway_tests::*;
 use std::{fs::File, os::unix::fs::FileExt, time::Duration};
 
@@ -452,6 +452,7 @@ fn relative_motion_reaches_the_focused_client_followed_by_a_frame() {
         let m = b.c.bind("zwp_relative_pointer_manager_v1", 1);
         b.c.send(m, "get_relative_pointer", args![b.seat.pointer])
     };
+    let other = a.c.send(a.seat.seat, "get_pointer", args![]);
     at(&comp, LEFT);
     sync(&mut [&mut a.c, &mut b.c]);
     let (ma, mb) = (a.c.mark(), b.c.mark());
@@ -464,6 +465,8 @@ fn relative_motion_reaches_the_focused_client_followed_by_a_frame() {
     assert!(a.c.since(ma)[i..].iter().any(|e| e.is(a.seat.pointer, "frame")), "no frame after relative motion");
     assert_framed(&a.c, a.seat.pointer, ma);
     assert_eq!(b.c.since(mb).iter().filter(|e| e.is(rb, "relative_motion")).count(), 0);
+    let other = names(&of(&a.c, other, ma));
+    assert_eq!(other, ["motion", "frame"], "a pointer without relative events only frames its motion");
 }
 
 #[test]
@@ -538,7 +541,7 @@ fn keyboard_gets_a_sealed_xkb_keymap_and_repeat_info() {
     let seals = rustix::fs::fcntl_get_seals(e.fd(1)).unwrap();
     assert!(seals.contains(rustix::fs::SealFlags::WRITE), "keymap fd is writable: {seals:?}");
     let ri = c.last(seat.keyboard, "repeat_info").expect("repeat_info");
-    assert!(ri.int(0) >= 0 && ri.int(1) >= 0);
+    assert_eq!((ri.int(0), ri.int(1)), (25, 600), "the default repeat");
     let ki = c.events.iter().position(|e| e.is(seat.keyboard, "keymap")).unwrap();
     let ri = c.events.iter().position(|e| e.is(seat.keyboard, "repeat_info")).unwrap();
     assert!(ki < ri);
@@ -602,6 +605,39 @@ fn modifiers_follow_the_key_that_changed_them() {
     );
     let serials: Vec<u32> = k.iter().map(|e| e.uint(0)).collect();
     assert!(serials.windows(2).all(|w| w[0] < w[1]), "serials not increasing: {serials:?}");
+}
+
+#[test]
+fn lock_keys_light_the_keyboard_leds_from_the_keymap_indicators() {
+    let comp = Compositor::new();
+    let mut a = App::new(&comp, 0xff0000ff);
+    at(&comp, LEFT);
+    a.c.ok();
+    assert_eq!(comp.leds(), Leds::default());
+    comp.tap_key(KEY_CAPSLOCK);
+    a.c.ok();
+    assert_eq!(comp.leds(), Leds { caps: true, ..Default::default() });
+    comp.tap_key(KEY_NUMLOCK);
+    a.c.ok();
+    assert_eq!(comp.leds(), Leds { caps: true, num: true, ..Default::default() });
+    comp.tap_key(KEY_CAPSLOCK);
+    a.c.ok();
+    assert_eq!(comp.leds(), Leds { num: true, ..Default::default() });
+}
+
+#[test]
+fn absolute_motion_spans_the_whole_layout() {
+    let comp = Compositor::new();
+    let (mut a, mut b) = two(&comp);
+    at(&comp, LEFT);
+    sync(&mut [&mut a.c, &mut b.c]);
+    comp.input(InputEvent::AbsoluteMotion { x: 0.75, y: 0.5 });
+    sync(&mut [&mut a.c, &mut b.c]);
+    let absolute = last_position(&b.c, b.seat.pointer);
+    at(&comp, LEFT);
+    at(&comp, RIGHT);
+    sync(&mut [&mut a.c, &mut b.c]);
+    assert_eq!(absolute, last_position(&b.c, b.seat.pointer));
 }
 
 #[test]
@@ -1063,4 +1099,49 @@ fn holding_the_modifier_takes_the_pointer_and_lifts_its_lock_until_released() {
     a.c.ok();
     assert!(of(&a.c, a.seat.pointer, m).iter().any(|e| e.name == "enter"));
     assert_eq!(names(&of(&a.c, lock, m)), ["locked"], "a persistent lock comes back");
+}
+
+#[test]
+fn an_opaque_region_makes_an_argb_surface_occlude_like_an_opaque_format() {
+    for (opaque_region, occluded) in [(false, false), (true, true)] {
+        let comp = Compositor::new();
+        let mut a = App::new(&comp, 0xff0000ff);
+        let inhibit = a.c.bind("zwp_idle_inhibit_manager_v1", 1);
+        a.c.send(inhibit, "create_inhibitor", args![a.w.surface]);
+        a.c.ok();
+        let mut o = comp.connect();
+        let g = Globals::new(&mut o);
+        let shell = o.bind_latest("zwlr_layer_shell_v1");
+        let s = g.surface(&mut o);
+        let layer = o.send(shell, "get_layer_surface", args![s, None::<Id>, 3u32, "cover"]);
+        o.send(layer, "set_anchor", args![15u32]);
+        o.send(s, "commit", args![]);
+        let serial = o.wait(|e| e.is(layer, "configure")).uint(0);
+        o.send(layer, "ack_configure", args![serial]);
+        let size = 800 * 600 * 4;
+        let pool = o.send(g.shm.shm, "create_pool", args![memfd(size, |_| 0xff101010), size as i32]);
+        let argb8888 = 0u32;
+        let buffer = o.send(pool, "create_buffer", args![0, 800, 600, 800 * 4, argb8888]);
+        if opaque_region {
+            let r = region(&mut o, &g, &[(0, 0, 400, 600), (400, 0, 400, 600)]);
+            o.send(s, "set_opaque_region", args![r]);
+        }
+        o.send(s, "attach", args![buffer, 0, 0]);
+        o.send(s, "commit", args![]);
+        o.ok();
+        settle(&comp);
+        let n = notifier(&mut a.c, a.seat.seat, 50, false);
+        std::thread::sleep(Duration::from_millis(200));
+        a.c.ok();
+        assert_eq!(a.c.count(n, "idled") > 0, occluded, "opaque region {opaque_region}");
+    }
+}
+
+#[test]
+fn key_repeat_comes_from_the_configuration() {
+    let comp = Compositor::with(Options { repeat: server::Repeat { rate: 40, delay: 250 }, ..Default::default() });
+    let mut c = comp.connect();
+    let seat = Seat::new(&mut c);
+    let ri = c.last(seat.keyboard, "repeat_info").expect("repeat_info");
+    assert_eq!((ri.int(0), ri.int(1)), (40, 250));
 }

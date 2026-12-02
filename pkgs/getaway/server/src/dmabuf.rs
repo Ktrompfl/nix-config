@@ -1,8 +1,10 @@
 use crate::{
-    ClientId, State,
+    ClientId, Key, State,
     buffer::{self, Buffer},
     client::Data,
+    scene, xdg,
 };
+use backend::OutputId;
 use gfx::{Dmabuf, Plane, Renderer};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use std::{
@@ -65,21 +67,71 @@ impl zwp_linux_dmabuf_v1::Handler for State {
     }
 
     fn get_default_feedback(&mut self, cx: Cx, feedback: Obj) {
-        send_feedback(self, cx.client, feedback);
+        send_feedback(self, cx.client, feedback, None);
     }
 
-    fn get_surface_feedback(&mut self, cx: Cx, feedback: Obj, _: u32) {
-        send_feedback(self, cx.client, feedback);
+    fn get_surface_feedback(&mut self, cx: Cx, feedback: Obj, surface: u32) {
+        let scanout = scanout_output(self, (cx.client, surface));
+        self.set((cx.client, feedback.id), SurfaceFeedback { surface, scanout });
+        send_feedback(self, cx.client, feedback, scanout);
     }
 }
 
-fn send_feedback(st: &mut State, c: ClientId, feedback: Obj) {
+pub struct SurfaceFeedback {
+    surface: u32,
+    scanout: Option<OutputId>,
+}
+
+fn scanout_output(st: &State, key: Key) -> Option<OutputId> {
+    let window = xdg::window_of(st, scene::root(st, key))?;
+    let placed = st.shell.shown.windows.iter().find(|p| p.window == window && p.fullscreen)?;
+    let rect = scene::surface_rect(st, key)?;
+    let o = st.outputs.iter().find(|o| o.in_layout() && o.rect == placed.rect && o.rect == rect)?;
+    Some(o.id)
+}
+
+pub fn refresh_feedback(st: &mut State) {
+    let mut changed = vec![];
+    for (&c, client) in &st.clients {
+        for (obj, f) in client.states::<SurfaceFeedback>() {
+            let scanout = scanout_output(st, (c, f.surface));
+            if scanout != f.scanout {
+                changed.push((c, obj, scanout));
+            }
+        }
+    }
+    for (c, obj, scanout) in changed {
+        if let Some(f) = st.get_mut::<SurfaceFeedback>((c, obj.id)) {
+            f.scanout = scanout;
+        }
+        send_feedback(st, c, obj, scanout);
+    }
+}
+
+fn scanout_tranche(st: &State, output: OutputId) -> Option<(u64, Vec<u8>)> {
+    let (device, plane) = st.backend.scanout_formats(output)?;
+    let opaque = |format: u32| format.to_le_bytes()[0] == b'X';
+    let formats = st.renderer.formats().iter().enumerate();
+    let indices: Vec<u8> =
+        formats.filter(|(_, f)| opaque(f.0) && plane.contains(f)).flat_map(|(i, _)| (i as u16).to_ne_bytes()).collect();
+    (!indices.is_empty()).then_some((device, indices))
+}
+
+fn send_feedback(st: &mut State, c: ClientId, feedback: Obj, scanout: Option<OutputId>) {
     let device = st.renderer.render_node().to_ne_bytes();
+    let scanout = scanout.and_then(|o| scanout_tranche(st, o));
     let Some(client) = st.clients.get_mut(&c) else { return };
     let (out, table) = (&mut client.out, &st.format_table);
     zwp_linux_dmabuf_feedback_v1::format_table(out, feedback, table.fd.as_fd(), table.size);
     if feedback.version < 6 {
         zwp_linux_dmabuf_feedback_v1::main_device(out, feedback, &device);
+    }
+    if let Some((scanout_device, indices)) = scanout {
+        use zwp_linux_dmabuf_feedback_v1::tranche_flags::SCANOUT;
+        zwp_linux_dmabuf_feedback_v1::tranche_target_device(out, feedback, &scanout_device.to_ne_bytes());
+        zwp_linux_dmabuf_feedback_v1::tranche_formats(out, feedback, &indices);
+        zwp_linux_dmabuf_feedback_v1::tranche_flags(out, feedback, SCANOUT);
+        zwp_linux_dmabuf_feedback_v1::tranche_done(out, feedback);
     }
     zwp_linux_dmabuf_feedback_v1::tranche_target_device(out, feedback, &device);
     zwp_linux_dmabuf_feedback_v1::tranche_formats(out, feedback, &table.indices);

@@ -88,4 +88,20 @@ impl Region {
     pub fn bounds(&self) -> Rect {
         self.0.iter().filter(|(added, _)| *added).map(|&(_, r)| r).reduce(|a, b| a.union(b)).unwrap_or_default()
     }
+
+    pub fn covers(&self, r: Rect) -> bool {
+        if r.is_empty() {
+            return true;
+        }
+        let cuts = |lo: i32, hi: i32, edges: &mut dyn Iterator<Item = i32>| {
+            let mut cuts: Vec<i32> = edges.filter(|&e| lo < e && e < hi).chain([lo, hi]).collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            cuts
+        };
+        let xs = cuts(r.x, r.right(), &mut self.0.iter().flat_map(|(_, o)| [o.x, o.right()]));
+        let ys = cuts(r.y, r.bottom(), &mut self.0.iter().flat_map(|(_, o)| [o.y, o.bottom()]));
+        let centre = |a: i32, b: i32| (f64::from(a) + f64::from(b)) / 2.0;
+        xs.windows(2).all(|x| ys.windows(2).all(|y| self.contains(centre(x[0], x[1]), centre(y[0], y[1]))))
+    }
 }

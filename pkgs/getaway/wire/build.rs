@@ -53,6 +53,7 @@ const PROTOCOLS: &[&str] = &[
     "wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml",
     "wayland-protocols/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml",
     "wayland-protocols/staging/pointer-warp/pointer-warp-v1.xml",
+    "wayland-protocols/staging/security-context/security-context-v1.xml",
     "wayland-protocols/staging/single-pixel-buffer/single-pixel-buffer-v1.xml",
     "wayland-protocols/staging/tearing-control/tearing-control-v1.xml",
     "wayland-protocols/staging/xdg-activation/xdg-activation-v1.xml",
@@ -71,7 +72,6 @@ const PROTOCOLS: &[&str] = &[
     "wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml",
     "wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-gamma-control-unstable-v1.xml",
-    // GTK 3 only learns about server-side decorations from this one, not from xdg-decoration
     "plasma-wayland-protocols/server-decoration.xml",
     "wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-output-management-unstable-v1.xml",

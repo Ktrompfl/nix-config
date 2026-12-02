@@ -51,6 +51,7 @@ double_buffered! {
         tearing: bool = false,
         geometry: Rect = Rect::default(),
         input: Option<Region> = None,
+        opaque: Option<Region> = None,
         configure: Option<u32> = None,
         pointer_hint: Option<(u32, (f64, f64))> = None,
         pointer_region: Option<(u32, Option<Region>)> = None,
@@ -123,6 +124,7 @@ pub struct Surface {
     pub outputs: Vec<backend::OutputId>,
     pub entered: Vec<u32>,
     pub buffer_scale_sent: i32,
+    pub buffer_transform_sent: u32,
     pub preferred_scale: f64,
 }
 
@@ -141,6 +143,13 @@ impl Surface {
 
     pub fn size(&self) -> (i32, i32) {
         size(&self.state, self.buffer.as_deref()).unwrap_or((0, 0))
+    }
+
+    pub fn opaque(&self) -> bool {
+        let (w, h) = self.size();
+        let region = |r: &Region| r.covers(Rect::new(0, 0, w, h));
+        let buffer = self.buffer.as_ref().is_some_and(|b| b.opaque() || self.state.opaque.as_ref().is_some_and(region));
+        buffer && self.alpha >= 1.0
     }
 
     pub fn source(&self) -> [f64; 4] {
@@ -247,6 +256,11 @@ impl wl_surface::Handler for State {
 
     fn frame(&mut self, cx: Cx, callback: Obj) {
         pending(self, cx).callbacks.push(callback.id);
+    }
+
+    fn set_opaque_region(&mut self, cx: Cx, region: Option<u32>) {
+        let region = crate::base::region(self, cx.client, region);
+        pending(self, cx).state.opaque = Some(region);
     }
 
     fn set_input_region(&mut self, cx: Cx, region: Option<u32>) {
@@ -741,7 +755,7 @@ pub fn assign_role(st: &mut State, key: Key, role: Role) -> Result<(), &'static 
     Ok(())
 }
 
-fn parent_of(st: &State, key: Key) -> Option<u32> {
+pub fn parent_of(st: &State, key: Key) -> Option<u32> {
     match st.surfaces.get(&key)?.role {
         Role::Subsurface { parent, .. } => Some(parent),
         _ => None,

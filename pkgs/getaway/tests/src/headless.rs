@@ -1,5 +1,5 @@
 use crate::client::Client;
-use backend::{Event, Flip, InputEvent, Mode, OutputEvent, OutputId, OutputInfo};
+use backend::{Event, Flip, InputEvent, Leds, Mode, OutputEvent, OutputId, OutputInfo};
 use rustix::event::{EventfdFlags, eventfd};
 use server::backend::{Backend, Compose, Frame, Result, Shown, Target};
 use std::{
@@ -35,6 +35,7 @@ struct Control {
     composited: HashMap<OutputId, Vec<u32>>,
     presented: u64,
     sequence: u64,
+    leds: Leds,
 }
 
 struct Shared {
@@ -111,6 +112,14 @@ impl Backend for Headless {
         Ok(Shown::Composited)
     }
 
+    fn set_leds(&mut self, leds: Leds) {
+        self.0.control.lock().unwrap_or_else(|e| e.into_inner()).leds = leds;
+    }
+
+    fn scanout_formats(&self, _: OutputId) -> Option<(u64, Vec<(u32, u64)>)> {
+        Some((SCANOUT_DEVICE, SCANOUT_FORMATS.to_vec()))
+    }
+
     fn configure(&mut self, output: OutputId, mode: Option<Mode>, _: bool, _: bool) -> Result<()> {
         let mut c = self.0.control.lock().unwrap_or_else(|e| e.into_inner());
         let Some(info) = c.infos.get_mut(&output) else { return Ok(()) };
@@ -159,6 +168,7 @@ pub struct Options {
     pub theme: fn() -> Theme,
     pub xwayland: bool,
     pub policy: Option<fn() -> Box<dyn Policy>>,
+    pub repeat: server::Repeat,
 }
 
 impl Default for Options {
@@ -173,6 +183,7 @@ impl Default for Options {
             theme,
             xwayland: false,
             policy: None,
+            repeat: server::Repeat::default(),
         }
     }
 }
@@ -209,6 +220,10 @@ pub fn output_info(id: OutputId, (width, height): (i32, i32)) -> OutputInfo {
     }
 }
 
+/// The device and formats the headless outputs claim to scan out: XRGB8888 and ARGB8888, linear.
+pub const SCANOUT_DEVICE: u64 = 0xd1;
+pub const SCANOUT_FORMATS: [(u32, u64); 2] = [(0x3432_5258, 0), (0x3432_5241, 0)];
+
 pub fn theme() -> Theme {
     Theme { background: 0xff000000, border_focused: 0xff8888ff, selection: 0xffff8800, border_width: 0 }
 }
@@ -233,6 +248,7 @@ impl Compositor {
         let backend = Headless(shared.clone());
         let (caps, bindings, outputs, theme, xwayland, policy) =
             (options.caps, options.bindings, options.config, options.theme, options.xwayland, options.policy);
+        let repeat = options.repeat;
         let thread = std::thread::Builder::new()
             .name("compositor".into())
             .spawn(move || {
@@ -240,6 +256,7 @@ impl Compositor {
                     client_caps: caps,
                     xwayland,
                     keymap: Some(server::KeymapNames { layout: "us", variant: "", options: &[] }),
+                    repeat,
                     input: |_| server::InputConfig::default(),
                     outputs,
                 };
@@ -288,6 +305,15 @@ impl Compositor {
     pub fn plane_cursor(&self, output: OutputId) -> Option<((i32, i32), (i32, i32))> {
         let c = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
         c.cursors.get(&output)?.as_ref().map(|k| (k.1, k.2))
+    }
+
+    pub fn leds(&self) -> Leds {
+        self.shared.control.lock().unwrap_or_else(|e| e.into_inner()).leds
+    }
+
+    pub fn frame(&self, output: OutputId) -> Option<((i32, i32), Vec<u32>)> {
+        let c = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
+        c.frames.get(&output).map(|(w, p)| ((*w as i32, (p.len() / (*w).max(1)) as i32), p.clone()))
     }
 
     pub fn frame_size(&self, output: OutputId) -> Option<(i32, i32)> {

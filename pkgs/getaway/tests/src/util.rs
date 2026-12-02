@@ -14,6 +14,8 @@ pub const XRGB8888: u32 = 1;
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 pub const KEY_A: u32 = 30;
+pub const KEY_CAPSLOCK: u32 = 58;
+pub const KEY_NUMLOCK: u32 = 69;
 pub const KEY_LEFTSHIFT: u32 = 42;
 
 pub fn memfd(len: usize, fill: impl Fn(usize) -> u32) -> OwnedFd {

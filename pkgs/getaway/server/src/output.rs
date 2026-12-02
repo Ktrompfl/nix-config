@@ -92,6 +92,7 @@ pub struct Output {
     pub render_cost: Duration,
     pub gpu_cost: Duration,
     pub gpu_frame: Option<(u64, Instant)>,
+    pub scanout: Option<u64>,
     pub retry: Option<Instant>,
     workspaces: Vec<usize>,
     global: Option<u32>,
@@ -153,7 +154,7 @@ fn removed(st: &mut State, id: OutputId) {
         crate::privileged::gamma::failed(st, id);
     }
     crate::render::callbacks_done(st, id);
-    for ((c, feedback), _) in st.presented_feedback.extract_if(.., |p| p.1 == id).collect::<Vec<_>>() {
+    for ((c, feedback), ..) in st.presented_feedback.extract_if(.., |p| p.1 == id).collect::<Vec<_>>() {
         crate::surface::discard(st, c, vec![feedback]);
     }
 }
@@ -177,7 +178,7 @@ pub fn reconfigure(st: &mut State) -> bool {
         }
         o.scale = config.scale.unwrap_or(o.info.scale);
         (o.transform, o.enabled, o.vrr, o.workspaces, o.mirror) =
-            (config.transform & 3, config.enabled, config.vrr, config.workspaces, mirror);
+            (config.transform & 7, config.enabled, config.vrr, config.workspaces, mirror);
         let (w, h) = o.frame().logical_size();
         let size = (logical(w, o.scale), logical(h, o.scale));
         let (x, y) = config.position.unwrap_or((placed_right, 0));

@@ -46,7 +46,7 @@ fn inhibited(st: &State) -> bool {
     let covers = |item: &Item, r: wm::Rect| {
         let Item::Surface { key, clip, .. } = *item else { return false };
         let shown = scene::surface_rect(st, key).is_some_and(|o| o.intersect(clip).intersect(r) == r);
-        shown && st.surfaces.get(&key).is_some_and(|s| s.alpha == 1.0 && s.buffer.as_ref().is_some_and(|b| b.opaque()))
+        shown && st.surfaces.get(&key).is_some_and(|s| s.opaque())
     };
     inhibitors.any(|(&k, _)| {
         let (root, rect) = (scene::root(st, k), scene::visible_rect(st, k).unwrap_or_default());

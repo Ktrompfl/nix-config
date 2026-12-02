@@ -69,6 +69,7 @@ impl Frame {
 
     fn framebuffer_rect(self, r: Rect) -> Rect {
         let (fw, fh) = self.size;
+        let r = if self.transform & 4 != 0 { Rect::new(self.logical_size().0 - r.right(), r.y, r.w, r.h) } else { r };
         match self.transform & 3 {
             1 => Rect::new(r.y, fh - r.right(), r.h, r.w),
             2 => Rect::new(fw - r.right(), fh - r.bottom(), r.w, r.h),

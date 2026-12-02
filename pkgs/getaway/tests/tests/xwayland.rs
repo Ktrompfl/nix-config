@@ -314,3 +314,24 @@ fn concurrent_servers_claim_different_displays_and_skip_taken_ones() {
     drop(first);
     assert!(!lock_file(a.number()).exists() && !socket_file(a.number()).exists());
 }
+
+#[test]
+fn a_lock_file_of_a_process_that_is_gone_is_replaced() {
+    let s = Scenario::new("stay");
+    let first = compositor();
+    let a = s.wait_spawn(1);
+    let stale = a.number() + 1;
+    let mut gone = std::process::Command::new(find("true")).spawn().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    let ours = std::fs::write(lock_file(stale), format!("{pid:>10}\n")).is_ok();
+    let second = compositor();
+    let b = s.wait_spawn(2);
+    if ours {
+        assert_eq!(b.number(), stale, "the display of a dead server was not reclaimed");
+        let lock = std::fs::read_to_string(lock_file(stale)).unwrap();
+        assert_eq!(lock.trim().parse::<u32>().ok(), Some(std::process::id()), "the lock file names the new server");
+    }
+    drop(second);
+    drop(first);
+}

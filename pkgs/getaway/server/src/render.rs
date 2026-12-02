@@ -32,6 +32,9 @@ pub fn render(st: &mut State) {
     if std::mem::take(&mut st.render_dirty) {
         st.outputs.iter_mut().for_each(|o| o.dirty = true);
     }
+    if st.outputs.iter().any(|o| o.dirty) {
+        crate::dmabuf::refresh_feedback(st);
+    }
     let now = Instant::now();
     let due: Vec<OutputId> = schedule(st).filter(|o| o.1.is_none_or(|t| t <= now)).map(|o| o.0).collect();
     let dark = |o: &&output::Output| o.enabled && o.off && o.mirror.is_none() && capture::pending_on(st, o.id);
@@ -54,12 +57,17 @@ pub fn render(st: &mut State) {
     st.profile.all_latched();
     let mut discarded = vec![];
     let hidden: HashSet<Key> = st.surfaces.keys().copied().filter(|&k| session_lock::hides(st, k)).collect();
+    let scanouts: Vec<(OutputId, u64)> = st.outputs.iter().filter_map(|o| Some((o.id, o.scanout?))).collect();
     for (key, surface) in st.surfaces.iter_mut().filter(|(k, _)| !hidden.contains(k)) {
         let shown = surface.outputs.iter().copied().find(|o| presented.contains(o));
         let Some(output) = shown.or(surface.outputs.is_empty().then_some(fallback)) else { continue };
         st.presented.extend(surface.callbacks.drain(..).map(|id| ((key.0, id), output)));
         match shown {
-            Some(_) => st.presented_feedback.extend(surface.feedbacks.drain(..).map(|id| ((key.0, id), output))),
+            Some(_) => {
+                let serial = surface.buffer.as_ref().map(|b| b.serial);
+                let zero_copy = scanouts.iter().any(|&(o, s)| o == output && Some(s) == serial);
+                st.presented_feedback.extend(surface.feedbacks.drain(..).map(|id| ((key.0, id), output, zero_copy)));
+            }
             None => discarded.push((key.0, std::mem::take(&mut surface.feedbacks))),
         }
     }
@@ -125,6 +133,7 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
         Ok(Shown::Nothing) => false,
         Ok(shown) => {
             st.profile.rendered(id, &o.info.name, start, shown == Shown::Scanout);
+            o.scanout = candidate.as_ref().filter(|_| shown == Shown::Scanout).map(|b| b.serial);
             o.dirty = false;
             o.cursor_shown = cursor_state;
             o.render_cost = (o.render_cost * 7 + start.elapsed() + o.gpu_cost) / 8;
@@ -165,7 +174,7 @@ pub fn ops(st: &mut State, source: Source, scene: &[Item]) -> Option<Ops> {
     match source {
         Source::Output(id) => output_ops(st, id, scene),
         Source::Window(window) => window_ops(st, *st.windows.get(&window)?),
-        Source::Cursor(_) => cursor_ops(st),
+        Source::Cursor(key) => cursor_ops(st, capture::cursor_scale(st, key)?),
         Source::Gone => None,
     }
 }
@@ -195,6 +204,7 @@ fn output_ops(st: &mut State, id: OutputId, scene: &[Item]) -> Option<Ops> {
     }
     push_items(st, scene, view, &mut ops);
     ops.split = ops.ops.len();
+    ops.cull();
     let cursor = cursor::item(st, id);
     push_items(st, cursor.as_slice(), view, &mut ops);
     Some(ops)
@@ -208,7 +218,7 @@ fn window_ops(st: &mut State, key: Key) -> Option<Ops> {
     push_surface(st, key, (-g.x, -g.y), ops.bounds, (Rect::default(), scale), &mut ops);
     ops.split = ops.ops.len();
     if let Some(((wx, wy), (px, py))) = scene::geometry_origin(st, key).zip(st.seat.pointer())
-        && let Some(pointer) = cursor_ops(st)
+        && let Some(pointer) = cursor_ops(st, scale)
     {
         let at = |p: f64, w: i32, h: i32| ((p - f64::from(w)) * scale).round() as i32 - h;
         let (dx, dy) = (at(px, wx, pointer.hotspot.0), at(py, wy, pointer.hotspot.1));
@@ -217,9 +227,8 @@ fn window_ops(st: &mut State, key: Key) -> Option<Ops> {
     Some(ops)
 }
 
-fn cursor_ops(st: &mut State) -> Option<Ops> {
-    let (x, y) = st.seat.pointer()?;
-    let scale = output::at(st, x, y)?.scale;
+pub fn cursor_ops(st: &mut State, scale: f64) -> Option<Ops> {
+    st.seat.pointer()?;
     match st.cursor {
         cursor::Cursor::Hidden => None,
         cursor::Cursor::Named(name) => {
@@ -290,13 +299,15 @@ pub struct Ops {
     ops: Vec<Op>,
     contents: Vec<(Rect, u64)>,
     sources: Vec<Option<Rc<crate::buffer::Buffer>>>,
+    opaque: Vec<bool>,
     split: usize,
     pub hotspot: (i32, i32),
 }
 
 impl Ops {
     fn new(bounds: Rect) -> Self {
-        Self { bounds, ops: vec![], contents: vec![], sources: vec![], split: usize::MAX, hotspot: (0, 0) }
+        let (ops, contents, sources, opaque) = (vec![], vec![], vec![], vec![]);
+        Self { bounds, ops, contents, sources, opaque, split: usize::MAX, hotspot: (0, 0) }
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -313,17 +324,47 @@ impl Ops {
     }
 
     fn extend(&mut self, other: Ops, place: impl Fn(Rect) -> Rect) {
-        for ((mut op, content), source) in other.ops.into_iter().zip(other.contents).zip(other.sources) {
+        let all = other.ops.into_iter().zip(other.contents).zip(other.sources).zip(other.opaque);
+        for (((mut op, content), source), opaque) in all {
             match &mut op {
                 Op::Fill(rect, _) => *rect = place(*rect).intersect(self.bounds),
                 Op::Texture { dst, clip, .. } => (*dst, *clip) = (place(*dst), place(*clip).intersect(self.bounds)),
             }
-            self.push_from(op, content.1, source);
+            self.push_from(op, content.1, source, opaque);
         }
     }
 
     fn push(&mut self, op: Op, content: u64) {
-        self.push_from(op, content, None);
+        let opaque = matches!(op, Op::Fill(_, color) if color >> 24 == 0xff);
+        self.push_from(op, content, None, opaque);
+    }
+
+    fn cull(&mut self) {
+        const JOINT: usize = 64;
+        const OCCLUDERS: usize = 16;
+        let end = self.split.min(self.ops.len());
+        let mut occluders: Vec<Rect> = vec![];
+        let mut above = geom::Region::default();
+        let mut keep = vec![true; self.ops.len()];
+        for i in (0..end).rev() {
+            let area = self.contents[i].0;
+            let alone = occluders.iter().any(|o| o.intersect(area) == area);
+            if alone || end <= JOINT && above.covers(area) {
+                keep[i] = false;
+            } else if self.opaque[i] && occluders.len() < OCCLUDERS {
+                occluders.push(area);
+                above.add(area);
+            }
+        }
+        fn retain<T>(v: &mut Vec<T>, keep: &[bool]) {
+            let mut keep = keep.iter().copied();
+            v.retain(|_| keep.next().unwrap_or(true));
+        }
+        retain(&mut self.ops, &keep);
+        retain(&mut self.contents, &keep);
+        retain(&mut self.sources, &keep);
+        retain(&mut self.opaque, &keep);
+        self.split = self.split.saturating_sub(keep[..end].iter().filter(|k| !**k).count());
     }
 
     fn texture(&mut self, tex: TexId, (w, h): (i32, i32), dst: Rect, content: u64) {
@@ -331,7 +372,7 @@ impl Ops {
         self.push(Op::Texture { tex, source, transform: 0, dst, clip: dst, alpha: 1.0 }, content);
     }
 
-    fn push_from(&mut self, op: Op, content: u64, source: Option<Rc<crate::buffer::Buffer>>) {
+    fn push_from(&mut self, op: Op, content: u64, source: Option<Rc<crate::buffer::Buffer>>, opaque: bool) {
         let area = match op {
             Op::Fill(rect, _) => rect,
             Op::Texture { dst, clip, .. } => dst.intersect(clip),
@@ -341,6 +382,7 @@ impl Ops {
             return;
         }
         self.sources.push(source);
+        self.opaque.push(opaque);
         self.ops.push(op);
         self.contents.push((area, content));
     }
@@ -358,8 +400,8 @@ fn waiting(st: &State, output: OutputId) -> bool {
 
 fn scanout_candidate(ops: &Ops, len: usize, frame: gfx::Frame) -> Option<Rc<crate::buffer::Buffer>> {
     let (op, buffer) = ops.ops[..len].last().zip(ops.sources[..len].last())?;
-    let opaque = |b: &crate::buffer::Buffer| b.dmabuf().is_some_and(|d| d.format as u8 == b'X');
-    let buffer = buffer.clone().filter(|b| opaque(b) && frame.transform == 0)?;
+    let opaque = ops.opaque[len - 1];
+    let buffer = buffer.clone().filter(|b| opaque && b.dmabuf().is_some() && frame.transform == 0)?;
     let Op::Texture { dst, clip, alpha, source, transform: 0, .. } = *op else { return None };
     let full = Rect::new(0, 0, frame.size.0, frame.size.1);
     let (w, h) = buffer.size();
@@ -419,7 +461,7 @@ fn push_surface(st: &mut State, key: Key, (x, y): (i32, i32), clip: Rect, view: 
     let ((w, h), source, transform, alpha) = (surface.size(), surface.source(), surface.transform, surface.alpha);
     let content = content_key(key, surface.drawn);
     let (children, below) = (surface.children.clone(), surface.below.min(surface.children.len()));
-    let buffer = surface.buffer.clone();
+    let (buffer, opaque) = (surface.buffer.clone(), surface.opaque());
     let push_children = |st: &mut State, ops: &mut Ops, children: &[u32]| {
         for &child in children {
             let child = (key.0, child);
@@ -431,7 +473,7 @@ fn push_surface(st: &mut State, key: Key, (x, y): (i32, i32), clip: Rect, view: 
     push_children(st, ops, &children[..below]);
     if let Some(tex) = buffer.as_ref().and_then(|buffer| buffer.texture(&mut st.renderer)) {
         let dst = Rect::new(x - view.0.x, y - view.0.y, w, h).scaled(view.1);
-        ops.push_from(Op::Texture { tex, source, transform, dst, clip, alpha }, content, buffer);
+        ops.push_from(Op::Texture { tex, source, transform, dst, clip, alpha }, content, buffer, opaque);
     }
     push_children(st, ops, &children[below..]);
 }
@@ -483,13 +525,13 @@ pub fn frame_done(st: &mut State, output: OutputId, flip: Option<backend::Flip>)
     callbacks_done(st, output);
     let presented = flip.map_or(now, |f| f.time);
     let (sec, nsec) = (presented.as_secs(), presented.subsec_nanos());
-    for ((c, id), _) in st.presented_feedback.extract_if(.., |p| p.1 == output) {
+    for ((c, id), _, zero_copy) in st.presented_feedback.extract_if(.., |p| p.1 == output) {
         let Some(client) = st.clients.get_mut(&c) else { continue };
         let Some(fb) = client.get(id).map(|o| o.obj) else { continue };
         for (wl_output, _) in client.outputs().into_iter().filter(|o| o.1 == Some(output)) {
             feedback::sync_output(&mut client.out, fb, wl_output.id);
         }
-        let flags = hardware | if fb.version >= 3 { pacing } else { 0 };
+        let flags = hardware | if fb.version >= 3 { pacing } else { 0 } | if zero_copy { kind::ZERO_COPY } else { 0 };
         let refresh = if fb.version == 1 && vrr { 0 } else { refresh };
         let ((hi, lo), (msc_hi, msc_lo)) = (((sec >> 32) as u32, sec as u32), ((msc >> 32) as u32, msc as u32));
         feedback::presented(&mut client.out, fb, hi, lo, nsec, refresh, msc_hi, msc_lo, flags);

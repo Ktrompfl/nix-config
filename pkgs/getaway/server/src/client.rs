@@ -5,7 +5,7 @@ use crate::{
     privileged::{
         capture, foreign_toplevel, gamma, idle_notify, output_management, output_power, session_lock, workspaces,
     },
-    scale, seat, selection,
+    scale, seat, security, selection,
     shm::Pool,
     surface,
     sys::Timeline,
@@ -29,6 +29,7 @@ pub struct Client {
     pub conn: Connection<Data>,
     pub caps: Caps,
     pub pools: Rc<Cell<usize>>,
+    pub sandbox: Option<Rc<security::Sandbox>>,
 }
 
 pub trait Slot: Sized + 'static {
@@ -90,6 +91,7 @@ data! {
     Pool(Rc<Pool>),
     Buffer(Rc<Buffer>),
     Params(dmabuf::Params),
+    SurfaceFeedback(dmabuf::SurfaceFeedback),
     Timeline(Rc<Timeline>),
     Output(scale::WlOutput),
     XdgOutput(scale::XdgOutput),
@@ -100,6 +102,7 @@ data! {
     Source(selection::Source),
     Offer(selection::Offer),
     ToplevelDrag(dnd::ToplevelDrag),
+    SecurityContext(security::Context),
     Gamma(gamma::Control): GAMMA,
     Power(output_power::Control): OUTPUT_POWER,
     Notification(idle_notify::Notification): IDLE_NOTIFY,
@@ -232,17 +235,21 @@ impl DerefMut for Client {
 
 pub fn accept(st: &mut State) {
     while let Ok((stream, _)) = st.socket.listener.accept() {
-        let c = st.next_id();
-        if stream.set_nonblocking(true).is_err()
-            || epoll::add(&st.epoll, &stream, EventData::new_u64(c), EventFlags::IN).is_err()
-        {
-            continue;
-        }
-        let exe = executable(&stream).unwrap_or_default();
-        let caps = (st.client_caps)(&exe);
-        st.clients.insert(c, Client { conn: Connection::new(stream), caps, pools: Default::default() });
-        log::debug!("client {c} connected: {exe} caps {caps:#x}");
+        let caps = (st.client_caps)(&executable(&stream).unwrap_or_default()) | caps::SECURITY_CONTEXT;
+        add(st, stream, caps, None);
     }
+}
+
+pub fn add(st: &mut State, stream: UnixStream, caps: Caps, sandbox: Option<Rc<security::Sandbox>>) {
+    let c = st.next_id();
+    if stream.set_nonblocking(true).is_err()
+        || epoll::add(&st.epoll, &stream, EventData::new_u64(c), EventFlags::IN).is_err()
+    {
+        return;
+    }
+    let exe = executable(&stream).unwrap_or_default();
+    log::debug!("client {c} connected: {exe} caps {caps:#x} sandbox {sandbox:?}");
+    st.clients.insert(c, Client { conn: Connection::new(stream), caps, pools: Default::default(), sandbox });
 }
 
 fn executable(stream: &UnixStream) -> Option<String> {

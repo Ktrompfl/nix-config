@@ -27,6 +27,7 @@ mod render;
 mod scale;
 mod scene;
 mod seat;
+mod security;
 mod selection;
 mod shell;
 mod shm;
@@ -64,7 +65,7 @@ use wm::{Cx, Policy, Rect, Request, WindowId};
 pub use ::backend::OutputInfo;
 pub use kms::{Accel, ClickMethod, DeviceKind, InputConfig, InputDevice, ScrollMethod};
 pub use output::OutputConfig;
-pub use seat::KeymapNames;
+pub use seat::{KeymapNames, Repeat};
 
 pub type ClientId = u64;
 pub type Key = (ClientId, u32);
@@ -84,6 +85,7 @@ pub mod caps {
     pub const GAMMA: Caps = 512;
     pub const OUTPUT_POWER: Caps = 1024;
     pub const SHORTCUTS_INHIBIT: Caps = 2048;
+    pub const SECURITY_CONTEXT: Caps = 4096;
 }
 
 const LISTENER: u64 = 0;
@@ -120,7 +122,7 @@ pub struct State {
     tokens: HashMap<String, bool>,
     cursor: cursor::Cursor,
     cursor_theme: cursor::Theme,
-    presented_feedback: Vec<(Key, OutputId)>,
+    presented_feedback: Vec<(Key, OutputId, bool)>,
     xwayland: Option<xwayland::Xwayland>,
     xwayland_wanted: bool,
     renderer: gfx::Renderer,
@@ -138,6 +140,7 @@ pub struct State {
     serial: u32,
     start: Instant,
     children: Vec<Child>,
+    listeners: Vec<security::Listener>,
     quit: bool,
 }
 
@@ -145,6 +148,7 @@ pub struct Config {
     pub client_caps: fn(&str) -> Caps,
     pub xwayland: bool,
     pub keymap: Option<seat::KeymapNames>,
+    pub repeat: seat::Repeat,
     pub input: kms::Config,
     pub outputs: fn(&OutputInfo, &[OutputInfo]) -> OutputConfig,
 }
@@ -286,8 +290,10 @@ impl State {
             serial: 0,
             start: Instant::now(),
             children: vec![],
+            listeners: vec![],
             quit: false,
         };
+        st.seat.repeat_config = config.repeat;
         seat::initial_keymap(&mut st, config.keymap)?;
         Ok(st)
     }
@@ -358,6 +364,7 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 f if commit::is_fence(st, f) => commit::signaled(st, f),
+                l if security::owns(st, l) => security::ready(st, l, flags),
                 c => client::ready(st, c, flags),
             }
         }
@@ -497,7 +504,7 @@ macro_rules! ignore_requests {
 ignore_requests! {
     wl_callback, wl_keyboard, wl_touch, wl_output, zxdg_output_v1, wp_presentation_feedback, wp_fractional_scale_v1,
     wp_linux_drm_syncobj_timeline_v1, wp_cursor_shape_manager_v1, zwp_idle_inhibitor_v1,
-    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1, zwp_linux_dmabuf_feedback_v1, zwp_pointer_gestures_v1,
+    zwp_relative_pointer_v1, zwp_linux_dmabuf_feedback_v1, zwp_pointer_gestures_v1,
     zwp_pointer_gesture_swipe_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gesture_hold_v1, xdg_dialog_v1,
     xdg_system_bell_v1, ext_image_capture_source_v1, ext_foreign_toplevel_handle_v1, ext_idle_notification_v1,
     ext_workspace_group_handle_v1, zwlr_output_head_v1, zwlr_output_mode_v1, zwp_keyboard_shortcuts_inhibitor_v1,

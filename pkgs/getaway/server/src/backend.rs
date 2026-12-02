@@ -1,4 +1,4 @@
-use backend::{Event, Mode, OutputId};
+use backend::{Event, Leds, Mode, OutputId};
 use kms::Kms;
 use std::{
     error::Error,
@@ -53,6 +53,9 @@ pub trait Backend {
     fn gamma_size(&self, _output: OutputId) -> Option<u32> {
         None
     }
+    fn scanout_formats(&self, _output: OutputId) -> Option<(u64, Vec<(u32, u64)>)> {
+        None
+    }
     fn set_gamma(&mut self, _output: OutputId, _ramps: Option<Vec<u16>>) {}
     fn needs_commit(&self, _output: OutputId) -> bool {
         false
@@ -65,6 +68,7 @@ pub trait Backend {
     }
     fn switch_vt(&mut self, _vt: i32) {}
     fn step_vt(&mut self, _delta: i32) {}
+    fn set_leds(&mut self, _leds: Leds) {}
 }
 
 impl Backend for Kms {
@@ -119,6 +123,10 @@ impl Backend for Kms {
         Kms::gamma_size(self, output)
     }
 
+    fn scanout_formats(&self, output: OutputId) -> Option<(u64, Vec<(u32, u64)>)> {
+        Kms::scanout_formats(self, output).map(|(device, formats)| (device, formats.to_vec()))
+    }
+
     fn set_gamma(&mut self, output: OutputId, ramps: Option<Vec<u16>>) {
         Kms::set_gamma(self, output, ramps)
     }
@@ -141,5 +149,9 @@ impl Backend for Kms {
 
     fn step_vt(&mut self, delta: i32) {
         Kms::step_vt(self, delta)
+    }
+
+    fn set_leds(&mut self, leds: Leds) {
+        Kms::set_leds(self, leds)
     }
 }

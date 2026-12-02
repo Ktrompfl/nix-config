@@ -88,12 +88,20 @@ pub enum OutputEvent {
     GammaFailed(OutputId),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Leds {
+    pub num: bool,
+    pub caps: bool,
+    pub scroll: bool,
+}
+
 #[derive(Debug)]
 pub enum InputEvent {
     Keymap(OwnedFd, u32),
     Key { key: u32, pressed: bool },
     Modifiers([u32; 4]),
     Motion { output: OutputId, x: f64, y: f64 },
+    AbsoluteMotion { x: f64, y: f64 },
     Button { button: u32, pressed: bool },
     Scroll(Scroll),
     PointerLeft,

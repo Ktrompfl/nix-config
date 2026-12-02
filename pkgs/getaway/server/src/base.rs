@@ -59,6 +59,7 @@ const GLOBALS: &[(Interface, u32, Caps)] = &[
     (Interface::ExtForeignToplevelListV1, 1, caps::FOREIGN_TOPLEVEL),
     (Interface::ExtWorkspaceManagerV1, 1, caps::WORKSPACES),
     (Interface::ExtDataControlManagerV1, 1, caps::DATA_CONTROL),
+    (Interface::WpSecurityContextManagerV1, 1, caps::SECURITY_CONTEXT),
 ];
 
 impl wl_display::Handler for State {

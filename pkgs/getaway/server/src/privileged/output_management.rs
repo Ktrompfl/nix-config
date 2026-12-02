@@ -319,9 +319,6 @@ fn validate(st: &State, heads: &HashMap<OutputId, Option<Override>>) -> Option<V
         if let Some(m) = changes.mode {
             changes.mode = Some(*o.info.modes.iter().find(|x| close(x, &m)).unwrap_or(&m));
         }
-        if changes.transform.is_some_and(|t| t > 3) {
-            return None;
-        }
         let (identity, current) = output::override_of(st, &o.info);
         let merged = current.merge(changes);
         let config = merged.apply((st.output_config)(&o.info, &infos));

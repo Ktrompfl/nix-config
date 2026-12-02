@@ -27,7 +27,6 @@ pub struct Theme {
     pub background: Color,
     pub border_focused: Color,
     pub selection: Color,
-    /// The overlay lines (the selected edge, the focus frame) are twice this wide, at least 4.
     pub border_width: i32,
 }
 
@@ -61,8 +60,6 @@ pub struct Arrangement {
     pub focus: Option<WindowId>,
     pub pointer: Option<Rect>,
     pub warps: u64,
-    /// The compositor holds the pointer: no client gets pointer events, and pointer locks and
-    /// confinements are lifted until it lets go.
     pub pointer_held: bool,
 }
 
@@ -110,7 +107,6 @@ pub trait WindowManager {
         vec![]
     }
     fn activate_workspace(&mut self, _name: &str) {}
-    /// The modifiers held down changed; true when that changes the arrangement.
     fn modifiers(&mut self, _mods: Mods) -> bool {
         false
     }

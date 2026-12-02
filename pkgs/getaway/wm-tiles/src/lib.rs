@@ -65,14 +65,12 @@ fn opposite(dir: Dir) -> Dir {
     }
 }
 
-/// Squared distance in pixels from a point to a (possibly zero-width) rectangle.
 fn distance_to((px, py): (i32, i32), r: Rect) -> i64 {
     let dx = i64::from((r.x - px).max(px - r.right()).max(0));
     let dy = i64::from((r.y - py).max(py - r.bottom()).max(0));
     dx * dx + dy * dy
 }
 
-/// Where a move in `dir` from `(px, py)` enters `r`: on its near border, as close as possible.
 fn entry((px, py): (i32, i32), dir: Dir, r: Rect) -> (i32, i32) {
     let (x, y) = (px.clamp(r.x, r.right()), py.clamp(r.y, r.bottom()));
     match dir {
@@ -110,7 +108,6 @@ impl Edge {
         }
     }
 
-    /// The point on this edge's line at `along`, in pixels of `r`.
     fn point(self, along: i32, r: Rect) -> (i32, i32) {
         match self.vertical {
             true => (scale(self.at, r.x, r.w), scale(along, r.y, r.h)),
@@ -339,9 +336,6 @@ impl Space {
         self.sel.filter(|&e| self.valid(e))
     }
 
-    /// The stretch a move in `dir` selects on this workspace. Along the line: the next stretch of
-    /// it past a crossing, or else the line it ends against. Across: the nearest parallel stretch
-    /// that overlaps. None when the move reaches the screen border.
     fn next_edge(&self, e: Edge, dir: Dir) -> Option<Edge> {
         let (vertical, forward) = axis(dir);
         if vertical != e.vertical {
@@ -365,7 +359,6 @@ impl Space {
         self.pieces().into_iter().filter(ahead).min_by_key(offset)
     }
 
-    /// The first (`forward`) or last stretch of a selection.
     fn end_stretch(&self, e: Edge, forward: bool) -> Edge {
         match forward {
             true => Edge { to: self.extend(Edge { to: e.from, ..e }, true).to.min(e.to), ..e },
@@ -373,10 +366,6 @@ impl Space {
         }
     }
 
-    /// Moves one end of the selection one stretch in the arrow's direction, like a text selection
-    /// around the stretch it started with (the anchor): the end that was extended past the anchor
-    /// on the other side shrinks back first, otherwise the end in that direction grows, and where
-    /// the line ends the other end shrinks instead. The anchor moves along when that passes it.
     fn resize_selection(&mut self, e: Edge, forward: bool) -> Edge {
         let inside = e.from <= self.anchor.0 && self.anchor.1 <= e.to;
         let (a0, a1) = if inside { self.anchor } else { (e.from, e.to) };
@@ -398,8 +387,6 @@ impl Space {
         r
     }
 
-    /// The tile a line runs into past the end of `e` in that direction (one of two at a
-    /// crossing: the one nearest the focused tile), or None at the screen border.
     fn beyond(&self, e: Edge, forward: bool) -> Option<usize> {
         let b = if forward { e.to } else { e.from };
         let center = self.tiles.get(self.focus).map(|t| t.area.center());
@@ -449,8 +436,6 @@ impl Space {
         Edge { at: e.at + d, ..e }
     }
 
-    /// The two sides of an edge when together they fill a rectangle: the tiles before and after
-    /// it and the rectangle's extent across the edge.
     fn block(&self, e: Edge) -> Option<Block> {
         let (before, after) = self.touching(e);
         let ax = |i: usize| self.tiles[i].area.axes(e.vertical);
@@ -459,7 +444,6 @@ impl Space {
         (total == i64::from(a1 - a0) * i64::from(e.to - e.from)).then_some((before, after, (a0, a1)))
     }
 
-    /// Moves the tiles of one side from one rectangle to another, keeping how they are arranged.
     fn place_side(&mut self, side: &[usize], vertical: bool, from: [(i32, i32); 2], to: [(i32, i32); 2]) {
         for &i in side {
             let [p0, p1, q0, q1] = self.tiles[i].area.axes(vertical);
@@ -468,11 +452,8 @@ impl Space {
         }
     }
 
-    /// Turns the two sides of an edge a quarter clockwise (or counterclockwise) around the
-    /// rectangle they fill, each keeping its own arrangement and share of the rectangle.
     fn rotate(&mut self, e: Edge, clockwise: bool) -> Option<Edge> {
         let (before, after, (a0, a1)) = self.block(e)?;
-        // clockwise, left goes to the top and the top goes to the right
         let swap = clockwise != e.vertical;
         let first = if swap { a1 - e.at + a0 } else { e.at };
         let cut = lerp(first, (a0, a1), (e.from, e.to));
@@ -486,7 +467,6 @@ impl Space {
         Some(Edge { vertical: !e.vertical, at: cut, from: a0, to: a1 })
     }
 
-    /// Swaps the two sides of an edge across it, each keeping its own arrangement and width.
     fn flip(&mut self, e: Edge) -> Option<Edge> {
         let (before, after, (a0, a1)) = self.block(e)?;
         let at = a0 + a1 - e.at;
@@ -511,10 +491,8 @@ impl Space {
     }
 }
 
-/// The tiles before and after an edge, and the extent across it of the rectangle they fill.
 type Block = (Vec<usize>, Vec<usize>, (i32, i32));
 
-/// An edge on a workspace.
 type Selected = (usize, Edge);
 
 pub struct TileWm {
@@ -529,10 +507,8 @@ pub struct TileWm {
     urgent: Vec<WindowId>,
     active: usize,
     warps: u64,
-    /// The modifier of the bindings, and whether it is held: then the focused window is framed.
     modifier: Mods,
     held: bool,
-    /// The last edge-mode move: its direction, and where it came from and went to.
     back: Option<(Dir, Selected, Selected)>,
 }
 
@@ -556,7 +532,6 @@ impl TileWm {
         }
     }
 
-    /// The focused window; none while an edge has the focus.
     pub fn focused(&self) -> Option<WindowId> {
         let editing = self.spaces[self.active].selection().is_some();
         self.fullscreen[self.active].or_else(|| self.spaces[self.active].focused()).filter(|_| !editing)
@@ -593,8 +568,6 @@ impl TileWm {
         }
     }
 
-    /// Edge mode: the opposite of the last move goes back; otherwise the next stretch on this
-    /// workspace, or at the screen border the nearest one on the next output.
     fn navigate_edges(&mut self, e: Edge, dir: Dir) {
         let here = (self.active, e);
         let back = self.back.and_then(|(d, from, to)| (d == opposite(dir) && to == here).then_some(from));
@@ -620,8 +593,6 @@ impl TileWm {
         }
     }
 
-    /// The stretch on the next output in `dir` nearest to where a move from `from` enters it,
-    /// preferring the given orientation; none when that output shows no separators.
     fn edge_on_output(&self, dir: Dir, from: (i32, i32), vertical: bool) -> Option<(usize, Edge)> {
         let workspace = *self.shown.get(&self.output_towards(dir)?)?;
         let usable = self.usable(workspace);
@@ -631,7 +602,6 @@ impl TileWm {
         Some((workspace, next))
     }
 
-    /// Selects an edge, on another workspace too; that one becomes active.
     fn select(&mut self, (workspace, e): (usize, Edge)) {
         self.set_active(workspace);
         let space = &mut self.spaces[workspace];
@@ -639,7 +609,6 @@ impl TileWm {
         self.warp_pointer();
     }
 
-    /// Makes a workspace active; the one left behind stops editing.
     fn set_active(&mut self, workspace: usize) {
         if workspace != self.active {
             self.spaces[self.active].sel = None;
@@ -670,10 +639,6 @@ impl TileWm {
         self.warp_pointer();
     }
 
-    /// Mod+Ctrl+arrow switches between window and edge: from a window to the edge on that side
-    /// (at the screen border or in fullscreen the nearest edge on the next output); from an edge
-    /// to the window on that side, or along it to the window the line runs into (at the screen
-    /// border the next output, as Mod+arrow does).
     pub fn switch(&mut self, dir: Dir) {
         let (vertical, forward) = axis(dir);
         let space = &self.spaces[self.active];
@@ -707,12 +672,10 @@ impl TileWm {
         }
     }
 
-    /// Turns the two sides of the selected edge a quarter around the rectangle they fill.
     pub fn rotate(&mut self, clockwise: bool) {
         self.edit(|space, e| space.rotate(e, clockwise));
     }
 
-    /// Swaps the two sides of the selected edge across it.
     pub fn flip(&mut self) {
         self.edit(Space::flip);
     }
@@ -764,8 +727,6 @@ impl TileWm {
         self.note_focus();
     }
 
-    /// Focuses the window on the next output nearest to where a move from `from` enters it; of
-    /// equally near ones the most recently focused. An output without windows just becomes active.
     fn focus_output(&mut self, dir: Dir, from: (i32, i32)) {
         self.warp_pointer();
         let Some(o) = self.output_towards(dir) else { return };
@@ -782,7 +743,6 @@ impl TileWm {
         self.activate_output(o);
     }
 
-    /// Where a move in `dir` leaves the focused window: the middle of that side.
     fn exit_point(&self, dir: Dir) -> (i32, i32) {
         let usable = self.usable(self.active);
         let space = &self.spaces[self.active];
@@ -931,7 +891,6 @@ impl TileWm {
         !self.spaces[workspace].has_windows() && self.fullscreen[workspace].is_none()
     }
 
-    /// The separator a line in pixels becomes, `width` wide and centred on it.
     fn separator(line: Rect, vertical: bool, width: i32) -> Rect {
         match vertical {
             true => Rect { x: line.x - width / 2, w: width, ..line },
@@ -939,12 +898,10 @@ impl TileWm {
         }
     }
 
-    /// The selected edge and the focus frame: lines this wide are drawn over windows.
     fn highlight(&self) -> i32 {
         (2 * self.theme.border_width).max(4)
     }
 
-    /// While the modifier is held, a frame over the focused window (or empty tile), inside it.
     fn focus_frame(&self, out: &mut Arrangement) {
         let Some(output) = self.output_showing(self.active).and_then(|o| self.output(o)) else { return };
         let space = &self.spaces[self.active];
@@ -960,7 +917,6 @@ impl TileWm {
     }
 
     fn place(&self, workspace: usize, usable: Rect, out: &mut Arrangement) {
-        // nothing is drawn between tiles: only the selected edge, over the windows
         let (t, space, active) = (&self.theme, &self.spaces[workspace], workspace == self.active);
         for tile in &space.tiles {
             let r = tile.area.pixels(usable);
@@ -1097,7 +1053,6 @@ impl WindowManager for TileWm {
         self.focus_frame(out);
         out.pointer = self.pointer_rect();
         out.warps = self.warps;
-        // holding the modifier means compositor business, the mouse included
         out.pointer_held = self.held;
     }
 }

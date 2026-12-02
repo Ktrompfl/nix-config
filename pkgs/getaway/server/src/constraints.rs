@@ -204,12 +204,28 @@ pub fn active(st: &State) -> Option<(Key, bool)> {
     st.seat.constrained.and_then(|k| Some((k, constraint(st, k)?.lock)))
 }
 
+impl zwp_relative_pointer_manager_v1::Handler for State {
+    fn get_relative_pointer(&mut self, cx: Cx, id: Obj, pointer: u32) {
+        self.client(cx.client).set_data(id.id, pointer);
+    }
+}
+
 pub fn relative_motion(st: &mut State, delta: [f64; 4], usec: u64) {
     let Some((c, _)) = seat::pointer_target(st) else { return };
+    let Some(client) = st.clients.get_mut(&c) else { return };
     let (hi, lo) = ((usec >> 32) as u32, usec as u32);
     let [dx, dy, dx_raw, dy_raw] = delta.map(Fixed::from);
-    st.each_of(c, Interface::ZwpRelativePointerV1, |out, relative| {
-        zwp_relative_pointer_v1::relative_motion(out, relative, hi, lo, dx, dy, dx_raw, dy_raw)
-    });
-    st.each_of(c, Interface::WlPointer, wl_pointer::frame);
+    let relatives = client.objects().filter(|o| o.interface == Interface::ZwpRelativePointerV1);
+    let relatives: Vec<(Obj, u32)> = relatives.map(|o| (o.obj, o.data)).collect();
+    for &(relative, _) in &relatives {
+        zwp_relative_pointer_v1::relative_motion(&mut client.out, relative, hi, lo, dx, dy, dx_raw, dy_raw);
+    }
+    let mut pointers: Vec<u32> = relatives.iter().map(|r| r.1).collect();
+    pointers.sort_unstable();
+    pointers.dedup();
+    for pointer in pointers {
+        if let Some(obj) = client.get(pointer).filter(|o| o.interface == Interface::WlPointer).map(|o| o.obj) {
+            wl_pointer::frame(&mut client.out, obj);
+        }
+    }
 }

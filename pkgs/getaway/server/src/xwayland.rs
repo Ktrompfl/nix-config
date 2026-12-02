@@ -41,18 +41,29 @@ impl Drop for Xwayland {
 }
 
 fn claim(n: u32) -> Option<Xwayland> {
-    let lock = format!("/tmp/.X{n}-lock");
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o444).open(&lock).ok()?;
+    let (lock, path) = (format!("/tmp/.X{n}-lock"), format!("{DIR}/X{n}"));
+    let abstract_socket = UnixListener::bind_addr(&SocketAddr::from_abstract_name(path.as_bytes()).ok()?).ok()?;
+    let create = || OpenOptions::new().write(true).create_new(true).mode(0o444).open(&lock);
+    let mut file = match create() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && stale(&lock) => {
+            log::info!("removing the stale {lock}");
+            let _ = fs::remove_file(&lock);
+            create()
+        }
+        file => file,
+    }
+    .ok()?;
     let _ = writeln!(file, "{:>10}", std::process::id());
-    let path = format!("{DIR}/X{n}");
-    let bind = || {
-        let abstract_socket = UnixListener::bind_addr(&SocketAddr::from_abstract_name(path.as_bytes())?)?;
-        let _ = fs::remove_file(&path);
-        Ok::<_, std::io::Error>([abstract_socket, UnixListener::bind(&path)?])
-    };
-    let sockets = bind().inspect_err(|_| drop(fs::remove_file(&lock))).ok()?;
+    let _ = fs::remove_file(&path);
+    let sockets = UnixListener::bind(&path).map(|s| [abstract_socket, s]);
+    let sockets = sockets.inspect_err(|_| drop(fs::remove_file(&lock))).ok()?;
     let (display, files) = (format!(":{n}"), [lock, path]);
     Some(Xwayland { display, sockets, files, child: None, started: Instant::now(), failures: 0 })
+}
+
+fn stale(lock: &str) -> bool {
+    let pid = fs::read_to_string(lock).ok().and_then(|s| s.trim().parse::<u32>().ok());
+    pid.is_some_and(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
 }
 
 pub fn start(st: &mut State) {

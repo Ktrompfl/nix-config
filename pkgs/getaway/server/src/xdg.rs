@@ -426,8 +426,6 @@ impl zxdg_toplevel_decoration_v1::Handler for State {
     }
 }
 
-// The KDE protocol for GTK 3: every surface is decorated by the server, which in a tiling
-// window manager means not at all.
 impl org_kde_kwin_server_decoration_manager::Handler for State {
     fn create(&mut self, cx: Cx, decoration: Obj, _: u32) {
         use org_kde_kwin_server_decoration::mode::SERVER;
@@ -867,9 +865,6 @@ fn mutable(st: &mut State, cx: Cx) -> Result<&mut Vec<u32>, Error> {
     }
 }
 
-/// A destroyed buffer leaves the icons it was added to. The spec makes that a `no_buffer` error,
-/// but Wine's Wayland driver (11.x, wayland_surface_set_icon_buffer) destroys the old icon buffer
-/// before it replaces the icon, and icons are never drawn here.
 pub fn buffer_gone(st: &mut State, cx: Cx) {
     let id = cx.obj.id;
     let icons: Vec<u32> =

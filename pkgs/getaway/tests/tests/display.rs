@@ -58,13 +58,7 @@ impl Snap {
 }
 
 fn snapshot(comp: &Compositor, output: u32) -> Option<Snap> {
-    let (w, h) = comp.frame_size(output)?;
-    let mut px = Vec::with_capacity((w * h) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            px.push(comp.pixel(output, (x, y)));
-        }
-    }
+    let ((w, h), px) = comp.frame(output)?;
     Some(Snap { w, h, px })
 }
 
@@ -760,6 +754,8 @@ fn check_output_transform(comp: Compositor, t: u32) {
     c.send(w.surface, "attach", args![buffer, 0, 0]);
     c.send(w.surface, "damage_buffer", args![0, 0, logical.0, logical.1]);
     present(&mut c, w.surface);
+    let hint = c.last(w.surface, "preferred_buffer_transform").map(|e| e.uint(0));
+    assert_eq!(hint, (t != 0).then_some(t), "preferred_buffer_transform");
     let mut want = vec![0u32; 800 * 600];
     for ly in 0..logical.1 {
         for lx in 0..logical.0 {
@@ -790,6 +786,26 @@ fn output_rotated_180_maps_the_layout_onto_the_framebuffer() {
 #[test]
 fn output_rotated_270_maps_the_layout_onto_the_framebuffer() {
     check_output_transform(compositor(Options { config: rotated::<3>, ..Default::default() }), 3);
+}
+
+#[test]
+fn output_flipped_maps_the_layout_onto_the_framebuffer() {
+    check_output_transform(compositor(Options { config: rotated::<4>, ..Default::default() }), 4);
+}
+
+#[test]
+fn output_flipped_90_maps_the_layout_onto_the_framebuffer() {
+    check_output_transform(compositor(Options { config: rotated::<5>, ..Default::default() }), 5);
+}
+
+#[test]
+fn output_flipped_180_maps_the_layout_onto_the_framebuffer() {
+    check_output_transform(compositor(Options { config: rotated::<6>, ..Default::default() }), 6);
+}
+
+#[test]
+fn output_flipped_270_maps_the_layout_onto_the_framebuffer() {
+    check_output_transform(compositor(Options { config: rotated::<7>, ..Default::default() }), 7);
 }
 
 #[test]
@@ -1237,6 +1253,56 @@ fn client_fullscreen_covers_exactly_the_output_without_decorations() {
     fit(&mut c, &g, &mut a, RED);
     let _ = tiled;
     expect_frame(&comp, 1, "tiled layout restored", |x, y| Some(tiled.at(x, y)));
+}
+
+#[test]
+fn fullscreen_surfaces_get_a_scanout_tranche_of_only_the_opaque_formats_that_scan_out() {
+    let comp = compositor(Options::default());
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let mut a = Window::new(&mut c, &g, RED);
+    let mut b = Window::new(&mut c, &g, BLUE);
+    fit(&mut c, &g, &mut a, RED);
+    fit(&mut c, &g, &mut b, BLUE);
+    let dmabuf = c.bind("zwp_linux_dmabuf_v1", 6);
+    let feedback = c.send(dmabuf, "get_surface_feedback", args![b.surface]);
+    // counted rather than waited for: waiting for configures can read past a feedback's done
+    let sent = |c: &mut Client, n: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while c.count(feedback, "done") < n {
+            assert!(std::time::Instant::now() < deadline, "feedback {n} never came");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            c.ok();
+        }
+    };
+    sent(&mut c, 1);
+    let flags = |c: &Client| -> Vec<u32> {
+        let from = c.find(feedback, "done").len().saturating_sub(1);
+        let mut groups = vec![vec![]];
+        for e in c.events.iter().filter(|e| e.is(feedback, "tranche_flags") || e.is(feedback, "done")) {
+            match e.name {
+                "done" => groups.push(vec![]),
+                _ => groups.last_mut().unwrap().push(e.uint(0)),
+            }
+        }
+        groups.swap_remove(from)
+    };
+    assert_eq!(flags(&c), [2], "tiled: only the sampling tranche");
+    c.send(b.toplevel, "set_fullscreen", args![None::<Id>]);
+    let cfg = wait_cfg(&mut c, &b, |cfg| cfg.has(FULLSCREEN));
+    respond(&mut c, &g, &mut b, &cfg, BLUE);
+    sent(&mut c, 2);
+    assert_eq!(flags(&c), [1, 2], "fullscreen: a scanout tranche first");
+    let scanout = c.find(feedback, "tranche_target_device");
+    let device = scanout[scanout.len() - 2].array(0);
+    assert_eq!(device, headless::SCANOUT_DEVICE.to_ne_bytes(), "the scanout tranche targets the display device");
+    let formats = c.find(feedback, "tranche_formats");
+    assert!(formats[formats.len() - 2].array(0).len() <= 2, "only opaque formats: XRGB8888 linear");
+    c.send(b.toplevel, "unset_fullscreen", args![]);
+    let cfg = wait_cfg(&mut c, &b, |cfg| !cfg.has(FULLSCREEN) && cfg.size.0 > 0);
+    respond(&mut c, &g, &mut b, &cfg, BLUE);
+    sent(&mut c, 3);
+    assert_eq!(flags(&c), [2], "tiled again: the scanout tranche is withdrawn");
 }
 
 #[test]

@@ -7,12 +7,12 @@ use crate::{
     surface::Role,
     xdg,
 };
-use backend::{Gesture, GestureKind, InputEvent, Scroll};
+use backend::{Gesture, GestureKind, InputEvent, Leds, Scroll};
 use kbvm::{
     Components, GroupIndex, Keycode, ModifierMask,
     lookup::LookupTable,
     state_machine::{self, Direction, StateMachine},
-    xkb::{diagnostic::WriteToLog, rmlvo},
+    xkb::{diagnostic::WriteToLog, keymap::IndicatorMatcher, rmlvo},
 };
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use std::time::{Duration, Instant};
@@ -30,18 +30,19 @@ use wire::{
 };
 use wm::{Hit, Rect};
 
-const REPEAT_DELAY: Duration = Duration::from_millis(600);
-const REPEAT_INTERVAL: Duration = Duration::from_millis(40);
 const ESCAPE: u32 = 0xff1b;
 const RECENT_SERIALS: usize = 16;
 
 #[derive(Default)]
 pub struct Seat {
     keymap: Option<(OwnedFd, u32)>,
+    pub repeat_config: Repeat,
     keymap_text: Option<Vec<u8>>,
     lookup: Option<LookupTable>,
     machine: Option<(StateMachine, state_machine::State, Components)>,
     mods: [u32; 4],
+    indicators: Vec<(&'static str, IndicatorMatcher)>,
+    leds: Leds,
     pub keyboard_focus: Option<Key>,
     pointer_focus: Option<Key>,
     layer_focus: Option<Key>,
@@ -110,7 +111,7 @@ impl wl_seat::Handler for State {
     fn get_keyboard(&mut self, cx: Cx, keyboard: Obj) {
         let c = cx.client;
         if let Some(client) = self.clients.get_mut(&c) {
-            send_keymap(&mut client.out, keyboard, &self.seat.keymap);
+            send_keymap(&mut client.out, keyboard, &self.seat.keymap, self.seat.repeat_config);
         }
         if let Some(focus) = self.seat.keyboard_focus.filter(|f| f.0 == c) {
             let (serial, mods, keys) = (self.next_serial(), self.seat.mods, logical_keys(self));
@@ -123,12 +124,33 @@ impl wl_seat::Handler for State {
     }
 }
 
-fn send_keymap(out: &mut Out, keyboard: Obj, keymap: &Option<(OwnedFd, u32)>) {
+fn send_keymap(out: &mut Out, keyboard: Obj, keymap: &Option<(OwnedFd, u32)>, repeat: Repeat) {
     if let Some((fd, size)) = keymap {
         wl_keyboard::keymap(out, keyboard, wl_keyboard::keymap_format::XKB_V1, fd.as_fd(), *size);
     }
-    let rate = (1000 / REPEAT_INTERVAL.as_millis().max(1)) as i32;
-    wl_keyboard::repeat_info(out, keyboard, rate, REPEAT_DELAY.as_millis() as i32);
+    wl_keyboard::repeat_info(out, keyboard, repeat.rate as i32, repeat.delay as i32);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repeat {
+    pub rate: u32,
+    pub delay: u32,
+}
+
+impl Default for Repeat {
+    fn default() -> Self {
+        Self { rate: 25, delay: 600 }
+    }
+}
+
+impl Repeat {
+    fn delay(self) -> Duration {
+        Duration::from_millis(self.delay.into())
+    }
+
+    fn interval(self) -> Option<Duration> {
+        (self.rate > 0).then(|| Duration::from_micros(1_000_000 / u64::from(self.rate)))
+    }
 }
 
 fn logical_keys(st: &State) -> Vec<u8> {
@@ -173,6 +195,7 @@ pub fn input(st: &mut State, event: InputEvent) {
         }
         InputEvent::Modifiers(mods) => {
             if std::mem::replace(&mut st.seat.mods, mods) != mods {
+                update_leds(st);
                 send_modifiers(st, mods);
                 st.shell.dirty |= st.policy.wm().modifiers(mods[0]);
             }
@@ -180,6 +203,16 @@ pub fn input(st: &mut State, event: InputEvent) {
         InputEvent::Motion { output, x, y } => {
             if let Some(r) = crate::output::find(st, output).map(|o| o.rect) {
                 motion(st, f64::from(r.x) + x, f64::from(r.y) + y);
+            }
+        }
+        InputEvent::AbsoluteMotion { x, y } => {
+            let layout = st.outputs.iter().filter(|o| o.enabled).map(|o| o.rect).reduce(|a, b| a.union(b));
+            let Some(r) = layout else { return };
+            let at = (f64::from(r.x) + x * f64::from(r.w), f64::from(r.y) + y * f64::from(r.h));
+            let distance = |p: (f64, f64)| (p.0 - at.0).hypot(p.1 - at.1);
+            let outputs = st.outputs.iter().filter(|o| o.enabled).map(|o| constraints::clamp(o.rect, at));
+            if let Some((x, y)) = outputs.min_by(|a, b| distance(*a).total_cmp(&distance(*b))) {
+                motion(st, x, y);
             }
         }
         InputEvent::Button { button: b, pressed } => button(st, b, pressed),
@@ -208,10 +241,18 @@ fn keymap(st: &mut State, fd: OwnedFd, size: u32) {
         let state = machine.create_state();
         st.seat.lookup = Some(builder.build_lookup_table());
         st.seat.machine = Some((machine, state, Components::default()));
+        st.seat.indicators = keymap
+            .indicators()
+            .filter_map(|i| {
+                ["Num Lock", "Caps Lock", "Scroll Lock"].into_iter().find(|n| *n == i.name()).map(|n| (n, i.matcher()))
+            })
+            .collect();
+        update_leds(st);
     }
     (st.seat.keymap_text, st.seat.keymap) = (text, Some((fd, size)));
     for client in st.clients.values_mut() {
-        client.each(Interface::WlKeyboard, |out, keyboard| send_keymap(out, keyboard, &st.seat.keymap));
+        let repeat = st.seat.repeat_config;
+        client.each(Interface::WlKeyboard, |out, keyboard| send_keymap(out, keyboard, &st.seat.keymap, repeat));
     }
 }
 
@@ -273,6 +314,7 @@ pub fn session(st: &mut State, active: bool) {
     if let Some((machine, state, components)) = st.seat.machine.as_mut() {
         (*state, *components) = (machine.create_state(), Components::default());
     }
+    update_leds(st);
     match active {
         true => {
             rehover(st);
@@ -285,6 +327,20 @@ pub fn session(st: &mut State, active: bool) {
             set_keyboard_focus(st, None);
             leave_focus(st);
         }
+    }
+}
+
+fn update_leds(st: &mut State) {
+    let [pressed, latched, locked, group] = st.seat.mods;
+    let mut c = Components::default();
+    (c.mods_pressed, c.mods_latched, c.mods_locked) =
+        (ModifierMask(pressed), ModifierMask(latched), ModifierMask(locked));
+    (c.mods, c.group, c.group_locked) =
+        (ModifierMask(pressed | latched | locked), GroupIndex(group), GroupIndex(group));
+    let on = |name| st.seat.indicators.iter().any(|(n, m)| *n == name && m.matches(&c));
+    let leds = Leds { num: on("Num Lock"), caps: on("Caps Lock"), scroll: on("Scroll Lock") };
+    if std::mem::replace(&mut st.seat.leds, leds) != leds {
+        st.backend.set_leds(leds);
     }
 }
 
@@ -303,7 +359,8 @@ fn deliver_key(st: &mut State, key: u32, pressed: bool) {
         && let Some(repeat) = binding(st, st.seat.mods[0], sym)
     {
         st.seat.swallowed.insert(key);
-        st.seat.repeat = repeat.then(|| (key, sym, Instant::now() + REPEAT_DELAY));
+        let repeats = repeat && st.seat.repeat_config.interval().is_some();
+        st.seat.repeat = repeats.then(|| (key, sym, Instant::now() + st.seat.repeat_config.delay()));
         return;
     }
     st.seat.repeat.take_if(|r| r.0 == key);
@@ -346,7 +403,8 @@ pub fn repeat_deadline(st: &State) -> Option<Instant> {
 
 pub fn check_repeat(st: &mut State) {
     let Some((key, sym, due)) = st.seat.repeat.filter(|r| r.2 <= Instant::now()) else { return };
-    st.seat.repeat = Some((key, sym, due + REPEAT_INTERVAL));
+    let Some(interval) = st.seat.repeat_config.interval() else { return st.seat.repeat = None };
+    st.seat.repeat = Some((key, sym, due + interval));
     binding(st, st.seat.mods[0], sym);
 }
 

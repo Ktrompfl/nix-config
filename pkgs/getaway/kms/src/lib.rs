@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use backend::{
-    Event, Flip, Gesture, GestureKind, InputEvent, Mode, OutputEvent, OutputId, OutputInfo, Scroll, ScrollAxis,
+    Event, Flip, Gesture, GestureKind, InputEvent, Leds, Mode, OutputEvent, OutputId, OutputInfo, Scroll, ScrollAxis,
 };
 use drm::Device as _;
 use drm::control::{
@@ -189,8 +189,11 @@ pub struct Kms {
     card: Card,
     gbm: gbm::Device<Card>,
     input: Option<Libinput>,
+    keyboards: Vec<input::Device>,
+    leds: Leds,
     seat_fd: Option<OwnedFd>,
     uevents: Option<OwnedFd>,
+    device: u64,
     formats: Vec<(u32, u64)>,
     outputs: Vec<Output>,
     events: Vec<Event>,
@@ -239,12 +242,16 @@ impl Kms {
         let seat_fd = session.borrow_mut().seat.as_mut().and_then(|s| s.get_fd().ok()?.try_clone_to_owned().ok());
         let uevents = uevent_socket().inspect_err(|e| log::warn!("no hotplug events: {e}")).ok();
         let (outputs, events, formats) = (vec![], vec![], formats.to_vec());
+        let device = rustix::fs::fstat(&card.0).map_or(0, |s| s.st_rdev);
         let mut kms = Self {
+            device,
             config,
             session,
             card,
             gbm,
             input,
+            keyboards: vec![],
+            leds: Leds::default(),
             seat_fd,
             uevents,
             formats,
@@ -503,6 +510,11 @@ impl Kms {
         Some((plane.size.0 as i32, plane.size.1 as i32))
     }
 
+    pub fn scanout_formats(&self, id: OutputId) -> Option<(u64, &[(u32, u64)])> {
+        let o = self.output(id).filter(|o| o.enabled)?;
+        Some((self.device, &o.formats))
+    }
+
     pub fn gamma_size(&self, id: OutputId) -> Option<u32> {
         self.output(id)?.gamma_size
     }
@@ -732,7 +744,18 @@ impl Kms {
         let mut push = |event| events.push(Event::Input(event));
         for event in input.by_ref() {
             match event {
-                input::Event::Device(DeviceEvent::Added(added)) => configure_device(added.device(), self.config),
+                input::Event::Device(DeviceEvent::Added(added)) => {
+                    let mut device = added.device();
+                    configure_device(device.clone(), self.config);
+                    if device.has_capability(DeviceCapability::Keyboard) {
+                        device.led_update(led(self.leds));
+                        self.keyboards.push(device);
+                    }
+                }
+                input::Event::Device(DeviceEvent::Removed(removed)) => {
+                    let device = removed.device();
+                    self.keyboards.retain(|k| *k != device);
+                }
                 input::Event::Keyboard(KeyboardEvent::Key(key)) => {
                     let pressed = key.key_state() == KeyState::Pressed;
                     if key.seat_key_count() == u32::from(pressed) {
@@ -742,6 +765,9 @@ impl Kms {
                 input::Event::Pointer(PointerEvent::Motion(m)) => {
                     let delta = [m.dx(), m.dy(), m.dx_unaccelerated(), m.dy_unaccelerated()];
                     push(InputEvent::RelativeMotion { delta, usec: m.time_usec() });
+                }
+                input::Event::Pointer(PointerEvent::MotionAbsolute(m)) => {
+                    push(InputEvent::AbsoluteMotion { x: m.absolute_x_transformed(1), y: m.absolute_y_transformed(1) })
                 }
                 input::Event::Pointer(PointerEvent::Button(b)) => {
                     let pressed = b.button_state() == ButtonState::Pressed;
@@ -765,9 +791,22 @@ impl Kms {
         Ok(())
     }
 
+    pub fn set_leds(&mut self, leds: Leds) {
+        self.leds = leds;
+        self.keyboards.iter_mut().for_each(|k| k.led_update(led(leds)));
+    }
+
     pub fn outputs(&self) -> Vec<OutputInfo> {
         self.outputs.iter().map(Output::info).collect()
     }
+}
+
+fn led(leds: Leds) -> input::Led {
+    let mut led = input::Led::empty();
+    led.set(input::Led::NUMLOCK, leds.num);
+    led.set(input::Led::CAPSLOCK, leds.caps);
+    led.set(input::Led::SCROLLLOCK, leds.scroll);
+    led
 }
 
 fn mode(m: &DrmMode) -> Mode {

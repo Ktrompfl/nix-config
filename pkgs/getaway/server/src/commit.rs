@@ -76,17 +76,33 @@ pub fn signaled(st: &mut State, token: u64) {
 }
 
 fn advance(st: &mut State, key: Key) {
+    let mut latched = false;
     loop {
         let now = monotonic_ns();
-        let Some(s) = st.surfaces.get(&key) else { return };
-        let ready = s.queue.front().and_then(|q| latchable(q, s)).is_some_and(|t| latch_at(st, key, t, now) <= now);
+        let Some(s) = st.surfaces.get(&key) else { break };
+        let ready =
+            s.queue.front().and_then(|q| latchable(st, key, q, s)).is_some_and(|t| latch_at(st, key, t, now) <= now);
         if !ready {
-            return;
+            break;
         }
         let q = st.surfaces.get_mut(&key).and_then(|s| s.queue.pop_front()).expect("ready implies a queued commit");
         st.profile.commit();
         surface::latch(st, key, q.pending);
+        latched = true;
     }
+    if latched && st.surfaces.get(&key).is_some_and(|s| s.queue.is_empty()) {
+        let mut at = key;
+        while let Some(parent) = surface::parent_of(st, at) {
+            at = (key.0, parent);
+            advance(st, at);
+        }
+    }
+}
+
+fn children_drained(st: &State, client: crate::ClientId, pending: &Pending) -> bool {
+    pending.subsurfaces.iter().all(|(child, p)| {
+        st.surfaces.get(&(client, *child)).is_none_or(|s| s.queue.is_empty()) && children_drained(st, client, p)
+    })
 }
 
 pub fn barrier(st: &State, key: Key) -> Vec<(OutputId, u64)> {
@@ -111,8 +127,9 @@ pub fn presented(st: &mut State, output: OutputId) {
     waiting.into_iter().for_each(|k| advance(st, k));
 }
 
-fn latchable(q: &Queued, s: &surface::Surface) -> Option<u64> {
-    (q.fences.is_empty() && !(q.pending.fifo_wait && !s.barrier.is_empty())).then_some(q.pending.timestamp.unwrap_or(0))
+fn latchable(st: &State, key: Key, q: &Queued, s: &surface::Surface) -> Option<u64> {
+    let blocked = !q.fences.is_empty() || (q.pending.fifo_wait && !s.barrier.is_empty());
+    (!blocked && children_drained(st, key.0, &q.pending)).then_some(q.pending.timestamp.unwrap_or(0))
 }
 
 fn latch_at(st: &State, key: Key, target: u64, now: u64) -> u64 {
@@ -134,7 +151,9 @@ fn next_vblank(st: &State, key: Key, now: u64) -> Option<(u64, u64)> {
 }
 
 fn due(st: &State, now: u64) -> impl Iterator<Item = (Key, u64)> + '_ {
-    st.surfaces.iter().filter_map(move |(&key, s)| Some((key, latch_at(st, key, latchable(s.queue.front()?, s)?, now))))
+    st.surfaces
+        .iter()
+        .filter_map(move |(&key, s)| Some((key, latch_at(st, key, latchable(st, key, s.queue.front()?, s)?, now))))
 }
 
 pub fn check(st: &mut State) {

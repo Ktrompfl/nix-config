@@ -72,7 +72,8 @@ impl ext_image_copy_capture_manager_v1::Handler for State {
 
     fn create_pointer_cursor_session(&mut self, cx: Cx, session: Obj, source: u32, _: u32) {
         let source = capture_source(self, (cx.client, source));
-        let size = render::ops(self, Source::Cursor((cx.client, session.id)), &[]).map_or((1, 1), |ops| ops.size());
+        let image = placement(self, source).and_then(|(_, scale)| render::cursor_ops(self, scale));
+        let size = image.map_or((1, 1), |ops| ops.size());
         let cursor = CursorSession { obj: session, source, size, shown: None, captured: false };
         self.set((cx.client, session.id), cursor);
         self.render_dirty = true;
@@ -104,9 +105,10 @@ pub fn cursors(st: &mut State) {
     if keys.is_empty() {
         return;
     }
-    let image = render::ops(st, Source::Cursor(keys[0]), &[]).filter(|_| !session_lock::locked(st));
+    let locked = session_lock::locked(st);
     for key in keys {
         let Some(&CursorSession { source, .. }) = st.get(key) else { continue };
+        let image = render::ops(st, Source::Cursor(key), &[]).filter(|_| !locked);
         let shown = image.as_ref().zip(st.seat.pointer()).and_then(|(i, (x, y))| {
             let (bounds, ((ox, oy), scale)) = (source_size(st, source)?, placement(st, source)?);
             let at = |v: f64, origin: i32| ((v - f64::from(origin)) * scale).round() as i32;
@@ -133,13 +135,14 @@ pub fn cursors(st: &mut State) {
             }
             (None, None) => {}
         });
-    }
-    let Some(ops) = image else { return };
-    for key in sessions(st, |s| matches!(s.source, Source::Cursor(_))) {
-        if let Some(s) = st.get::<Session>(key) {
-            frames(st, s.source, &ops);
+        if let Some(ops) = image {
+            frames(st, Source::Cursor(key), &ops);
         }
     }
+}
+
+pub fn cursor_scale(st: &State, key: Key) -> Option<f64> {
+    placement(st, st.get::<CursorSession>(key)?.source).map(|(_, scale)| scale)
 }
 
 fn create_session(st: &mut State, cx: Cx, obj: Obj, source: Source, cursors: bool) {

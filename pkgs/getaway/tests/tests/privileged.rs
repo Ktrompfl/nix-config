@@ -1171,6 +1171,25 @@ fn apply_sets_scale_and_transform_and_wl_output_follows() {
 }
 
 #[test]
+fn apply_accepts_flipped_transforms() {
+    let comp = Compositor::new();
+    let mut c = comp.connect();
+    let output = c.bind("wl_output", 4);
+    let mut heads = Heads::bind(&mut c);
+    let head = heads.heads(&c)[0];
+    for t in 4..8 {
+        let config = heads.config(&mut c);
+        let configured = c.send(config, "enable_head", args![head]);
+        c.send(configured, "set_transform", args![t]);
+        c.send(config, "apply", args![]);
+        assert_eq!(Heads::result(&mut c, config), "succeeded", "transform {t}");
+        heads.next(&mut c);
+        assert_eq!(c.last(head, "transform").unwrap().int(0), t);
+        assert_eq!(c.last(output, "geometry").unwrap().int(7), t);
+    }
+}
+
+#[test]
 fn apply_switches_to_another_listed_mode() {
     let comp = Compositor::new();
     change(&comp, two_mode_info());

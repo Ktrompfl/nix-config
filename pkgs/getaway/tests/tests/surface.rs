@@ -968,6 +968,42 @@ fn synchronized_commit_does_not_overtake_a_queued_one() {
     assert_eq!(rgb(&comp, (120, 120)), BLUE & 0xffffff, "an older queued commit overwrote a newer one");
 }
 
+#[test]
+fn parent_commit_waits_for_a_synchronized_child_with_queued_commits() {
+    let comp = Compositor::new();
+    let mut s = Scene::new(&comp);
+    let (child, sub) = s.sub(s.w.surface, (100, 100), (50, 50), RED);
+    s.c.send(sub, "set_desync", args![]);
+    s.present();
+    let timing = s.c.bind_latest("wp_commit_timing_manager_v1");
+    let timer = s.c.send(timing, "get_timer", args![child]);
+    let target = now_ns() + 400_000_000;
+    let green = s.buffer((50, 50), GREEN);
+    s.c.send(child, "attach", args![green, 0, 0]);
+    timestamp(&mut s.c, timer, target);
+    s.c.send(child, "commit", args![]);
+    s.c.send(sub, "set_sync", args![]);
+    let blue = s.buffer((50, 50), BLUE);
+    s.c.send(child, "attach", args![blue, 0, 0]);
+    s.c.send(child, "commit", args![]);
+    let yellow = s.buffer(s.w.size, YELLOW);
+    s.c.send(s.w.surface, "attach", args![yellow, 0, 0]);
+    s.c.send(s.w.surface, "damage_buffer", args![0, 0, s.w.size.0, s.w.size.1]);
+    s.c.send(s.w.surface, "commit", args![]);
+    s.tick();
+    s.tick();
+    assert!(now_ns() < target, "the test machine was too slow to observe the wait");
+    assert_eq!(rgb(&comp, (10, 10)), BG, "the parent latched before its synchronized child could");
+    assert_eq!(rgb(&comp, (120, 120)), RED & 0xffffff);
+    while now_ns() < target + 100_000_000 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    s.tick();
+    s.present();
+    assert_eq!(rgb(&comp, (10, 10)), YELLOW & 0xffffff);
+    assert_eq!(rgb(&comp, (120, 120)), BLUE & 0xffffff);
+}
+
 // wl_region
 
 #[test]

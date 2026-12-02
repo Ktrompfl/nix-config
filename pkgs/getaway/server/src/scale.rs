@@ -144,7 +144,10 @@ fn update_surfaces(st: &mut State, resync: bool) {
         let rect = rects.get(&key).copied();
         let on = st.outputs.iter().filter(|o| o.in_layout() && rect.is_some_and(|r| !o.rect.intersect(r).is_empty()));
         let outputs: Vec<OutputId> = on.clone().map(|o| o.id).collect();
-        let preferred = on.map(|o| o.scale).reduce(f64::max).unwrap_or(default);
+        let preferred = on.clone().map(|o| o.scale).reduce(f64::max).unwrap_or(default);
+        let mut transforms = on.map(|o| o.transform);
+        let first = transforms.next().unwrap_or(0);
+        let transform = if transforms.all(|t| t == first) { first } else { 0 };
         let obj = Obj { id: key.1, version: s.version };
         if resync || s.outputs != outputs {
             let bound = bound.entry(key.0).or_insert_with(|| client.outputs());
@@ -157,6 +160,9 @@ fn update_surfaces(st: &mut State, resync: bool) {
         let scale = preferred.ceil() as i32;
         if std::mem::replace(&mut s.buffer_scale_sent, scale) != scale {
             wl_surface::preferred_buffer_scale(&mut client.out, obj, scale);
+        }
+        if std::mem::replace(&mut s.buffer_transform_sent, transform) != transform {
+            wl_surface::preferred_buffer_transform(&mut client.out, obj, transform);
         }
         s.preferred_scale = preferred;
         let fraction = (preferred * 120.0).round() as u32;

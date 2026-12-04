@@ -95,9 +95,17 @@ pub struct Leds {
     pub scroll: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeymapNames {
+    pub layout: &'static str,
+    pub variant: &'static str,
+    pub options: &'static [&'static str],
+}
+
 #[derive(Debug)]
 pub enum InputEvent {
     Keymap(OwnedFd, u32),
+    ActiveKeymap(Option<KeymapNames>),
     Key { key: u32, pressed: bool },
     Modifiers([u32; 4]),
     Motion { output: OutputId, x: f64, y: f64 },

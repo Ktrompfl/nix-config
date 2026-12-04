@@ -50,6 +50,10 @@ fn input(device: &InputDevice) -> InputConfig {
             InputConfig { tap: Some(true), natural_scroll: Some(false), accel: flat, ..Default::default() }
         }
         DeviceKind::Pointer => InputConfig { accel: flat, ..Default::default() },
+        DeviceKind::Keyboard if device.name == "AT Translated Set 2 keyboard" => InputConfig {
+            keymap: Some(KeymapNames { layout: "de", variant: "qwerty", options: &["caps:escape"] }),
+            ..Default::default()
+        },
         _ => InputConfig::default(),
     }
 }

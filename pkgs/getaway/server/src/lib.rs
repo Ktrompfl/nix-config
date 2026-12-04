@@ -62,10 +62,11 @@ use std::{
 use wire::Out;
 use wm::{Cx, Policy, Rect, Request, WindowId};
 
+pub use ::backend::KeymapNames;
 pub use ::backend::OutputInfo;
 pub use kms::{Accel, ClickMethod, DeviceKind, InputConfig, InputDevice, ScrollMethod};
 pub use output::OutputConfig;
-pub use seat::{KeymapNames, Repeat};
+pub use seat::Repeat;
 
 pub type ClientId = u64;
 pub type Key = (ClientId, u32);
@@ -147,7 +148,7 @@ pub struct State {
 pub struct Config {
     pub client_caps: fn(&str) -> Caps,
     pub xwayland: bool,
-    pub keymap: Option<seat::KeymapNames>,
+    pub keymap: Option<KeymapNames>,
     pub repeat: seat::Repeat,
     pub input: kms::Config,
     pub outputs: fn(&OutputInfo, &[OutputInfo]) -> OutputConfig,

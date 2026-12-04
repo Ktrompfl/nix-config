@@ -7,7 +7,7 @@ use crate::{
     surface::Role,
     xdg,
 };
-use backend::{Gesture, GestureKind, InputEvent, Leds, Scroll};
+use backend::{Gesture, GestureKind, InputEvent, KeymapNames, Leds, Scroll};
 use kbvm::{
     Components, GroupIndex, Keycode, ModifierMask,
     lookup::LookupTable,
@@ -36,6 +36,8 @@ const RECENT_SERIALS: usize = 16;
 #[derive(Default)]
 pub struct Seat {
     keymap: Option<(OwnedFd, u32)>,
+    default_keymap: Option<KeymapNames>,
+    compiled: Vec<(Option<KeymapNames>, OwnedFd, u32)>,
     pub repeat_config: Repeat,
     keymap_text: Option<Vec<u8>>,
     lookup: Option<LookupTable>,
@@ -174,16 +176,14 @@ fn pointers(st: &mut State, c: ClientId, f: impl Fn(&mut Out, Obj)) {
     });
 }
 
-#[derive(Clone, Copy)]
-pub struct KeymapNames {
-    pub layout: &'static str,
-    pub variant: &'static str,
-    pub options: &'static [&'static str],
-}
-
 pub fn input(st: &mut State, event: InputEvent) {
     match event {
         InputEvent::Keymap(fd, size) => keymap(st, fd, size),
+        InputEvent::ActiveKeymap(names) => {
+            if let Err(e) = select_keymap(st, names) {
+                log::warn!("cannot switch keymap to {names:?}: {e}");
+            }
+        }
         InputEvent::Key { key, pressed } => {
             idle_notify::activity(st);
             if toggle(&mut st.seat.down, key, pressed) {
@@ -254,9 +254,31 @@ fn keymap(st: &mut State, fd: OwnedFd, size: u32) {
         let repeat = st.seat.repeat_config;
         client.each(Interface::WlKeyboard, |out, keyboard| send_keymap(out, keyboard, &st.seat.keymap, repeat));
     }
+    if st.backend.computes_modifiers() && st.seat.mods != [0; 4] {
+        input(st, InputEvent::Modifiers([0; 4]));
+    }
 }
 
 pub fn initial_keymap(st: &mut State, names: Option<KeymapNames>) -> std::io::Result<()> {
+    st.seat.default_keymap = names;
+    select_keymap(st, None)
+}
+
+fn select_keymap(st: &mut State, names: Option<KeymapNames>) -> std::io::Result<()> {
+    let names = names.or(st.seat.default_keymap);
+    let (fd, size) = match st.seat.compiled.iter().find(|(n, ..)| *n == names) {
+        Some((_, fd, size)) => (fd.try_clone()?, *size),
+        None => {
+            let (fd, size) = compile_keymap(names)?;
+            st.seat.compiled.push((names, fd.try_clone()?, size));
+            (fd, size)
+        }
+    };
+    keymap(st, fd, size);
+    Ok(())
+}
+
+fn compile_keymap(names: Option<KeymapNames>) -> std::io::Result<(OwnedFd, u32)> {
     let text = match names {
         Some(names) => {
             let groups = [rmlvo::Group { layout: names.layout, variant: names.variant }];
@@ -271,8 +293,7 @@ pub fn initial_keymap(st: &mut State, names: Option<KeymapNames>) -> std::io::Re
     let fd = memfd_create("getaway-keymap", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
     File::from(fd.try_clone()?).write_all_at(&text, 0)?;
     fcntl_add_seals(&fd, SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW)?;
-    keymap(st, fd, text.len() as u32);
-    Ok(())
+    Ok((fd, text.len() as u32))
 }
 
 fn read_keymap(fd: &OwnedFd, size: u32) -> Option<Vec<u8>> {

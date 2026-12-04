@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use backend::{
-    Event, Flip, Gesture, GestureKind, InputEvent, Leds, Mode, OutputEvent, OutputId, OutputInfo, Scroll, ScrollAxis,
+    Event, Flip, Gesture, GestureKind, InputEvent, KeymapNames, Leds, Mode, OutputEvent, OutputId, OutputInfo, Scroll,
+    ScrollAxis,
 };
 use drm::Device as _;
 use drm::control::{
@@ -82,6 +83,7 @@ pub struct InputConfig {
     pub scroll_button: Option<u32>,
     pub click_method: Option<ClickMethod>,
     pub scroll_factor: Option<f64>,
+    pub keymap: Option<KeymapNames>,
 }
 
 pub type Config = fn(&InputDevice) -> InputConfig;
@@ -189,7 +191,8 @@ pub struct Kms {
     card: Card,
     gbm: gbm::Device<Card>,
     input: Option<Libinput>,
-    keyboards: Vec<input::Device>,
+    keyboards: Vec<(input::Device, Option<KeymapNames>)>,
+    active_keymap: Option<KeymapNames>,
     leds: Leds,
     seat_fd: Option<OwnedFd>,
     uevents: Option<OwnedFd>,
@@ -251,6 +254,7 @@ impl Kms {
             gbm,
             input,
             keyboards: vec![],
+            active_keymap: None,
             leds: Leds::default(),
             seat_fd,
             uevents,
@@ -746,19 +750,25 @@ impl Kms {
             match event {
                 input::Event::Device(DeviceEvent::Added(added)) => {
                     let mut device = added.device();
-                    configure_device(device.clone(), self.config);
+                    let keymap = configure_device(device.clone(), self.config);
                     if device.has_capability(DeviceCapability::Keyboard) {
                         device.led_update(led(self.leds));
-                        self.keyboards.push(device);
+                        self.keyboards.push((device, keymap));
                     }
                 }
                 input::Event::Device(DeviceEvent::Removed(removed)) => {
                     let device = removed.device();
-                    self.keyboards.retain(|k| *k != device);
+                    self.keyboards.retain(|(k, _)| *k != device);
                 }
                 input::Event::Keyboard(KeyboardEvent::Key(key)) => {
                     let pressed = key.key_state() == KeyState::Pressed;
                     if key.seat_key_count() == u32::from(pressed) {
+                        let device = key.device();
+                        let keymap = self.keyboards.iter().find(|(k, _)| *k == device).and_then(|(_, m)| *m);
+                        if pressed && keymap != self.active_keymap {
+                            self.active_keymap = keymap;
+                            push(InputEvent::ActiveKeymap(keymap));
+                        }
                         push(InputEvent::Key { key: key.key(), pressed })
                     }
                 }
@@ -793,7 +803,7 @@ impl Kms {
 
     pub fn set_leds(&mut self, leds: Leds) {
         self.leds = leds;
-        self.keyboards.iter_mut().for_each(|k| k.led_update(led(leds)));
+        self.keyboards.iter_mut().for_each(|(k, _)| k.led_update(led(leds)));
     }
 
     pub fn outputs(&self) -> Vec<OutputInfo> {
@@ -874,7 +884,7 @@ fn scroll<E: PointerScrollEvent + EventTrait>(
     InputEvent::Scroll(Scroll { source, axes: [axis(Axis::Vertical), axis(Axis::Horizontal)] })
 }
 
-fn configure_device(mut device: input::Device, config: Config) {
+fn configure_device(mut device: input::Device, config: Config) -> Option<KeymapNames> {
     let c = config(&describe(&device));
     log::info!("input device {:?}: {c:?}", describe(&device));
     let mode = if c.disabled { SendEventsMode::DISABLED } else { SendEventsMode::ENABLED };
@@ -897,6 +907,7 @@ fn configure_device(mut device: input::Device, config: Config) {
         let _ = device.config_accel_set_profile(profile);
         let _ = device.config_accel_set_speed(speed);
     }
+    c.keymap
 }
 
 fn card_path(render_node: u64) -> Result<PathBuf> {

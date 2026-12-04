@@ -1145,3 +1145,32 @@ fn key_repeat_comes_from_the_configuration() {
     let ri = c.last(seat.keyboard, "repeat_info").expect("repeat_info");
     assert_eq!((ri.int(0), ri.int(1)), (40, 250));
 }
+
+#[test]
+fn active_keymap_switches_the_clients_keymap_and_clears_modifiers() {
+    const KEY_LEFTSHIFT: u32 = 42;
+    let comp = Compositor::new();
+    let mut a = App::new(&comp, 0xff0000ff);
+    at(&comp, LEFT);
+    a.c.roundtrip();
+    let kb = a.seat.keyboard;
+    let keymap = |c: &Client, m: usize| {
+        let e = of(c, kb, m).into_iter().rfind(|e| e.is(kb, "keymap")).expect("keymap");
+        read_fd(e.fd(1), e.uint(2) as usize)
+    };
+    let us = keymap(&a.c, 0);
+    comp.input(key(KEY_LEFTSHIFT, true));
+    a.c.roundtrip();
+    let m = a.c.mark();
+    let de = server::KeymapNames { layout: "de", variant: "", options: &[] };
+    comp.input(InputEvent::ActiveKeymap(Some(de)));
+    a.c.roundtrip();
+    let events = of(&a.c, a.seat.keyboard, m);
+    assert_eq!(names(&events), ["keymap", "repeat_info", "modifiers"]);
+    assert_eq!(events[2].uint(1), 0, "shift is no longer depressed");
+    assert_ne!(keymap(&a.c, m), us);
+    let m = a.c.mark();
+    comp.input(InputEvent::ActiveKeymap(None));
+    a.c.roundtrip();
+    assert_eq!(keymap(&a.c, m), us, "None falls back to the configured keymap");
+}

@@ -42,7 +42,7 @@ pub fn render(st: &mut State) {
     if due.is_empty() && dark.is_empty() {
         return;
     }
-    let mut items = scene::build(st);
+    let mut items = scene::build(st, true);
     items.extend(crate::dnd::icon(st));
     for id in dark {
         if let Some(ops) = ops(st, Source::Output(id), &items) {
@@ -113,7 +113,8 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
         position: *position,
     });
     let scanout = candidate.as_ref().and_then(|b| Some((b.serial, b.dmabuf()?)));
-    let frame_info = Frame { scanout, keep: changed.is_empty(), cursor, tearing: tearing(st, id) };
+    let tearing = tearing(st, id);
+    let frame_info = Frame { scanout, keep: changed.is_empty(), cursor, tearing };
     let submitted = st.renderer.submitted();
     let o = st.outputs.iter_mut().find(|o| o.id == id).expect("rendered output exists");
     let (renderer, targets, damage) = (&mut st.renderer, &mut st.scanout_targets, &mut o.damage);
@@ -138,6 +139,7 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
             o.cursor_shown = cursor_state;
             o.render_cost = (o.render_cost * 7 + start.elapsed() + o.gpu_cost) / 8;
             o.gpu_frame = rendered.map(|seq| (seq, start)).or(o.gpu_frame);
+            o.aimed = o.next_vblank.filter(|&vblank| !o.vrr && !tearing && start <= vblank);
             true
         }
         Err(e) => {
@@ -258,7 +260,7 @@ pub fn freeze_mirrors(st: &mut State, freeze: bool) {
             st.renderer.free(tex);
         }
     }
-    let scene = scene::build(st);
+    let scene = scene::build(st, false);
     for (id, source) in mirrors {
         let captured = output_ops(st, source, &scene).and_then(|ops| {
             let (w, h) = ops.size();
@@ -504,13 +506,15 @@ fn tearing(st: &State, output: OutputId) -> bool {
 pub fn frame_done(st: &mut State, output: OutputId, flip: Option<backend::Flip>) {
     use wire::wp_presentation_feedback::{self as feedback, kind};
     gpu_done(st);
-    st.profile.presented(output);
     let (now_sec, now_nsec) = crate::monotonic();
     let now = std::time::Duration::new(now_sec, now_nsec);
+    let flipped = flip.map(|flip| Instant::now() - now.saturating_sub(flip.time));
+    let late = |o: &mut output::Output| o.aimed.take().zip(flipped).is_some_and(|(a, f)| f > a + o.period() / 2);
+    let missed = output::find_mut(st, output).is_some_and(late);
+    st.profile.presented(output, missed);
     let Some(o) = output::find_mut(st, output) else { return };
     o.frames += 1;
-    if let Some(flip) = flip {
-        let flipped = Instant::now() - now.saturating_sub(flip.time);
+    if let Some(flipped) = flipped {
         o.next_vblank = Some(flipped + o.period());
     }
     let msc = flip.map_or(o.frames, |f| f.sequence);

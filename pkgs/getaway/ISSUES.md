@@ -161,6 +161,20 @@ selection, Mod+R rotates, Mod+Ctrl+arrow returns to a window). The selected
 edge is drawn in `Arrangement::overlay`, above windows. Arrow keys no longer
 move the hidden tile focus while a window is fullscreen.
 
+Changed 2026-12-04 in `wm-tiles`: templates are gone. A new window splits
+the focused tile along its longer side (the largest tile once the focused
+one would drop below twice the minimum size); a closed tile goes to the
+side with the fewest neighbours that fit, ties to the most recently
+focused, which also takes the focus. Edges are selected per segment
+between any two junctions (T or crossing); Mod+Ctrl+arrow selects exactly
+the window's side. A selection moves smoothly when no window on either side
+overhangs it; when exactly one window on one side overhangs it, flush with
+one of its ends, Mod+Shift+arrow towards that window pushes the edge
+through it in one jump (that window keeps the rest, the other side grows
+across). Selections that can do neither are skipped when walking or
+growing. Every real pointer motion is reported to the WM, so moving inside
+the window an edge was taken from returns focus to it.
+
 Resolved 2026-12-02 from the deviations list: dmabuf surface feedback gets a
 scanout tranche (the display device and the primary plane's opaque formats
 that the renderer imports) while the surface fills a fullscreen window

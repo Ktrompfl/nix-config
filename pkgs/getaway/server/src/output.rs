@@ -92,6 +92,7 @@ pub struct Output {
     pub render_cost: Duration,
     pub gpu_cost: Duration,
     pub gpu_frame: Option<(u64, Instant)>,
+    pub aimed: Option<Instant>,
     pub scanout: Option<u64>,
     pub retry: Option<Instant>,
     workspaces: Vec<usize>,

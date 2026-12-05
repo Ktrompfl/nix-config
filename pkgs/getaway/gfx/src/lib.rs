@@ -3,7 +3,7 @@
 mod vulkan;
 
 pub use geom::{Color, Rect};
-pub use vulkan::{Destination, Dmabuf, Frame, Op, Plane, Renderer, TexId, attach_fence};
+pub use vulkan::{Destination, Dmabuf, Frame, Op, Plane, Renderer, TexId, attach_fence, display_rank};
 
 pub trait Source {
     fn size(&self) -> (i32, i32);

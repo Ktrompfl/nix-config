@@ -5,17 +5,12 @@ use wm::{
     ALT, Bindings, CTRL, Dir, LOGO, SHIFT, Theme,
     key::{self, DIGITS},
 };
-use wm_tiles::{Template, TileWm};
+use wm_tiles::TileWm;
 
 pub type Wm = TileWm;
 
 pub fn wm(theme: Theme) -> Wm {
-    TileWm::new(theme, templates(), modifier())
-}
-
-pub fn templates() -> Vec<Template> {
-    let templates: [&[&str]; 2] = [&["ABC"], &["AAB", "DEB", "DCC"]];
-    templates.iter().map(|t| Template::parse(t).expect("templates are made of rectangles")).collect()
+    TileWm::new(theme, modifier())
 }
 
 const RESIZE_STEP: i32 = 10;
@@ -131,7 +126,6 @@ pub fn bindings(b: &mut Bindings<Wm>) {
     b.bind(m, key::R, |wm, _| wm.rotate(true));
     b.bind(m | SHIFT, key::R, |wm, _| wm.rotate(false));
     b.bind(m, key::M, |wm, _| wm.flip());
-    b.bind(m, key::T, |wm, _| wm.next_template());
     b.repeat(m, key::TAB, |wm, _| wm.focus_previous());
     b.bind(m, key::C, |wm, _| wm.warp_pointer());
     b.bind(m | SHIFT, key::E, |_, cx| cx.quit());

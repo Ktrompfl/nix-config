@@ -57,3 +57,30 @@ fn rotated_frames_map_logical_space_onto_the_framebuffer() {
     renderer.render(&ops, frame, Destination::Memory(&mut out), None).unwrap();
     assert_eq!((out[0], out[31]), (0xff00ff00, 0xffff0000));
 }
+
+#[test]
+fn staging_memory_is_returned_after_a_large_upload() {
+    let Ok(mut renderer) = Renderer::new() else { return };
+    let large = Pixels { data: vec![0xffff0000; 1024 * 1024], width: 1024, height: 1024 };
+    let tex = renderer.upload(None, &large).unwrap();
+    let (frame, dst) = (Frame { size: (4, 4), transform: 0 }, Rect::new(0, 0, 4, 4));
+    let draw = [Op::Texture { tex, source: [0.0, 0.0, 4.0, 4.0], transform: 0, dst, clip: dst, alpha: 1.0 }];
+    let mut out = vec![0; 16];
+    renderer.render(&draw, frame, Destination::Memory(&mut out), None).unwrap();
+    let before = renderer.staging_size();
+    assert!(before >= 4 << 20);
+    for _ in 0..1000 {
+        renderer.render(&draw, frame, Destination::Memory(&mut out), None).unwrap();
+    }
+    assert!(renderer.staging_size() + (4 << 20) <= before, "{before} -> {}", renderer.staging_size());
+    assert_eq!(out[0], 0xffff0000);
+}
+
+#[test]
+fn the_renderer_runs_on_the_gpu_that_drives_a_display() {
+    let Ok(renderer) = Renderer::new() else { return };
+    let nodes = std::fs::read_dir("/dev/dri").into_iter().flatten().flatten();
+    let nodes = nodes.filter(|e| e.file_name().to_string_lossy().starts_with("renderD"));
+    let best = nodes.filter_map(|e| rustix::fs::stat(e.path()).ok()).map(|s| display_rank(s.st_rdev)).max();
+    assert_eq!(Some(display_rank(renderer.render_node())), best);
+}

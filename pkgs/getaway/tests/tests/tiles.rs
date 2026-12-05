@@ -168,3 +168,24 @@ fn holding_the_modifier_frames_the_focused_window() {
     frame(&comp);
     assert_eq!(rgb(&comp, (600, 1)), BLUE & 0xffffff);
 }
+
+#[test]
+fn moving_the_pointer_inside_the_window_the_edge_was_taken_from_hands_focus_back() {
+    let comp = Compositor::with(headless::user_config());
+    let mut a = two_windows(&comp);
+    let blue = a.wins[1].0.surface;
+    assert_eq!(a.seat.keyboard_focus(&a.c), Some(blue));
+    chord(&comp, &[k::META, k::CTRL], k::LEFT);
+    a.serve();
+    frame(&comp);
+    assert_eq!(rgb(&comp, (400, 100)), headless::theme().selection & 0xffffff);
+    comp.input(motion(1, 600.0, 300.0));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while a.seat.keyboard_focus(&a.c) != Some(blue) {
+        assert!(Instant::now() < deadline, "focus stayed on {:?}", a.seat.keyboard_focus(&a.c));
+        a.serve();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    frame(&comp);
+    assert_eq!(rgb(&comp, (400, 100)), BLUE & 0xffffff);
+}

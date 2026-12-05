@@ -1,16 +1,21 @@
-!/usr/bin/env bash
+#!/usr/bin/env bash
 # Edit, build, restart, read the logs, without a system rebuild.
 #
 #   ./dev.sh run     on a tty (not inside getaway): runs target/dev/getaway in a
-#                    loop and restarts it whenever a new build lands there
+#                    loop and restarts it whenever a new build lands there, with
+#                    debug logging, a stats line every 5s (fps, scanout, missed
+#                    vblanks, cpu/gpu time, latency per output) and a trace
 #   ./dev.sh build   anywhere: incremental release build into target/dev/getaway
 #
 # Everything lands in target/dev/:
 #   getaway          the binary under test (vulkan-loader on its rpath)
 #   getaway.log      stderr/stdout of the current run, getaway.log.1 the previous
 #   journal.log      the user journal since the current run started (services)
-#   env              optional KEY=VALUE lines read before every start, e.g.
-#                    RUST_LOG=debug or GETAWAY_STATS=5
+#   trace.json       trace of the current run for ui.perfetto.dev, trace.json.1
+#                    the previous
+#   env              optional KEY=VALUE lines read before every start; they
+#                    override the defaults RUST_LOG=debug, GETAWAY_STATS=5 and
+#                    GETAWAY_TRACE=target/dev/trace.json
 #
 # The loop has no CAP_SYS_NICE, so no SCHED_RR; everything else is the session
 # the installed wrapper gives.
@@ -40,9 +45,11 @@ run() {
   while true; do
     seen=$(stamp)
     [ -f "$dev/getaway.log" ] && mv "$dev/getaway.log" "$dev/getaway.log.1"
+    [ -f "$dev/trace.json" ] && mv "$dev/trace.json" "$dev/trace.json.1"
     journalctl --user -f -n0 -o short-precise >"$dev/journal.log" 2>&1 &
     jpid=$!
     (
+      export RUST_LOG=debug GETAWAY_STATS=5 GETAWAY_TRACE=$dev/trace.json
       [ -f "$dev/env" ] && set -a && . "$dev/env"
       exec "$dev/getaway"
     ) >"$dev/getaway.log" 2>&1 &
@@ -65,8 +72,13 @@ run() {
   done
 }
 
+usage() {
+  sed -n '2,/^set -euo/p' "$0" | sed '$d' | cut -c3-
+  exit 1
+}
+
 case ${1-} in
 build) build ;;
 run) run ;;
-*) sed -n '2,15p' "$0" | cut -c3- && exit 1 ;;
+*) usage ;;
 esac

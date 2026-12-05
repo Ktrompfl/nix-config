@@ -32,6 +32,7 @@ struct Frames {
     gpu: Samples,
     latency: Samples,
     scanout: u32,
+    missed: u32,
 }
 
 #[derive(Default)]
@@ -160,11 +161,12 @@ impl Profile {
         self.unpresented = None;
     }
 
-    pub fn presented(&mut self, output: OutputId) {
+    pub fn presented(&mut self, output: OutputId, missed: bool) {
         let Some(latched) = self.latched.remove(&output) else { return };
-        self.instant("present", 100 + output);
+        self.instant(if missed { "missed vblank" } else { "present" }, 100 + output);
         if let Some(frames) = self.stats.as_mut().map(|s| s.outputs.entry(output).or_default()) {
             frames.latency.add(latched.elapsed());
+            frames.missed += u32::from(missed);
         }
     }
 
@@ -192,8 +194,11 @@ impl Profile {
         for f in stats.outputs.values() {
             let fps = f64::from(f.cpu.count) / elapsed;
             let (cpu, gpu, latency) = (f.cpu.show(), f.gpu.show(), f.latency.show());
-            let _ =
-                write!(line, " | {} {fps:.1}fps scanout {} cpu {cpu} gpu {gpu} latency {latency}", f.name, f.scanout);
+            let (name, scanout, missed) = (&f.name, f.scanout, f.missed);
+            let _ = write!(
+                line,
+                " | {name} {fps:.1}fps scanout {scanout} missed {missed} cpu {cpu} gpu {gpu} latency {latency}"
+            );
         }
         log::info!("stats: {line}");
         *stats = Stats { since: Instant::now(), cpu, wakeups: 0, commits: 0, outputs: BTreeMap::new(), ..*stats };

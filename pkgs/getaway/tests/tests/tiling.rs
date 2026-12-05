@@ -31,7 +31,6 @@ mod k {
     pub const M: u32 = 50;
     pub const META: u32 = 125;
     pub const R: u32 = 19;
-    pub const T: u32 = 20;
 }
 
 fn digit(n: usize) -> u32 {
@@ -269,14 +268,14 @@ fn recolor(a: &mut App, i: usize, color: u32) {
 }
 
 #[test]
-fn new_windows_split_the_largest_tile_along_its_longer_side() {
+fn new_windows_split_the_focused_tile_along_its_longer_side() {
     let comp = Compositor::new();
     let mut a = App::new(&comp);
     let layouts: [&[(i32, i32, i32, i32)]; 4] = [
         &[(0, 0, 800, 600)],
         &[(0, 0, 400, 600), (400, 0, 400, 600)],
         &[(0, 0, 400, 600), (400, 0, 400, 300), (400, 300, 400, 300)],
-        &[(0, 0, 400, 300), (400, 0, 400, 300), (400, 300, 400, 300), (0, 300, 400, 300)],
+        &[(0, 0, 400, 600), (400, 0, 400, 300), (400, 300, 200, 300), (600, 300, 200, 300)],
     ];
     for (n, layout) in layouts.iter().enumerate() {
         a.open(COLORS[n]);
@@ -364,24 +363,6 @@ fn the_third_window_splits_the_focused_half_and_focus_moves_between_rows() {
     assert_focus(&mut a, left);
 }
 
-#[test]
-fn template_bindings_cycle_through_the_user_templates_and_back() {
-    let comp = Compositor::with(headless::user_config());
-    let mut a = App::new(&comp);
-    let windows = [a.open(RED), a.open(GREEN), a.open(BLUE)];
-    logo(&comp, k::T);
-    settle(&comp, &mut [&mut a]);
-    let sizes: Vec<_> = windows.iter().map(|&i| a.cfg(i).size).collect();
-    assert_eq!(sizes, [(267, 600), (266, 600), (267, 600)], "three columns");
-    assert_eq!(rgb(&comp, 1, (400, 100)), c24(GREEN));
-    logo(&comp, k::T);
-    settle(&comp, &mut [&mut a]);
-    assert_eq!(a.cfg(windows[0]).size, (533, 200), "the top arm of the pinwheel");
-    logo(&comp, k::T);
-    settle(&comp, &mut [&mut a]);
-    let sizes: Vec<_> = windows.iter().map(|&i| a.cfg(i).size).collect();
-    assert_eq!(sizes, [(400, 600), (400, 300), (400, 300)], "automatic tiling again");
-}
 #[test]
 fn move_bindings_swap_windows_and_keep_focus() {
     let comp = Compositor::with(headless::user_config());
@@ -684,6 +665,26 @@ fn freeze_bindings_hold_and_release_the_mirror_image() {
     chord(&comp, &[k::META, k::SHIFT], 44);
     settle(&comp, &mut [&mut a]);
     assert_eq!(rgb(&comp, 2, (10, 10)), c24(BLUE));
+}
+
+#[test]
+fn freezing_while_the_modifier_is_held_leaves_the_focus_frame_out_of_the_mirror() {
+    let mut comp = Compositor::with(Options { outputs: vec![], config: user_outputs, ..headless::user_config() });
+    comp.add_output_info(named(1, (800, 600), "eDP-1", "panel"));
+    comp.add_output_info(named(2, (800, 600), "HDMI-A-1", "projector"));
+    let mut a = App::new(&comp);
+    a.open(RED);
+    settle(&comp, &mut [&mut a]);
+    comp.inputs(vec![key(k::META, true)]);
+    settle(&comp, &mut [&mut a]);
+    let frame = headless::theme().border_focused & 0xffffff;
+    assert_eq!(rgb(&comp, 1, (400, 1)), frame, "the panel shows the focus frame while the modifier is held");
+    comp.inputs(vec![key(44, true), key(44, false)]);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(rgb(&comp, 2, (400, 1)), c24(RED), "the frozen mirror does not");
+    comp.inputs(vec![key(k::META, false)]);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(rgb(&comp, 2, (400, 1)), c24(RED));
 }
 
 #[test]

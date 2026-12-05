@@ -81,6 +81,15 @@ fn entry((px, py): (i32, i32), dir: Dir, r: Rect) -> (i32, i32) {
     }
 }
 
+fn towards(vertical: bool, forward: bool) -> Dir {
+    match (vertical, forward) {
+        (true, false) => Dir::Left,
+        (true, true) => Dir::Right,
+        (false, false) => Dir::Up,
+        (false, true) => Dir::Down,
+    }
+}
+
 fn axis(dir: Dir) -> (bool, bool) {
     match dir {
         Dir::Left => (true, false),
@@ -122,43 +131,9 @@ impl Edge {
 }
 
 #[derive(Clone, Debug)]
-pub struct Template(Vec<Area>);
-
-impl Template {
-    pub fn parse(rows: &[&str]) -> Option<Template> {
-        let grid: Vec<Vec<char>> = rows.iter().map(|r| r.chars().collect()).collect();
-        let (h, w) = (grid.len(), grid.first()?.len());
-        if w == 0 || grid.iter().any(|r| r.len() != w) {
-            return None;
-        }
-        let cut = |i: usize, n: usize| (i as i64 * i64::from(SIZE) / n as i64) as i32;
-        let mut seen = vec![];
-        let mut areas = vec![];
-        for (y, row) in grid.iter().enumerate() {
-            for (x, &c) in row.iter().enumerate() {
-                if seen.contains(&c) {
-                    continue;
-                }
-                seen.push(c);
-                let x1 = (x..w).find(|&i| row[i] != c).unwrap_or(w);
-                let y1 = (y..h).find(|&j| grid[j][x] != c).unwrap_or(h);
-                let count = grid.iter().flatten().filter(|&&d| d == c).count();
-                let filled = (y..y1).all(|j| (x..x1).all(|i| grid[j][i] == c));
-                if !filled || count != (x1 - x) * (y1 - y) {
-                    return None;
-                }
-                areas.push(Area([cut(x, w), cut(x1, w), cut(y, h), cut(y1, h)]));
-            }
-        }
-        Some(Template(areas))
-    }
-}
-
-#[derive(Clone, Debug)]
 struct Tile {
     area: Area,
     window: Option<WindowId>,
-    keep: bool,
 }
 
 #[derive(Default)]
@@ -167,7 +142,6 @@ struct Space {
     focus: usize,
     sel: Option<Edge>,
     anchor: (i32, i32),
-    template: usize,
 }
 
 impl Space {
@@ -198,43 +172,46 @@ impl Space {
     }
 
     fn split(&mut self, (w, h): (i64, i64)) -> usize {
-        let Some(largest) = self.tiles.iter().map(|t| t.area.size()).max() else {
-            self.tiles.push(Tile { area: Area::FULL, window: None, keep: false });
+        if self.tiles.is_empty() {
+            self.tiles.push(Tile { area: Area::FULL, window: None });
             return 0;
+        }
+        let cut = |area: Area| {
+            let [x0, x1, y0, y1] = area.0;
+            let vertical = i64::from(x1 - x0) * w >= i64::from(y1 - y0) * h;
+            (vertical, area.axes(vertical))
         };
-        let is_largest = |i: &usize| self.tiles.get(*i).is_some_and(|t| t.area.size() == largest);
-        let i = Some(self.focus).filter(is_largest).or_else(|| self.reading().into_iter().find(is_largest)).unwrap();
-        let [x0, x1, y0, y1] = self.tiles[i].area.0;
-        let vertical = i64::from(x1 - x0) * w >= i64::from(y1 - y0) * h;
-        let [a0, a1, b0, b1] = self.tiles[i].area.axes(vertical);
+        let splittable = |i: &usize| self.tiles.get(*i).map(|t| cut(t.area).1).is_some_and(|a| a[1] - a[0] >= 2 * MIN);
+        let largest = || (0..self.tiles.len()).max_by_key(|&i| (self.tiles[i].area.size(), std::cmp::Reverse(i)));
+        let i = Some(self.focus).filter(splittable).or_else(largest).unwrap_or(0);
+        let (vertical, [a0, a1, b0, b1]) = cut(self.tiles[i].area);
         let mid = a0 + (a1 - a0) / 2;
         self.tiles[i].area = Area::from_axes([a0, mid, b0, b1], vertical);
-        self.tiles.push(Tile { area: Area::from_axes([mid, a1, b0, b1], vertical), window: None, keep: false });
+        self.tiles.push(Tile { area: Area::from_axes([mid, a1, b0, b1], vertical), window: None });
         self.tiles.len() - 1
     }
 
-    fn remove(&mut self, w: WindowId) -> bool {
+    fn remove(&mut self, w: WindowId, rank: &impl Fn(Option<WindowId>) -> usize) -> bool {
         let Some(i) = self.find(w) else { return false };
         self.tiles[i].window = None;
-        if !self.tiles[i].keep {
-            self.collapse(i);
-        }
-        if self.tiles.iter().all(|t| t.window.is_none() && !t.keep) {
+        self.collapse(i, rank);
+        if self.tiles.iter().all(|t| t.window.is_none()) {
             self.tiles.clear();
             self.focus = 0;
         }
         true
     }
 
-    fn collapse(&mut self, i: usize) {
+    fn collapse(&mut self, i: usize, rank: &impl Fn(Option<WindowId>) -> usize) {
+        let recency = |takers: &[usize]| takers.iter().map(|&j| rank(self.tiles[j].window)).min();
         let takers = DIRS.into_iter().filter_map(|dir| {
             let e = self.side(i, dir)?;
             let (before, after) = self.touching(e);
             let takers = if axis(dir).1 { after } else { before };
             let inside = takers.iter().all(|&j| self.within(j, e));
-            inside.then_some((takers.len(), dir, takers))
+            inside.then_some((takers.len(), recency(&takers), dir, takers))
         });
-        let Some((_, dir, takers)) = takers.min_by_key(|t| t.0) else { return };
+        let Some((.., dir, takers)) = takers.min_by_key(|t| (t.0, t.1)) else { return };
         let (vertical, forward) = axis(dir);
         let gone = self.tiles[i].area.axes(vertical);
         let center = self.tiles[i].area.center();
@@ -247,7 +224,10 @@ impl Space {
             }
             self.tiles[j].area = Area::from_axes(a, vertical);
         }
-        let taker = takers.into_iter().min_by_key(|&j| distance(self.tiles[j].area.center(), center)).unwrap();
+        let taker = takers
+            .into_iter()
+            .min_by_key(|&j| (rank(self.tiles[j].window), distance(self.tiles[j].area.center(), center)))
+            .unwrap();
         self.tiles.remove(i);
         let focus = if self.focus == i { taker } else { self.focus };
         self.focus = if focus > i { focus - 1 } else { focus };
@@ -297,57 +277,97 @@ impl Space {
         b == if forward { SIZE } else { 0 } || self.axes(e.vertical).any(|a| a[0] < e.at && e.at < a[1] && beyond(&a))
     }
 
-    fn next(&self, e: Edge, forward: bool, on: impl Fn(&[i32; 4]) -> bool) -> Option<i32> {
-        let along = self.axes(e.vertical).filter(|a| (a[0] == e.at || a[1] == e.at) && on(a));
-        if forward { along.map(|a| a[3]).max() } else { along.map(|a| a[2]).min() }
-    }
-
-    fn stop(&self, e: Edge, mut b: i32, forward: bool) -> i32 {
-        while !self.ends(e, b, forward)
-            && let Some(n) = self.next(e, forward, |a| a[2] < b && b < a[3])
-        {
-            b = n;
+    fn step(&self, e: Edge, b: i32, forward: bool) -> Option<i32> {
+        if self.ends(e, b, forward) {
+            return None;
         }
-        b
-    }
-
-    fn piece(&self, e: Edge) -> Edge {
-        Edge { from: self.stop(e, e.from, false), to: self.stop(e, e.to, true), ..e }
+        let along = self.axes(e.vertical).filter(|a| a[0] == e.at || a[1] == e.at);
+        match forward {
+            true => along.filter(|a| a[2] <= b && b < a[3]).map(|a| a[3]).min(),
+            false => along.filter(|a| a[2] < b && b <= a[3]).map(|a| a[2]).max(),
+        }
     }
 
     fn extend(&self, e: Edge, forward: bool) -> Edge {
         let b = if forward { e.to } else { e.from };
-        let starting = |a: &[i32; 4]| if forward { a[2] == b } else { a[3] == b };
-        let Some(n) = self.next(e, forward, starting).filter(|_| !self.ends(e, b, forward)) else { return e };
-        let n = self.stop(e, n, forward);
-        if forward { Edge { to: n, ..e } } else { Edge { from: n, ..e } }
+        match self.step(e, b, forward) {
+            Some(n) if forward => Edge { to: n, ..e },
+            Some(n) => Edge { from: n, ..e },
+            None => e,
+        }
     }
 
-    fn valid(&self, e: Edge) -> bool {
-        let covers = |side: Vec<usize>| {
-            let length: i32 = side.iter().map(|&i| self.tiles[i].area.axes(e.vertical)).map(|a| a[3] - a[2]).sum();
-            !side.is_empty() && side.iter().all(|&i| self.within(i, e)) && length == e.to - e.from
-        };
+    fn covers(&self, side: &[usize], e: Edge) -> bool {
+        let length: i32 = side.iter().map(|&i| self.tiles[i].area.axes(e.vertical)).map(|a| a[3] - a[2]).sum();
+        !side.is_empty() && side.iter().all(|&i| self.within(i, e)) && length == e.to - e.from
+    }
+
+    fn smooth(&self, e: Edge) -> bool {
         let (before, after) = self.touching(e);
-        e.from < e.to && covers(before) && covers(after)
+        e.from < e.to && self.covers(&before, e) && self.covers(&after, e)
+    }
+
+    fn through(&self, e: Edge, forward: bool) -> Option<usize> {
+        let (before, after) = self.touching(e);
+        let (far, near) = if forward { (after, before) } else { (before, after) };
+        let [x] = far[..] else { return None };
+        let [_, _, q0, q1] = self.tiles[x].area.axes(e.vertical);
+        let flush = (q0 == e.from) != (q1 == e.to);
+        (e.from < e.to && flush && q0 <= e.from && e.to <= q1 && self.covers(&near, e)).then_some(x)
+    }
+
+    fn selectable(&self, e: Edge) -> bool {
+        self.smooth(e) || self.through(e, false).is_some() || self.through(e, true).is_some()
+    }
+
+    fn widen(&self, mut e: Edge) -> Option<Edge> {
+        loop {
+            if self.selectable(e) {
+                return Some(e);
+            }
+            let wider = self.extend(self.extend(e, false), true);
+            if wider == e {
+                return None;
+            }
+            e = wider;
+        }
     }
 
     fn selection(&self) -> Option<Edge> {
-        self.sel.filter(|&e| self.valid(e))
+        self.sel.filter(|&e| self.selectable(e))
+    }
+
+    fn push_through(&mut self, e: Edge, forward: bool) -> Option<Edge> {
+        let x = self.through(e, forward)?;
+        let (before, after) = self.touching(e);
+        let near = if forward { before } else { after };
+        let [p0, p1, q0, q1] = self.tiles[x].area.axes(e.vertical);
+        let far = if forward { p1 } else { p0 };
+        for i in near {
+            let mut a = self.tiles[i].area.axes(e.vertical);
+            a[usize::from(forward)] = far;
+            self.tiles[i].area = Area::from_axes(a, e.vertical);
+        }
+        let (q0, q1) = if q0 == e.from { (e.to, q1) } else { (q0, e.from) };
+        self.tiles[x].area = Area::from_axes([p0, p1, q0, q1], e.vertical);
+        let moved = Edge { at: far, ..e };
+        let rest = self.side(x, towards(e.vertical, !forward));
+        Some(moved).filter(|&m| self.selectable(m)).or_else(|| rest.and_then(|r| self.widen(r))).or(Some(moved))
     }
 
     fn next_edge(&self, e: Edge, dir: Dir) -> Option<Edge> {
         let (vertical, forward) = axis(dir);
         if vertical != e.vertical {
-            let next = self.extend(e, forward);
-            if next != e {
-                return Some(if forward { Edge { from: e.to, ..next } } else { Edge { to: e.from, ..next } });
+            let mut b = if forward { e.to } else { e.from };
+            while let Some(n) = self.step(e, b, forward) {
+                let s = if forward { Edge { from: b, to: n, ..e } } else { Edge { from: n, to: b, ..e } };
+                if self.selectable(s) {
+                    return Some(s);
+                }
+                b = n;
             }
-            let b = if forward { e.to } else { e.from };
-            return self
-                .pieces()
-                .into_iter()
-                .find(|p| p.vertical != e.vertical && p.at == b && p.from < e.at && e.at < p.to);
+            let around = Edge { vertical: !e.vertical, at: b, from: e.at, to: e.at };
+            return self.widen(self.extend(self.extend(around, false), true));
         }
         let ahead = |p: &Edge| {
             p.vertical == e.vertical
@@ -367,6 +387,23 @@ impl Space {
     }
 
     fn resize_selection(&mut self, e: Edge, forward: bool) -> Edge {
+        let anchor = self.anchor;
+        let mut current = e;
+        for _ in 0..=self.tiles.len() {
+            let r = self.resize_once(current, forward);
+            if r == current {
+                break;
+            }
+            if self.selectable(r) {
+                return r;
+            }
+            current = r;
+        }
+        self.anchor = anchor;
+        e
+    }
+
+    fn resize_once(&mut self, e: Edge, forward: bool) -> Edge {
         let inside = e.from <= self.anchor.0 && self.anchor.1 <= e.to;
         let (a0, a1) = if inside { self.anchor } else { (e.from, e.to) };
         let shrink = |e: Edge| match forward {
@@ -412,7 +449,7 @@ impl Space {
     fn pieces(&self) -> Vec<Edge> {
         let mut pieces = vec![];
         for e in (0..self.tiles.len()).flat_map(|i| DIRS.into_iter().filter_map(move |d| self.side(i, d))) {
-            let p = self.piece(e);
+            let Some(p) = self.widen(e) else { continue };
             if !pieces.contains(&p) {
                 pieces.push(p);
             }
@@ -475,29 +512,18 @@ impl Space {
         self.place_side(&after, e.vertical, [(e.at, a1), along], [(a0, at), along]);
         Some(Edge { at, ..e })
     }
-
-    fn apply(&mut self, template: Option<&Template>, aspect: (i64, i64)) {
-        let windows: Vec<WindowId> = self.reading().into_iter().filter_map(|i| self.tiles[i].window).collect();
-        let focused = self.focused();
-        let tiles = template.map(|t| t.0.iter().map(|&area| Tile { area, window: None, keep: true }).collect());
-        self.tiles = tiles.unwrap_or_default();
-        (self.focus, self.sel) = (0, None);
-        for w in windows {
-            self.insert(w, aspect);
-        }
-        if let Some(i) = focused.and_then(|w| self.find(w)) {
-            self.focus = i;
-        }
-    }
 }
 
 type Block = (Vec<usize>, Vec<usize>, (i32, i32));
+
+fn recency(history: &[WindowId], w: Option<WindowId>) -> usize {
+    w.and_then(|w| history.iter().rev().position(|&h| h == w)).unwrap_or(usize::MAX)
+}
 
 type Selected = (usize, Edge);
 
 pub struct TileWm {
     theme: Theme,
-    templates: Vec<Template>,
     outputs: Vec<Output>,
     shown: HashMap<OutputId, usize>,
     homes: Vec<Option<OutputId>>,
@@ -513,10 +539,9 @@ pub struct TileWm {
 }
 
 impl TileWm {
-    pub fn new(theme: Theme, templates: Vec<Template>, modifier: Mods) -> Self {
+    pub fn new(theme: Theme, modifier: Mods) -> Self {
         Self {
             theme,
-            templates,
             outputs: vec![],
             shown: HashMap::new(),
             homes: vec![None; WORKSPACES],
@@ -571,7 +596,7 @@ impl TileWm {
     fn navigate_edges(&mut self, e: Edge, dir: Dir) {
         let here = (self.active, e);
         let back = self.back.and_then(|(d, from, to)| (d == opposite(dir) && to == here).then_some(from));
-        let back = back.filter(|&(w, edge)| self.output_showing(w).is_some() && self.spaces[w].valid(edge));
+        let back = back.filter(|&(w, edge)| self.output_showing(w).is_some() && self.spaces[w].selectable(edge));
         let next = back.or_else(|| match self.spaces[self.active].next_edge(e, dir) {
             Some(next) => Some((self.active, next)),
             None => {
@@ -628,14 +653,20 @@ impl TileWm {
         let (vertical, forward) = axis(dir);
         let length = if vertical { usable.w } else { usable.h };
         let e = match vertical == e.vertical {
-            true if length > 0 => {
+            true if length > 0 && space.smooth(e) => {
                 let step = (i64::from(step) * i64::from(SIZE) / i64::from(length)) as i32;
                 space.push(e, if forward { step } else { -step })
             }
-            true => e,
+            true => match space.push_through(e, forward) {
+                Some(moved) => {
+                    space.anchor = (moved.from, moved.to);
+                    moved
+                }
+                None => e,
+            },
             false => space.resize_selection(e, forward),
         };
-        space.sel = Some(e);
+        space.sel = Some(e).filter(|&e| space.selectable(e));
         self.warp_pointer();
     }
 
@@ -646,7 +677,7 @@ impl TileWm {
             let fullscreen = self.fullscreen[self.active].is_some();
             let side = space.side(space.focus, dir).filter(|_| !fullscreen);
             let next = match side {
-                Some(side) => Some((self.active, space.piece(side))),
+                Some(side) => space.widen(side).map(|e| (self.active, e)),
                 None => self.edge_on_output(dir, self.exit_point(dir), vertical),
             };
             if let Some(next) = next {
@@ -696,17 +727,10 @@ impl TileWm {
         let Some(w) = space.focused() else { return };
         space.tiles[i].window = space.tiles[n].window.replace(w);
         space.focus = n;
-        if space.tiles[i].window.is_none() && !space.tiles[i].keep {
-            space.collapse(i);
+        if space.tiles[i].window.is_none() {
+            let history = &self.history;
+            space.collapse(i, &|w| recency(history, w));
         }
-    }
-
-    pub fn next_template(&mut self) {
-        let aspect = self.aspect(self.active);
-        let space = &mut self.spaces[self.active];
-        space.template = (space.template + 1) % (self.templates.len() + 1);
-        space.apply(space.template.checked_sub(1).and_then(|i| self.templates.get(i)), aspect);
-        self.note_focus();
     }
 
     pub fn show(&mut self, workspace: usize) {
@@ -864,7 +888,8 @@ impl TileWm {
     fn remove(&mut self, w: WindowId) {
         self.history.retain(|&h| h != w);
         self.fullscreen.iter_mut().filter(|f| **f == Some(w)).for_each(|f| *f = None);
-        self.spaces.iter_mut().any(|s| s.remove(w));
+        let history = &self.history;
+        self.spaces.iter_mut().any(|s| s.remove(w, &|w| recency(history, w)));
     }
 
     fn focus_window(&mut self, w: WindowId) {

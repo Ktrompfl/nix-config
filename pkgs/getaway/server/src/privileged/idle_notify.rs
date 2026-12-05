@@ -42,7 +42,7 @@ fn inhibited(st: &State) -> bool {
     if inhibitors.peek().is_none() {
         return false;
     }
-    let items = scene::build(st);
+    let items = scene::build(st, true);
     let covers = |item: &Item, r: wm::Rect| {
         let Item::Surface { key, clip, .. } = *item else { return false };
         let shown = scene::surface_rect(st, key).is_some_and(|o| o.intersect(clip).intersect(r) == r);

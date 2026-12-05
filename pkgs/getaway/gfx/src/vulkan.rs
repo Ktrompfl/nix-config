@@ -10,8 +10,10 @@ use std::{
     collections::{BTreeSet, HashMap},
     error::Error,
     ffi::{CStr, c_char},
+    fs,
     io::Cursor,
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
+    path::Path,
     ptr, slice,
     time::Duration,
 };
@@ -22,6 +24,8 @@ const TARGET_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 const SYNC_FD: vk::ExternalSemaphoreHandleTypeFlags = vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
 const SLOTS: usize = 4;
+const STAGING_MIN: u64 = 1 << 20;
+const STAGING_TRIM_FRAMES: u32 = 120;
 const TIMEOUT: u64 = 1_000_000_000;
 const DRM_FORMATS: [(u32, vk::Format, bool); 8] = [
     (0x3432_5241, vk::Format::B8G8R8A8_UNORM, false),
@@ -113,6 +117,7 @@ struct Slot {
     queries: vk::QueryPool,
     staging: Option<Mapped>,
     used: u64,
+    oversized: u32,
     seq: u64,
 }
 
@@ -223,6 +228,7 @@ impl Renderer {
                     queries: device.create_query_pool(&query_info, None)?,
                     staging: None,
                     used: 0,
+                    oversized: 0,
                     seq: 0,
                 });
             }
@@ -300,6 +306,10 @@ impl Renderer {
         self.slots.iter().filter(|s| s.seq != 0).map(|s| s.seq - 1).min().unwrap_or(u64::MAX)
     }
 
+    pub fn staging_size(&self) -> u64 {
+        self.slots.iter().filter_map(|s| s.staging.as_ref()).map(|s| s.size).sum()
+    }
+
     pub fn texture_count(&self) -> usize {
         self.textures.len()
     }
@@ -367,8 +377,11 @@ impl Renderer {
         let slot = &self.slots[self.current];
         let (used, capacity) = (slot.used, slot.staging.as_ref().map_or(0, |s| s.size));
         if used + len > capacity {
-            let grown =
-                self.mapped((used + len).max(capacity * 2).max(1 << 20), vk::BufferUsageFlags::TRANSFER_SRC, false)?;
+            let grown = self.mapped(
+                (used + len).max(capacity * 2).max(STAGING_MIN),
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                false,
+            )?;
             if let Some(old) = self.slots[self.current].staging.take() {
                 unsafe { ptr::copy_nonoverlapping(old.ptr, grown.ptr, used as usize) };
                 self.destroy_mapped(old);
@@ -442,7 +455,11 @@ impl Renderer {
             self.times.drain(..excess);
         }
         let _ = unsafe { self.device.reset_fences(&[slot.fence]) };
+        let capacity = slot.staging.as_ref().map_or(0, |s| s.size);
+        slot.oversized = if capacity > STAGING_MIN && slot.used * 4 < capacity { slot.oversized + 1 } else { 0 };
+        let trimmed = (slot.oversized >= STAGING_TRIM_FRAMES).then(|| slot.staging.take()).flatten();
         (slot.seq, slot.used) = (0, 0);
+        trimmed.into_iter().for_each(|m| self.destroy_mapped(m));
         let oldest = self.slots.iter().filter(|s| s.seq != 0).map(|s| s.seq).min().unwrap_or(u64::MAX);
         let done: Vec<_> = self.deferred.extract_if(.., |d| d.0 < oldest).collect();
         done.iter().for_each(|(_, t)| self.destroy(t));
@@ -877,16 +894,33 @@ unsafe fn create_device(
 }
 
 unsafe fn pick_device(instance: &Instance) -> Result<(vk::PhysicalDevice, u64)> {
+    let mut best: Option<(vk::PhysicalDevice, u64, (bool, bool))> = None;
     for physical in unsafe { instance.enumerate_physical_devices()? } {
         let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
         unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
         let device_type = properties.properties.device_type;
         if device_type != vk::PhysicalDeviceType::CPU && drm.has_render == vk::TRUE {
-            return Ok((physical, rustix::fs::makedev(drm.render_major as u32, drm.render_minor as u32)));
+            let node = rustix::fs::makedev(drm.render_major as u32, drm.render_minor as u32);
+            let rank = display_rank(node);
+            if best.is_none_or(|b| rank > b.2) {
+                best = Some((physical, node, rank));
+            }
         }
     }
-    Err("no GPU with a render node".into())
+    best.map(|(physical, node, _)| (physical, node)).ok_or_else(|| "no GPU with a render node".into())
+}
+
+pub fn display_rank(render_node: u64) -> (bool, bool) {
+    let (major, minor) = (rustix::fs::major(render_node), rustix::fs::minor(render_node));
+    let device = Path::new("/sys/dev/char").join(format!("{major}:{minor}/device"));
+    let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+    let children = |path: &Path| fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path());
+    let connected = children(&device.join("drm"))
+        .filter(|card| card.file_name().is_some_and(|n| n.to_string_lossy().starts_with("card")))
+        .flat_map(|card| children(&card))
+        .any(|connector| read(&connector.join("status")).trim() == "connected");
+    (connected, read(&device.join("boot_vga")).trim() == "1")
 }
 
 type Formats = Vec<(u32, u64)>;

@@ -264,7 +264,7 @@ impl Compositor {
                     || {
                         let mut b = Bindings::default();
                         bindings(&mut b);
-                        Box::new(Shell::new(TileWm::new(theme(), vec![], wm::LOGO), b)) as Box<dyn Policy>
+                        Box::new(Shell::new(TileWm::new(theme(), wm::LOGO), b)) as Box<dyn Policy>
                     },
                     |f| f(),
                 );

@@ -19,7 +19,7 @@ pub enum Item {
     Image { image: Rc<crate::cursor::CursorImage>, dst: Rect },
 }
 
-pub fn build(st: &State) -> Vec<Item> {
+pub fn build(st: &State, overlay: bool) -> Vec<Item> {
     if session_lock::locked(st) {
         let fills = enabled_outputs(st).map(|o| Item::Fill(o.rect, LOCKED_BACKGROUND));
         let surfaces = session_lock::surfaces(st).into_iter().filter_map(|(key, output)| {
@@ -50,7 +50,7 @@ pub fn build(st: &State) -> Vec<Item> {
             None => Item::Ghost { window: p.window, rect: p.rect },
         });
     }
-    items.extend(shown.overlay.iter().map(deco));
+    items.extend(shown.overlay.iter().filter(|_| overlay).map(deco));
     push_popups(st, false, &mut items);
     push_layers(st, LayerKind::Top, &mut items, |r| !covered(r));
     push_layers(st, LayerKind::Overlay, &mut items, |_| true);
@@ -172,7 +172,7 @@ fn extent(st: &State, key: Key) -> Rect {
 }
 
 pub fn surface_at(st: &State, x: f64, y: f64) -> Option<(Key, f64, f64)> {
-    build(st).into_iter().rev().find_map(|item| match item {
+    build(st, true).into_iter().rev().find_map(|item| match item {
         Item::Surface { key, origin, clip } if clip.contains(x, y) => hit(st, key, origin, (x, y)),
         _ => None,
     })

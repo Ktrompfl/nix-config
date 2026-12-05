@@ -561,7 +561,8 @@ fn hover(st: &mut State, x: f64, y: f64, moved: bool) {
             None => crate::output::at(st, x, y).map_or(Hit::None, |o| Hit::Output(o.id)),
         },
     };
-    if std::mem::replace(&mut st.seat.hit, at) != at && moved && !session_lock::locked(st) {
+    st.seat.hit = at;
+    if moved && !session_lock::locked(st) {
         let mut cx = wm::Cx::default();
         st.shell.dirty |= st.policy.wm().pointer(at, &mut cx);
         st.run(cx);

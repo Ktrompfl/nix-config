@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const SATELLITE: &str = "xwayland-satellite";
 const DIR: &str = "/tmp/.X11-unix";
 const QUICK: Duration = Duration::from_secs(10);
 
@@ -77,7 +78,7 @@ pub fn start(st: &mut State) {
 }
 
 fn spawn(st: &mut State) {
-    let mut command = st.command("xwayland-satellite");
+    let mut command = st.command(SATELLITE);
     let Some(x) = &mut st.xwayland else { return };
     let fds = x.sockets.each_ref().map(|s| s.as_raw_fd());
     command.arg(&x.display).env_remove("DISPLAY").env_remove("RUST_BACKTRACE").env_remove("RUST_LIB_BACKTRACE");

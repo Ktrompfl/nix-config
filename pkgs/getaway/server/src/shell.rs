@@ -1,7 +1,7 @@
 use crate::{
     Key, State,
     buffer::Buffer,
-    privileged::session_lock,
+    privileged::{capture, session_lock},
     seat,
     surface::{self, Pending, Role, configure},
     xdg,
@@ -22,6 +22,7 @@ pub struct Shell {
     pub target: Arrangement,
     pub shown: Arrangement,
     pub ghosts: HashMap<WindowId, Rc<Buffer>>,
+    pub workspaces: Vec<wm::WorkspaceInfo>,
     changed: bool,
     pub resync: bool,
     transaction: Option<Transaction>,
@@ -54,6 +55,8 @@ pub fn update(st: &mut State) {
 fn arrange(st: &mut State) {
     let mut next = Arrangement::default();
     st.policy.wm().arrange(&mut next);
+    st.shell.workspaces = st.policy.wm().workspaces();
+    capture::workspaces_changed(st);
     for p in &next.windows {
         if let Some(serial) = xdg::configure(st, p) {
             let deadline = Instant::now() + TRANSACTION_TIMEOUT;

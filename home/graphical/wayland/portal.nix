@@ -18,7 +18,7 @@
 
   xdg.config.files."xdg-desktop-portal-wlr/config".text = ''
     [screencast]
-    chooser_type=dmenu
-    chooser_cmd=${lib.getExe pkgs.fuzzel} --dmenu --prompt "share: "
+    chooser_type=simple
+    chooser_cmd=${lib.getExe pkgs.getaway} --pick
   '';
 }

@@ -11,6 +11,7 @@ pub struct WindowInfo {
     pub title: String,
     pub tag: String,
     pub parent: Option<WindowId>,
+    pub modal: bool,
 }
 
 pub type OutputId = u32;
@@ -96,6 +97,8 @@ pub trait WindowManager {
         true
     }
     fn focus(&mut self, w: WindowId, cause: Cause);
+    fn bell(&mut self, _w: WindowId) {}
+    fn pick(&mut self, _on: bool) {}
     fn fullscreen(&mut self, _w: WindowId, _on: bool, _output: Option<OutputId>) {}
     fn pointer(&mut self, _at: Hit, _cx: &mut Cx) -> bool {
         false
@@ -117,11 +120,22 @@ pub trait WindowManager {
 pub enum Request {
     Spawn(Vec<String>),
     Close(WindowId),
+    Kill(WindowId),
     Quit,
     SwitchVt(i32),
     StepVt(i32),
     FreezeMirrors(bool),
+    Pick(Option<Picked>),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Picked {
+    Window(WindowId),
+    Workspace(String),
+    Output(OutputId),
+}
+
+pub const PICK_MODE: &str = "pick";
 
 #[derive(Default)]
 pub struct Cx {
@@ -136,6 +150,14 @@ impl Cx {
 
     pub fn close(&mut self, w: Option<WindowId>) {
         self.requests.extend(w.map(Request::Close));
+    }
+
+    pub fn kill(&mut self, w: Option<WindowId>) {
+        self.requests.extend(w.map(Request::Kill));
+    }
+
+    pub fn pick(&mut self, picked: Option<Picked>) {
+        self.requests.push(Request::Pick(picked));
     }
 
     pub fn quit(&mut self) {
@@ -169,45 +191,13 @@ pub const CTRL: Mods = 4;
 pub const ALT: Mods = 8;
 pub const LOGO: Mods = 64;
 
-pub mod key {
-    pub const DIGITS: [u32; 10] = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39];
-    pub const B: u32 = 0x62;
-    pub const C: u32 = 0x63;
-    pub const D: u32 = 0x64;
-    pub const E: u32 = 0x65;
-    pub const F: u32 = 0x66;
-    pub const H: u32 = 0x68;
-    pub const J: u32 = 0x6a;
-    pub const K: u32 = 0x6b;
-    pub const L: u32 = 0x6c;
-    pub const M: u32 = 0x6d;
-    pub const G: u32 = 0x67;
-    pub const N: u32 = 0x6e;
-    pub const P: u32 = 0x70;
-    pub const R: u32 = 0x72;
-    pub const T: u32 = 0x74;
-    pub const TAB: u32 = 0xff09;
-    pub const LEFT: u32 = 0xff51;
-    pub const UP: u32 = 0xff52;
-    pub const RIGHT: u32 = 0xff53;
-    pub const DOWN: u32 = 0xff54;
-    pub const Q: u32 = 0x71;
-    pub const V: u32 = 0x76;
-    pub const Z: u32 = 0x7a;
-    pub const ENTER: u32 = 0xff0d;
-    pub const ESC: u32 = 0xff1b;
-    pub const PAGE_UP: u32 = 0xff55;
-    pub const PAGE_DOWN: u32 = 0xff56;
-    pub const DELETE: u32 = 0xffff;
-    pub const FN: [u32; 12] =
-        [0xffbe, 0xffbf, 0xffc0, 0xffc1, 0xffc2, 0xffc3, 0xffc4, 0xffc5, 0xffc6, 0xffc7, 0xffc8, 0xffc9];
-}
+pub use kbvm::{Keysym, syms as key};
 
 type Action<W> = Box<dyn Fn(&mut W, &mut Cx)>;
 
 pub struct Binding<W> {
     mods: Mods,
-    keysym: u32,
+    keysym: Keysym,
     repeat: bool,
     locked: bool,
     inhibitable: bool,
@@ -217,6 +207,11 @@ pub struct Binding<W> {
 impl<W> Binding<W> {
     pub fn inhibitable(&mut self) -> &mut Self {
         self.inhibitable = true;
+        self
+    }
+
+    pub fn repeating(&mut self) -> &mut Self {
+        self.repeat = true;
         self
     }
 }
@@ -240,21 +235,31 @@ impl<W> Default for Bindings<W> {
 }
 
 impl<W> Bindings<W> {
-    fn push(&mut self, binding: (Mods, u32, bool, bool), action: Action<W>) -> &mut Binding<W> {
+    fn push(&mut self, binding: (Mods, Keysym, bool, bool), action: Action<W>) -> &mut Binding<W> {
         let (mods, keysym, repeat, locked) = binding;
         self.keys.push(Binding { mods, keysym, repeat, locked, inhibitable: false, action });
         self.keys.last_mut().unwrap()
     }
 
-    pub fn bind(&mut self, mods: Mods, keysym: u32, action: impl Fn(&mut W, &mut Cx) + 'static) -> &mut Binding<W> {
+    pub fn bind(&mut self, mods: Mods, keysym: Keysym, action: impl Fn(&mut W, &mut Cx) + 'static) -> &mut Binding<W> {
         self.push((mods, keysym, false, false), Box::new(action))
     }
 
-    pub fn repeat(&mut self, mods: Mods, keysym: u32, action: impl Fn(&mut W, &mut Cx) + 'static) -> &mut Binding<W> {
+    pub fn repeat(
+        &mut self,
+        mods: Mods,
+        keysym: Keysym,
+        action: impl Fn(&mut W, &mut Cx) + 'static,
+    ) -> &mut Binding<W> {
         self.push((mods, keysym, true, false), Box::new(action))
     }
 
-    pub fn always(&mut self, mods: Mods, keysym: u32, action: impl Fn(&mut W, &mut Cx) + 'static) -> &mut Binding<W> {
+    pub fn always(
+        &mut self,
+        mods: Mods,
+        keysym: Keysym,
+        action: impl Fn(&mut W, &mut Cx) + 'static,
+    ) -> &mut Binding<W> {
         self.push((mods, keysym, false, true), Box::new(action))
     }
 
@@ -268,7 +273,8 @@ impl<W> Bindings<W> {
 
 pub trait Policy {
     fn wm(&mut self) -> &mut dyn WindowManager;
-    fn key(&mut self, mods: Mods, keysym: u32, restrict: Restrict, cx: &mut Cx) -> Option<bool>;
+    fn key(&mut self, mods: Mods, keysym: Keysym, restrict: Restrict, cx: &mut Cx) -> Option<bool>;
+    fn pick(&mut self, on: bool);
 }
 
 pub struct Shell<W> {
@@ -288,7 +294,12 @@ impl<W: WindowManager> Policy for Shell<W> {
         &mut self.wm
     }
 
-    fn key(&mut self, mods: Mods, keysym: u32, restrict: Restrict, cx: &mut Cx) -> Option<bool> {
+    fn pick(&mut self, on: bool) {
+        self.mode = on.then_some(PICK_MODE);
+        self.wm.pick(on);
+    }
+
+    fn key(&mut self, mods: Mods, keysym: Keysym, restrict: Restrict, cx: &mut Cx) -> Option<bool> {
         let mods = mods & (SHIFT | CTRL | ALT | LOGO);
         let mode = self.mode.and_then(|name| self.bindings.modes.iter().find(|m| m.0 == name)).map(|m| &m.1);
         let binding = match mode {
@@ -305,7 +316,7 @@ impl<W: WindowManager> Policy for Shell<W> {
     }
 }
 
-fn find<W>(b: &Bindings<W>, mods: Mods, keysym: u32, restrict: Restrict, always: bool) -> Option<&Binding<W>> {
+fn find<W>(b: &Bindings<W>, mods: Mods, keysym: Keysym, restrict: Restrict, always: bool) -> Option<&Binding<W>> {
     let allowed = |b: &Binding<W>| {
         (b.locked || !always)
             && match restrict {

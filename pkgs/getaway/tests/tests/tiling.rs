@@ -14,6 +14,7 @@ mod k {
     pub const J: u32 = 36;
     pub const C: u32 = 46;
     pub const ESC: u32 = 1;
+    pub const ENTER: u32 = 28;
     pub const CTRL: u32 = 29;
     pub const H: u32 = 35;
     pub const K: u32 = 37;
@@ -1344,4 +1345,114 @@ fn client_fullscreen_on_another_output_moves_the_window_there() {
     settle(&comp, &mut [&mut a]);
     let cfg = a.cfg(second);
     assert!(!cfg.has(FULLSCREEN) && !cfg.has(SUSPENDED), "{cfg:?}");
+}
+
+fn start_pick(comp: &Compositor, frame_at: (i32, i32)) -> std::thread::JoinHandle<String> {
+    let socket = comp.socket.clone();
+    let picker = std::thread::spawn(move || server::pick(&socket).unwrap());
+    let frame = headless::theme().border_focused & 0xffffff;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rgb(comp, 1, frame_at) != frame {
+        assert!(Instant::now() < deadline, "pick mode shows the focus frame");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    picker
+}
+
+fn press(comp: &Compositor, code: u32) {
+    comp.inputs(vec![key(code, true), key(code, false)]);
+}
+
+#[test]
+fn picking_a_window_answers_with_its_foreign_toplevel_identifier() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, _, _) = two_windows(&comp);
+    let list = a.c.bind("ext_foreign_toplevel_list_v1", 1);
+    a.c.roundtrip();
+    let mut ids: Vec<String> =
+        a.c.find(list, "toplevel")
+            .iter()
+            .filter_map(|e| e.obj(0))
+            .filter_map(|h| a.c.last(h, "identifier").and_then(|e| e.str(0)).map(String::from))
+            .collect();
+    ids.retain(|id| id.parse::<u64>().is_ok());
+    ids.sort_by_key(|id| id.parse::<u64>().unwrap());
+    let picker = start_pick(&comp, (600, 1));
+    press(&comp, k::LEFT);
+    press(&comp, k::ENTER);
+    assert_eq!(picker.join().unwrap(), format!("Window: {}\n", ids[0]));
+    settle(&comp, &mut [&mut a]);
+    assert_ne!(rgb(&comp, 1, (200, 1)), headless::theme().border_focused & 0xffffff, "the frame is gone");
+}
+
+#[test]
+fn tab_switches_the_picker_to_outputs() {
+    let mut comp = Compositor::with(Options { outputs: vec![], config: user_outputs, ..headless::user_config() });
+    comp.add_output_info(named(1, (800, 600), "DP-1", "left"));
+    comp.add_output_info(named(2, (800, 600), "DP-2", "right"));
+    let mut a = App::new(&comp);
+    a.open(RED);
+    settle(&comp, &mut [&mut a]);
+    let picker = start_pick(&comp, (400, 1));
+    press(&comp, k::TAB);
+    press(&comp, k::TAB);
+    press(&comp, k::RIGHT);
+    press(&comp, k::ENTER);
+    assert_eq!(picker.join().unwrap(), "Monitor: DP-2\n");
+}
+
+#[test]
+fn escape_cancels_the_picker_without_an_answer() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, _, right) = two_windows(&comp);
+    let picker = start_pick(&comp, (600, 1));
+    press(&comp, k::ESC);
+    assert_eq!(picker.join().unwrap(), "");
+    press(&comp, k::LEFT);
+    settle(&comp, &mut [&mut a]);
+    assert_focus(&mut a, right);
+}
+
+#[test]
+fn clicking_a_window_picks_it() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, left, _) = two_windows(&comp);
+    let picker = start_pick(&comp, (600, 1));
+    comp.inputs(vec![motion(1, 100.0, 300.0), button(BTN_LEFT, true), button(BTN_LEFT, false)]);
+    assert!(picker.join().unwrap().starts_with("Window: "));
+    settle(&comp, &mut [&mut a]);
+    assert_focus(&mut a, left);
+    let buttons = a.c.find(a.seat.pointer, "button").len();
+    assert_eq!(buttons, 0, "the click went to the picker, not the window");
+}
+
+#[test]
+fn a_picker_that_goes_away_ends_pick_mode() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, _, right) = two_windows(&comp);
+    let stream = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("pick")).unwrap();
+    let frame = headless::theme().border_focused & 0xffffff;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rgb(&comp, 1, (600, 1)) != frame {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(stream);
+    settle(&comp, &mut [&mut a]);
+    assert_ne!(rgb(&comp, 1, (600, 1)), frame);
+    press(&comp, k::LEFT);
+    settle(&comp, &mut [&mut a]);
+    assert_focus(&mut a, right);
+}
+
+#[test]
+fn picking_a_workspace_answers_with_its_window_list_entry() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, _, _) = two_windows(&comp);
+    let picker = start_pick(&comp, (600, 1));
+    press(&comp, k::TAB);
+    press(&comp, 4);
+    settle(&comp, &mut [&mut a]);
+    press(&comp, k::ENTER);
+    assert_eq!(picker.join().unwrap(), "Window: workspace-3\n");
 }

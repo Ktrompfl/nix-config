@@ -576,7 +576,7 @@ fn arrows_leave_the_tiles_alone_while_a_window_is_fullscreen() {
 }
 
 #[test]
-fn activation_elsewhere_marks_urgent_and_focus_previous_returns() {
+fn activation_elsewhere_marks_urgent_until_focused() {
     let mut wm = two();
     wm.move_to(2);
     add(&mut wm, &[3]);
@@ -586,8 +586,6 @@ fn activation_elsewhere_marks_urgent_and_focus_previous_returns() {
     wm.focus(WindowId(2), Cause::User);
     assert_eq!(wm.focused(), Some(WindowId(2)));
     assert!(wm.workspaces().iter().all(|w| !w.urgent));
-    wm.focus_previous();
-    assert_eq!(wm.focused(), Some(WindowId(3)));
 }
 
 #[test]
@@ -679,7 +677,7 @@ fn only_explicit_commands_warp_the_pointer() {
     let commands: [&dyn Fn(&mut TileWm); 8] = [
         &|wm| wm.navigate(Dir::Left),
         &|wm| wm.rearrange(Dir::Right, 10),
-        &|wm| wm.focus_previous(),
+        &|wm| wm.cycle_workspaces(true),
         &|wm| wm.show(1),
         &|wm| wm.move_to(4),
         &|wm| {
@@ -972,4 +970,69 @@ fn a_segment_that_cannot_move_either_way_is_never_selected_alone() {
         placed(&wm),
         [(1, r(0, 75, 50, 25)), (2, r(0, 0, 100, 50)), (3, r(0, 50, 100, 25)), (4, r(50, 75, 50, 25))]
     );
+}
+
+#[test]
+fn screenshot_areas_follow_the_focused_window_and_output() {
+    let mut wm = two();
+    let focused = arrangement(&wm).focus.map(|w| w.0);
+    let rect = placed(&wm).into_iter().find(|p| Some(p.0) == focused).map(|p| p.1);
+    assert_eq!(wm.focused_rect(), rect);
+    let (full, usable) = wm.screen().unwrap();
+    assert_eq!((full, usable), (r(0, 0, 100, 100), r(0, 0, 100, 100)));
+    wm.toggle_fullscreen();
+    assert_eq!(wm.focused_rect(), Some(full));
+    wm.show(5);
+    assert_eq!(wm.focused_rect(), None);
+}
+
+fn add_dialog(wm: &mut TileWm, id: u64, parent: u64, modal: bool) {
+    wm.window_added(WindowId(id), &WindowInfo { parent: Some(WindowId(parent)), modal, ..Default::default() });
+}
+
+#[test]
+fn a_dialog_splits_its_parents_tile_and_leaves_other_windows_alone() {
+    let mut wm = two();
+    assert_eq!(wm.focused(), Some(WindowId(2)));
+    let right = placed(&wm)[1];
+    add_dialog(&mut wm, 3, 1, false);
+    let placed = placed(&wm);
+    assert_eq!(placed[1], right);
+    assert!(placed[0].1.union(placed[2].1) == r(0, 0, 50, 100), "{placed:?}");
+    assert_eq!(wm.focused(), Some(WindowId(3)));
+}
+
+#[test]
+fn a_modal_dialog_takes_the_focus_from_its_parent_and_returns_it_when_closed() {
+    let mut wm = two();
+    add_dialog(&mut wm, 3, 1, true);
+    focus(&mut wm, 2);
+    focus(&mut wm, 1);
+    assert_eq!(wm.focused(), Some(WindowId(3)));
+    wm.navigate(Dir::Right);
+    wm.navigate(Dir::Left);
+    assert_ne!(wm.focused(), Some(WindowId(1)), "navigating onto the parent lands on its dialog");
+    focus(&mut wm, 3);
+    remove(&mut wm, 3);
+    assert_eq!(wm.focused(), Some(WindowId(1)));
+}
+
+#[test]
+fn a_dialog_that_becomes_modal_takes_the_focus_from_its_focused_parent() {
+    let mut wm = two();
+    add_dialog(&mut wm, 3, 1, false);
+    focus(&mut wm, 1);
+    assert_eq!(wm.focused(), Some(WindowId(1)));
+    wm.window_changed(WindowId(3), &WindowInfo { parent: Some(WindowId(1)), modal: true, ..Default::default() });
+    assert_eq!(wm.focused(), Some(WindowId(3)));
+}
+
+#[test]
+fn the_bell_marks_an_unfocused_window_urgent() {
+    let mut wm = two();
+    wm.bell(WindowId(2));
+    assert!(wm.workspaces().iter().all(|w| !w.urgent), "the focused window rang");
+    wm.move_to(3);
+    wm.bell(WindowId(2));
+    assert!(wm.workspaces().iter().any(|w| w.name == "3" && w.urgent));
 }

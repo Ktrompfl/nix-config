@@ -17,6 +17,7 @@ const FORMATS: [(u32, u32); 2] = [(0x3432_5258, wl_shm::format::XRGB8888), (0x34
 pub enum Source {
     Output(OutputId),
     Window(WindowId),
+    Workspace(u64),
     Cursor(Key),
     Gone,
 }
@@ -26,7 +27,7 @@ pub struct Session {
     source: Source,
     cursors: bool,
     size: (i32, i32),
-    damage: wm::Rect,
+    damage: Vec<wm::Rect>,
     tracker: output::Damage,
     frame: Option<u32>,
 }
@@ -47,9 +48,33 @@ impl ext_output_image_capture_source_manager_v1::Handler for State {
 
 impl ext_foreign_toplevel_image_capture_source_manager_v1::Handler for State {
     fn create_source(&mut self, cx: Cx, source: Obj, toplevel_handle: u32) {
-        let window = foreign_toplevel::window_of(self, (cx.client, toplevel_handle));
-        self.set((cx.client, source.id), window.map_or(Source::Gone, Source::Window));
+        let found = foreign_toplevel::source_of(self, (cx.client, toplevel_handle));
+        self.set((cx.client, source.id), found.unwrap_or(Source::Gone));
     }
+}
+
+pub fn workspace(name: &str) -> Source {
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(name, &mut hasher);
+    Source::Workspace(std::hash::Hasher::finish(&hasher))
+}
+
+fn workspace_output(st: &State, source: Source) -> Option<&output::Output> {
+    let w = st.shell.workspaces.iter().find(|w| workspace(&w.name) == source)?;
+    output::find(st, w.output?).filter(|o| o.enabled)
+}
+
+pub fn shown_workspace(st: &State, o: OutputId) -> Option<Source> {
+    st.shell.workspaces.iter().find(|w| w.active && w.output == Some(o)).map(|w| workspace(&w.name))
+}
+
+pub fn watched(st: &State, source: Source) -> bool {
+    !sessions(st, |s| s.source == source).is_empty()
+}
+
+pub fn workspaces_changed(st: &mut State) {
+    let gone = sessions(st, |s| matches!(s.source, Source::Workspace(_)) && source_size(st, s.source).is_none());
+    gone.into_iter().for_each(|k| constrain(st, k));
 }
 
 fn capture_source(st: &State, key: Key) -> Source {
@@ -170,6 +195,7 @@ fn source_size(st: &State, source: Source) -> Option<(i32, i32)> {
             let size = crate::scene::geometry(st, key).scaled(st.surfaces.get(&key)?.preferred_scale);
             Some((size.w, size.h))
         }
+        Source::Workspace(_) => workspace_output(st, source).map(render::workspace_area).map(|r| (r.w, r.h)),
         Source::Cursor(key) => st.get::<CursorSession>(key).map(|c| c.size),
         Source::Gone => None,
     }
@@ -182,6 +208,7 @@ fn placement(st: &State, source: Source) -> Option<((i32, i32), f64)> {
             let key = *st.windows.get(&w)?;
             Some((crate::scene::geometry_origin(st, key)?, st.surfaces.get(&key)?.preferred_scale))
         }
+        Source::Workspace(_) => workspace_output(st, source).map(|o| ((o.usable.x, o.usable.y), o.scale)),
         _ => None,
     }
 }
@@ -189,7 +216,7 @@ fn placement(st: &State, source: Source) -> Option<((i32, i32), f64)> {
 fn constrain(st: &mut State, key: Key) {
     let Some(&Session { obj, source, .. }) = st.get(key) else { return };
     let Some((w, h)) = source_size(st, source) else { return stop(st, key) };
-    st.get_mut::<Session>(key).into_iter().for_each(|s| (s.size, s.damage) = ((w, h), wm::Rect::new(0, 0, w, h)));
+    st.get_mut::<Session>(key).into_iter().for_each(|s| (s.size, s.damage) = ((w, h), vec![wm::Rect::new(0, 0, w, h)]));
     let device = st.renderer.render_node().to_ne_bytes();
     let modifiers = |format: u32| -> Vec<u8> {
         let formats = st.renderer.target_formats().iter().filter(|f| f.0 == format);
@@ -301,7 +328,7 @@ fn pending(st: &State, session: Key) -> Option<(Key, Rc<Buffer>)> {
     Some((key, frame.buffer.clone()?))
 }
 
-fn finish(st: &mut State, key: Key, result: Result<wm::Rect, u32>) {
+fn finish(st: &mut State, key: Key, result: Result<Vec<wm::Rect>, u32>) {
     let Some(frame) = st.get_mut::<Frame>(key) else { return };
     let obj = frame.obj;
     frame.buffer = None;
@@ -309,7 +336,7 @@ fn finish(st: &mut State, key: Key, result: Result<wm::Rect, u32>) {
     st.send(key.0, |out| match result {
         Ok(d) => {
             ext_image_copy_capture_frame_v1::transform(out, obj, wl_output::transform::NORMAL);
-            ext_image_copy_capture_frame_v1::damage(out, obj, d.x, d.y, d.w, d.h);
+            d.iter().for_each(|d| ext_image_copy_capture_frame_v1::damage(out, obj, d.x, d.y, d.w, d.h));
             ext_image_copy_capture_frame_v1::presentation_time(out, obj, (sec >> 32) as u32, sec as u32, nsec);
             ext_image_copy_capture_frame_v1::ready(out, obj);
         }
@@ -339,19 +366,29 @@ fn due(st: &State, key: Key) -> bool {
     st.get::<Session>(key).is_some_and(|s| !s.damage.is_empty()) && pending(st, key).is_some()
 }
 
+fn on(st: &State, output: OutputId) -> Vec<Key> {
+    let workspace = shown_workspace(st, output);
+    sessions(st, |s| s.source == Source::Output(output) || Some(s.source) == workspace)
+}
+
 pub fn wants(st: &State, output: OutputId) -> bool {
-    sessions(st, |s| s.source == Source::Output(output)).into_iter().any(|k| due(st, k))
+    on(st, output).into_iter().any(|k| due(st, k))
 }
 
 pub fn pending_on(st: &State, output: OutputId) -> bool {
-    sessions(st, |s| s.source == Source::Output(output)).into_iter().any(|k| pending(st, k).is_some())
+    on(st, output).into_iter().any(|k| pending(st, k).is_some())
 }
 
 pub fn frames(st: &mut State, source: Source, ops: &render::Ops) {
     for key in sessions(st, |s| s.source == source) {
         let Some(s) = st.get_mut::<Session>(key) else { continue };
         let (shown, contents) = ops.shown(s.cursors);
-        s.damage = s.damage.union(s.tracker.update(contents));
+        let mut tracker = std::mem::take(&mut s.tracker);
+        let changed = tracker.update(contents, |i, version| render::partial(st, ops, i, version));
+        let Some(s) = st.get_mut::<Session>(key) else { continue };
+        s.tracker = tracker;
+        s.damage.extend(changed);
+        s.damage = output::disjoint(std::mem::take(&mut s.damage));
         if due(st, key) {
             deliver(st, key, shown, ops.size());
         }

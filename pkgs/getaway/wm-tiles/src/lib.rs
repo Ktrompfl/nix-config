@@ -3,8 +3,8 @@
 use geom::Rect;
 use std::collections::HashMap;
 use wm::{
-    Arrangement, Cause, Cx, Deco, Dir, Hit, Mods, Output, OutputId, Placed, Theme, WindowId, WindowInfo, WindowManager,
-    WorkspaceInfo,
+    Arrangement, Cause, Cx, Deco, Dir, Hit, Mods, Output, OutputId, Picked, Placed, Theme, WindowId, WindowInfo,
+    WindowManager, WorkspaceInfo,
 };
 
 const SIZE: i32 = 1 << 20;
@@ -522,6 +522,13 @@ fn recency(history: &[WindowId], w: Option<WindowId>) -> usize {
 
 type Selected = (usize, Edge);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Picking {
+    Window,
+    Workspace,
+    Output,
+}
+
 pub struct TileWm {
     theme: Theme,
     outputs: Vec<Output>,
@@ -531,6 +538,8 @@ pub struct TileWm {
     fullscreen: Vec<Option<WindowId>>,
     history: Vec<WindowId>,
     urgent: Vec<WindowId>,
+    dialogs: HashMap<WindowId, (WindowId, bool)>,
+    picking: Option<Picking>,
     active: usize,
     warps: u64,
     modifier: Mods,
@@ -549,6 +558,8 @@ impl TileWm {
             fullscreen: vec![None; WORKSPACES],
             history: vec![],
             urgent: vec![],
+            dialogs: HashMap::new(),
+            picking: None,
             active: 1,
             warps: 0,
             back: None,
@@ -579,7 +590,26 @@ impl TileWm {
         self.spaces[self.active].selection().is_some()
     }
 
+    pub fn pick_toggle(&mut self) {
+        self.picking = self.picking.map(|p| match p {
+            Picking::Window => Picking::Workspace,
+            Picking::Workspace => Picking::Output,
+            Picking::Output => Picking::Window,
+        });
+    }
+
+    pub fn pick_target(&self) -> Option<Picked> {
+        match self.picking? {
+            Picking::Window => self.focused().map(Picked::Window),
+            Picking::Workspace => Some(Picked::Workspace(self.active.to_string())),
+            Picking::Output => self.focused_output().map(Picked::Output),
+        }
+    }
+
     pub fn navigate(&mut self, dir: Dir) {
+        if matches!(self.picking, Some(Picking::Workspace | Picking::Output)) {
+            return self.focus_output(dir, self.exit_point(dir));
+        }
         if let Some(e) = self.spaces[self.active].selection() {
             return self.navigate_edges(e, dir);
         }
@@ -813,11 +843,30 @@ impl TileWm {
         }
     }
 
-    pub fn focus_previous(&mut self) {
-        self.warp_pointer();
-        if let Some(&w) = self.history.iter().rev().nth(1) {
-            self.focus_window(w);
+    pub fn cycle_workspaces(&mut self, forward: bool) {
+        let output = self.focused_output();
+        let home = |w: usize| self.homes[w].filter(|&o| self.output(o).is_some());
+        let mut cycle: Vec<usize> = (0..WORKSPACES)
+            .filter(|&w| w == self.active || (!self.empty(w) && home(w).is_none_or(|o| Some(o) == output)))
+            .collect();
+        cycle.sort_by_key(|&w| (w + WORKSPACES - 1) % WORKSPACES);
+        let Some(i) = cycle.iter().position(|&w| w == self.active) else { return };
+        let step = if forward { 1 } else { cycle.len() - 1 };
+        self.show(cycle[(i + step) % cycle.len()]);
+    }
+
+    pub fn focused_rect(&self) -> Option<Rect> {
+        let full = self.output(self.output_showing(self.active)?)?.full;
+        if self.fullscreen[self.active].is_some() {
+            return Some(full);
         }
+        let space = &self.spaces[self.active];
+        space.focused().and_then(|_| space.tiles.get(space.focus)).map(|t| t.area.pixels(self.usable(self.active)))
+    }
+
+    pub fn screen(&self) -> Option<(Rect, Rect)> {
+        let output = self.output(self.focused_output()?)?;
+        Some((output.full, output.usable))
     }
 
     fn output(&self, id: OutputId) -> Option<&Output> {
@@ -900,7 +949,20 @@ impl TileWm {
         }
     }
 
+    fn modal_child(&self, parent: WindowId) -> Option<WindowId> {
+        let child = self.dialogs.iter().find(|(_, d)| **d == (parent, true)).map(|(&c, _)| c);
+        child.filter(|&c| self.workspace_of(c).is_some())
+    }
+
     fn note_focus(&mut self) {
+        for _ in 0..self.dialogs.len() {
+            let Some(dialog) = self.focused().and_then(|w| self.modal_child(w)) else { break };
+            let space = &mut self.spaces[self.active];
+            match space.find(dialog) {
+                Some(tile) => space.focus = tile,
+                None => return self.focus_window(dialog),
+            }
+        }
         if let Some(w) = self.focused() {
             self.history.retain(|&h| h != w);
             self.history.push(w);
@@ -935,7 +997,12 @@ impl TileWm {
             None if space.selection().is_none() => space.tiles.get(space.focus).map(|t| t.area.pixels(output.usable)),
             None => None,
         };
-        if let Some(r) = rect.filter(|_| self.held) {
+        let rect = match self.picking {
+            Some(Picking::Workspace) => Some(output.usable),
+            Some(Picking::Output) => Some(output.full),
+            _ => rect,
+        };
+        if let Some(r) = rect.filter(|_| self.held || self.picking.is_some()) {
             let color = self.theme.border_focused;
             out.overlay.extend(wm::edges(r, self.highlight()).map(|edge| Deco::Fill(edge, color)));
         }
@@ -975,18 +1042,49 @@ impl WindowManager for TileWm {
         self.assign_outputs();
     }
 
-    fn window_added(&mut self, w: WindowId, _: &WindowInfo) {
+    fn window_added(&mut self, w: WindowId, info: &WindowInfo) {
         self.spaces[self.active].sel = None;
-        self.insert(self.active, w);
+        let parent = info.parent.and_then(|p| Some((self.workspace_of(p)?, p)));
+        let workspace = parent.map_or(self.active, |(i, p)| {
+            let space = &mut self.spaces[i];
+            space.focus = space.find(p).unwrap_or(space.focus);
+            i
+        });
+        self.window_changed(w, info);
+        self.insert(workspace, w);
+        if workspace != self.active {
+            self.urgent.push(w);
+        }
     }
 
-    fn window_changed(&mut self, _: WindowId, _: &WindowInfo) -> bool {
-        false
+    fn window_changed(&mut self, w: WindowId, info: &WindowInfo) -> bool {
+        let entry = info.parent.map(|p| (p, info.modal));
+        if self.dialogs.get(&w).copied() == entry {
+            return false;
+        }
+        match entry {
+            Some(entry) => self.dialogs.insert(w, entry),
+            None => self.dialogs.remove(&w),
+        };
+        self.note_focus();
+        true
     }
 
     fn window_removed(&mut self, w: WindowId) {
+        let focused = self.focused() == Some(w);
+        let parent = self.dialogs.remove(&w).map(|d| d.0);
+        self.dialogs.retain(|_, d| d.0 != w);
         self.urgent.retain(|&u| u != w);
         self.remove(w);
+        if let Some(parent) = parent.filter(|&p| focused && self.workspace_of(p).is_some()) {
+            self.focus_window(parent);
+        }
+    }
+
+    fn bell(&mut self, w: WindowId) {
+        if self.focused() != Some(w) && !self.urgent.contains(&w) {
+            self.urgent.push(w);
+        }
     }
 
     fn focus(&mut self, w: WindowId, cause: Cause) {
@@ -1039,7 +1137,18 @@ impl WindowManager for TileWm {
         if pressed && let Hit::Window(_) = at {
             self.pointer(at, cx);
         }
-        false
+        if self.picking.is_none() {
+            return false;
+        }
+        if pressed && let Some(target) = self.pick_target() {
+            cx.pick(Some(target));
+        }
+        true
+    }
+
+    fn pick(&mut self, on: bool) {
+        self.spaces[self.active].sel = None;
+        self.picking = on.then_some(Picking::Window);
     }
 
     fn workspaces(&self) -> Vec<WorkspaceInfo> {

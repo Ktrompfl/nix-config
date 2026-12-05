@@ -274,7 +274,7 @@ fn spawned_programs_see_the_x_display() {
     let comp = Compositor::with(Options {
         xwayland: true,
         bindings: |b| {
-            b.bind(0, 0x61, |_, cx| {
+            b.bind(0, wm::key::a, |_, cx| {
                 cx.spawn(&["sh", "-c", "echo \"${DISPLAY-unset}\" > \"$GETAWAY_FAKE_XWAYLAND/child\""])
             });
         },

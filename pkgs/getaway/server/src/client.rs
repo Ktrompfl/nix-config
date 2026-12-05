@@ -9,7 +9,7 @@ use crate::{
     shm::Pool,
     surface,
     sys::Timeline,
-    xdg,
+    xdg, xwayland,
 };
 use backend::OutputId;
 use rustix::{
@@ -20,7 +20,7 @@ use std::{
     cell::Cell,
     fs, mem,
     ops::{Deref, DerefMut},
-    os::unix::net::UnixStream,
+    os::{fd::AsFd, unix::net::UnixStream},
     rc::Rc,
 };
 use wire::*;
@@ -252,7 +252,7 @@ pub fn add(st: &mut State, stream: UnixStream, caps: Caps, sandbox: Option<Rc<se
     st.clients.insert(c, Client { conn: Connection::new(stream), caps, pools: Default::default(), sandbox });
 }
 
-fn executable(stream: &UnixStream) -> Option<String> {
+fn executable(stream: &impl AsFd) -> Option<String> {
     let pid = socket_peercred(stream).ok()?.pid.as_raw_nonzero();
     let path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let name = path.file_name()?.to_str()?;
@@ -313,6 +313,7 @@ fn destroyed(st: &mut State, c: ClientId, o: Object<Data>) {
             surface::extension_gone(st, surface, o.interface)
         }
         (Interface::ExtSessionLockV1, _) => session_lock::lock_gone(st, c, o.obj),
+        (Interface::XdgDialogV1, _) => xdg::modal(st, surface, false),
         (_, Data::Source(_)) => selection::source_gone(st, key),
         (_, Data::Offer(offer)) => dnd::offer_gone(st, o.obj, offer),
         (_, Data::Gamma(control)) => gamma::set(st, control.output, None),
@@ -330,6 +331,22 @@ pub fn fail(st: &mut State, c: ClientId, e: Error) {
     log::warn!("client {c}: protocol error on object {}: {}", e.object, e.message);
     if let Some(client) = st.clients.get_mut(&c) {
         client.post(&e);
+    }
+    disconnect(st, c);
+}
+
+pub fn kill(st: &mut State, c: ClientId) {
+    let Some(client) = st.clients.get(&c) else { return };
+    let exe = executable(&client.conn).unwrap_or_default();
+    if exe == xwayland::SATELLITE {
+        return log::info!("not killing xwayland-satellite, it serves every X11 window");
+    }
+    let own = rustix::process::getpid();
+    let pid =
+        socket_peercred(&client.conn).ok().map(|cred| cred.pid).filter(|&pid| pid != own && client.sandbox.is_none());
+    log::info!("force closing client {c} ({exe}, pid {pid:?})");
+    if let Some(pid) = pid {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
     }
     disconnect(st, c);
 }

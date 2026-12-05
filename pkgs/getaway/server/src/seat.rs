@@ -30,7 +30,6 @@ use wire::{
 };
 use wm::{Hit, Rect};
 
-const ESCAPE: u32 = 0xff1b;
 const RECENT_SERIALS: usize = 16;
 
 #[derive(Default)]
@@ -58,7 +57,7 @@ pub struct Seat {
     swallowed: HashSet<u32>,
     pressed: std::collections::HashMap<u32, Key>,
     pub enter_serial: u32,
-    repeat: Option<(u32, u32, Instant)>,
+    repeat: Option<(u32, wm::Keysym, Instant)>,
     hit: Hit,
     inactive: bool,
     serials: Vec<(ClientId, u32)>,
@@ -319,10 +318,10 @@ fn track_modifiers(st: &mut State, key: u32, pressed: bool) {
     }
 }
 
-fn keysym(st: &State, key: u32) -> Option<u32> {
+fn keysym(st: &State, key: u32) -> Option<wm::Keysym> {
     let lookup =
         st.seat.lookup.as_ref()?.lookup(GroupIndex(st.seat.mods[3]), ModifierMask(0), Keycode::from_evdev(key));
-    lookup.into_iter().next().map(|p| p.keysym().0)
+    lookup.into_iter().next().map(|p| p.keysym())
 }
 
 pub fn session(st: &mut State, active: bool) {
@@ -372,7 +371,7 @@ fn send_modifiers(st: &mut State, [depressed, latched, locked, group]: [u32; 4])
 }
 
 fn deliver_key(st: &mut State, key: u32, pressed: bool) {
-    if pressed && dnd::active(st) && keysym(st, key) == Some(ESCAPE) {
+    if pressed && dnd::active(st) && keysym(st, key) == Some(wm::key::Escape) {
         st.seat.swallowed.insert(key);
         return dnd::abort(st);
     }
@@ -395,7 +394,7 @@ fn toggle(keys: &mut HashSet<u32>, key: u32, pressed: bool) -> bool {
     if pressed { keys.insert(key) } else { keys.remove(&key) }
 }
 
-fn binding(st: &mut State, mods: u32, sym: u32) -> Option<bool> {
+fn binding(st: &mut State, mods: u32, sym: wm::Keysym) -> Option<bool> {
     let mut cx = wm::Cx::default();
     let restrict = match (session_lock::locked(st), st.states::<ShortcutsInhibitor>().any(|i| i.2.active)) {
         (true, _) => wm::Restrict::Locked,

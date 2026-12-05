@@ -816,10 +816,36 @@ impl xdg_activation_token_v1::Handler for State {
 impl xdg_wm_dialog_v1::Handler for State {
     fn get_xdg_dialog(&mut self, cx: Cx, id: Obj, toplevel: u32) -> Res {
         let client = self.client(cx.client);
-        let used = client.objects().any(|o| o.interface == Interface::XdgDialogV1 && o.data == toplevel);
+        let surface = client.get(toplevel).map_or(0, |o| o.data);
+        let used = client.objects().any(|o| o.interface == Interface::XdgDialogV1 && o.data == surface);
         cx.error_if(used, xdg_wm_dialog_v1::error::ALREADY_USED, "toplevel already has a dialog")?;
-        client.set_data(id.id, toplevel);
+        client.set_data(id.id, surface);
         Ok(())
+    }
+}
+
+impl xdg_dialog_v1::Handler for State {
+    fn set_modal(&mut self, cx: Cx) {
+        modal(self, cx.surface(), true);
+    }
+
+    fn unset_modal(&mut self, cx: Cx) {
+        modal(self, cx.surface(), false);
+    }
+}
+
+pub fn modal(st: &mut State, key: Key, modal: bool) {
+    if toplevel_of(st, key).is_some_and(|t| t.info.modal != modal) {
+        update_info(st, key, |i| i.modal = modal);
+    }
+}
+
+impl xdg_system_bell_v1::Handler for State {
+    fn ring(&mut self, cx: Cx, surface: Option<u32>) {
+        if let Some(window) = surface.and_then(|s| window_of(self, (cx.client, s))) {
+            self.policy.wm().bell(window);
+            self.shell.dirty = true;
+        }
     }
 }
 

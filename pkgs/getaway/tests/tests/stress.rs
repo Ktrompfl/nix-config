@@ -882,10 +882,10 @@ fn repeating_bindings_repeat_while_held_and_stop_on_release_or_vt_switch() {
     let _gate = shared();
     let comp = Compositor::with(Options {
         bindings: |b| {
-            b.repeat(0, 0x61, |_, _| {
+            b.repeat(0, wm::key::a, |_, _| {
                 REPEATS.fetch_add(1, SeqCst);
             });
-            b.bind(0, 0x73, |_, _| {
+            b.bind(0, wm::key::s, |_, _| {
                 ONCE.fetch_add(1, SeqCst);
             });
         },

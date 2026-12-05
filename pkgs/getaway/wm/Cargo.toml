@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 geom = { package = "getaway-geom", path = "../geom" }
+kbvm = "0.2"

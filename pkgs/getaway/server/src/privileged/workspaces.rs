@@ -27,7 +27,7 @@ pub struct Workspace {
 }
 
 pub fn sync(st: &mut State) {
-    let (list, outputs) = (st.policy.wm().workspaces(), crate::output::in_layout(st));
+    let (list, outputs) = (st.shell.workspaces.clone(), crate::output::in_layout(st));
     let names: Vec<String> = list.iter().map(|w| w.name.clone()).collect();
     for client in st.clients_with::<Manager>() {
         let (mut managers, mut new, mut changed) = (vec![], vec![], vec![]);

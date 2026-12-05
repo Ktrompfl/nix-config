@@ -86,7 +86,7 @@ impl Frame {
 #[derive(Clone, Copy)]
 pub enum Op {
     Fill(Rect, Color),
-    Texture { tex: TexId, source: [f64; 4], transform: u32, dst: Rect, clip: Rect, alpha: f64 },
+    Texture { tex: TexId, source: [f64; 4], transform: u32, dst: Rect, clip: Rect, alpha: f64, opaque: bool },
 }
 
 struct Texture {
@@ -165,7 +165,7 @@ pub struct Renderer {
     max_size: u32,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pipelines: [vk::Pipeline; 2],
     sampler: vk::Sampler,
     family: u32,
     textures: HashMap<TexId, Texture>,
@@ -254,7 +254,7 @@ impl Renderer {
                 .set_layouts(slice::from_ref(&set_layout))
                 .push_constant_ranges(slice::from_ref(&range));
             let layout = device.create_pipeline_layout(&layout_info, None)?;
-            let pipeline = create_pipeline(&device, layout)?;
+            let pipelines = [create_pipeline(&device, layout, true)?, create_pipeline(&device, layout, false)?];
             let (formats, target_formats) = query_formats(&instance, physical);
             let mut renderer = Self {
                 memory_types: instance.get_physical_device_memory_properties(physical),
@@ -277,7 +277,7 @@ impl Renderer {
                 max_size: limits.max_image_dimension2_d,
                 set_layout,
                 layout,
-                pipeline,
+                pipelines,
                 sampler,
                 family,
                 textures: HashMap::new(),
@@ -470,7 +470,7 @@ impl Renderer {
         ops: &[Op],
         frame: Frame,
         destination: Destination,
-        damage: Option<Rect>,
+        damage: Option<&[Rect]>,
     ) -> Result<Option<OwnedFd>> {
         let (w, h) = frame.size;
         let scanout = matches!(destination, Destination::Texture(_));
@@ -629,7 +629,7 @@ impl Renderer {
         ops: &[Op],
         frame: Frame,
         view: vk::ImageView,
-        damage: Option<Rect>,
+        damage: Option<&[Rect]>,
     ) {
         let (w, h) = frame.size;
         let (vw, vh) = frame.logical_size();
@@ -646,34 +646,40 @@ impl Renderer {
             .render_area(extent.into())
             .layer_count(1)
             .color_attachments(slice::from_ref(&attachment));
-        let bounds = damage.unwrap_or(Rect::new(0, 0, vw, vh));
+        let full = [Rect::new(0, 0, vw, vh)];
+        let areas = damage.unwrap_or(&full);
         let ndc = |r: Rect| {
             let (fw, fh) = (vw as f32, vh as f32);
             [r.x as f32 / fw * 2.0 - 1.0, r.y as f32 / fh * 2.0 - 1.0, r.w as f32 / fw * 2.0, r.h as f32 / fh * 2.0]
         };
         unsafe {
             d.cmd_begin_rendering(cmd, &rendering);
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            let mut bound = None;
             let viewport = vk::Viewport { width: w as f32, height: h as f32, max_depth: 1.0, ..Default::default() };
             d.cmd_set_viewport(cmd, 0, &[viewport]);
             for op in ops {
-                let (tex, dst, uv, color, fill, uv_transform, clip) = match *op {
-                    Op::Fill(rect, color) => (self.dummy, rect, [0.0; 4], unpack(color), 1, 0, rect),
-                    Op::Texture { tex, source: [sx, sy, sw, sh], transform, dst, clip, alpha } => {
+                let (tex, dst, uv, color, fill, uv_transform, clip, opaque) = match *op {
+                    Op::Fill(rect, color) => {
+                        (self.dummy, rect, [0.0; 4], unpack(color), 1, 0, rect, color >> 24 == 0xff)
+                    }
+                    Op::Texture { tex, source: [sx, sy, sw, sh], transform, dst, clip, alpha, opaque } => {
                         let Some(t) = self.textures.get(&tex) else { continue };
                         let (tw, th) = (t.size.0 as f64, t.size.1 as f64);
                         let uv = [sx / tw, sy / th, sw / tw, sh / th].map(|v| v as f32);
-                        (tex, dst, uv, [0.0, 0.0, 0.0, alpha as f32], 0, transform, clip.intersect(dst))
+                        let opaque = (opaque || t.opaque) && alpha >= 1.0;
+                        (tex, dst, uv, [0.0, 0.0, 0.0, alpha as f32], 0, transform, clip.intersect(dst), opaque)
                     }
                 };
                 let push = Push { dst: ndc(dst), uv, color, fill, transform: frame.transform, uv_transform };
-                let clip = frame.framebuffer_rect(clip.intersect(bounds));
-                let Some(view) = self.textures.get(&tex).map(|t| t.view).filter(|_| !clip.is_empty()) else { continue };
-                let scissor = vk::Rect2D {
-                    offset: vk::Offset2D { x: clip.x, y: clip.y },
-                    extent: vk::Extent2D { width: clip.w as u32, height: clip.h as u32 },
+                let clips = areas.iter().map(|&a| frame.framebuffer_rect(clip.intersect(a))).filter(|c| !c.is_empty());
+                let clips: Vec<Rect> = clips.collect();
+                let Some(view) = self.textures.get(&tex).map(|t| t.view).filter(|_| !clips.is_empty()) else {
+                    continue;
                 };
-                d.cmd_set_scissor(cmd, 0, &[scissor]);
+                if bound != Some(opaque) {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines[usize::from(opaque)]);
+                    bound = Some(opaque);
+                }
                 let image = vk::DescriptorImageInfo::default()
                     .sampler(self.sampler)
                     .image_view(view)
@@ -686,7 +692,14 @@ impl Renderer {
                 let bytes = slice::from_raw_parts((&push as *const Push).cast::<u8>(), size_of::<Push>());
                 let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
                 d.cmd_push_constants(cmd, self.layout, stages, 0, bytes);
-                d.cmd_draw(cmd, 4, 1, 0, 0);
+                for clip in clips {
+                    let scissor = vk::Rect2D {
+                        offset: vk::Offset2D { x: clip.x, y: clip.y },
+                        extent: vk::Extent2D { width: clip.w as u32, height: clip.h as u32 },
+                    };
+                    d.cmd_set_scissor(cmd, 0, &[scissor]);
+                    d.cmd_draw(cmd, 4, 1, 0, 0);
+                }
             }
             d.cmd_end_rendering(cmd);
         }
@@ -827,7 +840,7 @@ impl Drop for Renderer {
             }
         }
         unsafe {
-            self.device.destroy_pipeline(self.pipeline, None);
+            self.pipelines.iter().for_each(|&p| self.device.destroy_pipeline(p, None));
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);
             self.device.destroy_sampler(self.sampler, None);
@@ -956,7 +969,7 @@ unsafe fn query_formats(instance: &Instance, physical: vk::PhysicalDevice) -> (F
     (sampled, targets)
 }
 
-unsafe fn create_pipeline(device: &Device, layout: vk::PipelineLayout) -> Result<vk::Pipeline> {
+unsafe fn create_pipeline(device: &Device, layout: vk::PipelineLayout, blend: bool) -> Result<vk::Pipeline> {
     let module = |code: &[u8]| -> Result<vk::ShaderModule> {
         let words = ash::util::read_spv(&mut Cursor::new(code))?;
         Ok(unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)? })
@@ -972,14 +985,18 @@ unsafe fn create_pipeline(device: &Device, layout: vk::PipelineLayout) -> Result
     let multisample =
         vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let blend = vk::PipelineColorBlendAttachmentState::default()
-        .blend_enable(true)
+        .blend_enable(blend)
         .src_color_blend_factor(vk::BlendFactor::ONE)
         .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
         .color_blend_op(vk::BlendOp::ADD)
         .src_alpha_blend_factor(vk::BlendFactor::ONE)
         .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
         .alpha_blend_op(vk::BlendOp::ADD)
-        .color_write_mask(vk::ColorComponentFlags::RGBA);
+        .color_write_mask(if blend {
+            vk::ColorComponentFlags::RGBA
+        } else {
+            vk::ColorComponentFlags::RGBA ^ vk::ColorComponentFlags::A
+        });
     let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(slice::from_ref(&blend));
     let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);

@@ -1,10 +1,7 @@
 use server::{
     Accel, Caps, Config, DeviceKind, InputConfig, InputDevice, KeymapNames, OutputConfig, OutputInfo, Repeat, caps,
 };
-use wm::{
-    ALT, Bindings, CTRL, Dir, LOGO, SHIFT, Theme,
-    key::{self, DIGITS},
-};
+use wm::{ALT, Bindings, CTRL, Dir, Keysym, LOGO, Rect, SHIFT, Theme, key};
 use wm_tiles::TileWm;
 
 pub type Wm = TileWm;
@@ -31,8 +28,28 @@ fn modifier() -> u32 {
 }
 
 fn terminal() -> &'static [&'static str] {
+    &["runapp", "--scope", "--", "footclient"]
+}
+
+fn standalone_terminal() -> &'static [&'static str] {
     &["runapp", "--scope", "--", "foot"]
 }
+
+fn sh(command: &str) -> [&str; 3] {
+    ["sh", "-c", command]
+}
+
+fn screenshot(r: Option<Rect>) -> Option<String> {
+    let r = r.filter(|r| r.w > 0 && r.h > 0)?;
+    Some(format!("grim -t ppm -g '{},{} {}x{}' - | satty --filename -", r.x, r.y, r.w, r.h))
+}
+
+const VOLUME_UP: &str = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+ --limit 1.5";
+const VOLUME_DOWN: &str = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- --limit 0.0";
+const MUTE: &str = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle";
+const MIC_MUTE: &str = "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle";
+const MIC_MONITOR: &str = "systemctl --user is-active -q mic-monitor && systemctl --user stop mic-monitor || systemctl --user start mic-monitor";
+const CLIPBOARD_HISTORY: &str = "cliphist list | fuzzel --dmenu --with-nth 2 | cliphist decode | wl-copy";
 
 fn launcher() -> &'static [&'static str] {
     &["fuzzel", "--launch-prefix=runapp --scope --"]
@@ -98,12 +115,17 @@ pub fn theme() -> Theme {
     }
 }
 
-const DIRS: [(u32, u32, Dir); 4] = [
-    (key::H, key::LEFT, Dir::Left),
-    (key::J, key::DOWN, Dir::Down),
-    (key::K, key::UP, Dir::Up),
-    (key::L, key::RIGHT, Dir::Right),
+const DIRS: [(Keysym, Keysym, Dir); 4] = [
+    (key::h, key::Left, Dir::Left),
+    (key::j, key::Down, Dir::Down),
+    (key::k, key::Up, Dir::Up),
+    (key::l, key::Right, Dir::Right),
 ];
+
+const DIGITS: [Keysym; 10] = [key::_0, key::_1, key::_2, key::_3, key::_4, key::_5, key::_6, key::_7, key::_8, key::_9];
+
+const VTS: [Keysym; 12] =
+    [key::F1, key::F2, key::F3, key::F4, key::F5, key::F6, key::F7, key::F8, key::F9, key::F10, key::F11, key::F12];
 
 pub fn bindings(b: &mut Bindings<Wm>) {
     let m = modifier();
@@ -118,20 +140,69 @@ pub fn bindings(b: &mut Bindings<Wm>) {
         b.bind(m, k, move |wm, _| wm.show(workspace));
         b.bind(m | SHIFT, k, move |wm, _| wm.move_to(workspace));
     }
-    b.bind(m, key::ENTER, |_, cx| cx.spawn(terminal()));
-    b.bind(m, key::D, |_, cx| cx.spawn(launcher()));
-    b.bind(m, key::P, |_, cx| cx.spawn(&["power-menu"]));
-    b.bind(m, key::Q, |wm, cx| cx.close(wm.focused()));
-    b.bind(m, key::F, |wm, _| wm.toggle_fullscreen());
-    b.bind(m, key::R, |wm, _| wm.rotate(true));
-    b.bind(m | SHIFT, key::R, |wm, _| wm.rotate(false));
-    b.bind(m, key::M, |wm, _| wm.flip());
-    b.repeat(m, key::TAB, |wm, _| wm.focus_previous());
-    b.bind(m, key::C, |wm, _| wm.warp_pointer());
-    b.bind(m | SHIFT, key::E, |_, cx| cx.quit());
-    b.bind(m, key::Z, |_, cx| cx.freeze_mirrors(true));
-    b.bind(m | SHIFT, key::Z, |_, cx| cx.freeze_mirrors(false));
-    for (vt, k) in (1..).zip(key::FN) {
+    b.repeat(m, key::Tab, |wm, _| wm.cycle_workspaces(true));
+    b.repeat(m | SHIFT, key::Tab, |wm, _| wm.cycle_workspaces(false));
+
+    b.bind(m, key::q, |wm, cx| cx.close(wm.focused()));
+    b.bind(m | SHIFT, key::q, |wm, cx| cx.kill(wm.focused()));
+    b.bind(m, key::f, |wm, _| wm.toggle_fullscreen());
+    b.bind(m, key::r, |wm, _| wm.rotate(true));
+    b.bind(m | SHIFT, key::r, |wm, _| wm.rotate(false));
+    b.bind(m, key::m, |wm, _| wm.flip());
+    b.bind(m, key::c, |wm, _| wm.warp_pointer());
+    b.bind(m | SHIFT, key::e, |_, cx| cx.quit());
+    b.bind(m, key::z, |_, cx| cx.freeze_mirrors(true));
+    b.bind(m | SHIFT, key::z, |_, cx| cx.freeze_mirrors(false));
+
+    b.bind(m, key::Return, |_, cx| cx.spawn(terminal()));
+    b.bind(m | SHIFT, key::Return, |_, cx| cx.spawn(standalone_terminal()));
+    b.bind(m, key::d, |_, cx| cx.spawn(launcher()));
+    b.bind(m, key::p, |_, cx| cx.spawn(&["power-menu"]));
+    b.bind(m, key::a, |_, cx| cx.spawn(&["swaync-client", "-t"]));
+    b.bind(m | SHIFT, key::v, |_, cx| cx.spawn(&sh(CLIPBOARD_HISTORY)));
+    b.bind(m | SHIFT, key::m, |_, cx| cx.spawn(&sh(MIC_MONITOR)));
+
+    let shoot = |area: fn(&Wm) -> Option<Rect>| {
+        move |wm: &mut Wm, cx: &mut wm::Cx| {
+            if let Some(command) = screenshot(area(wm)) {
+                cx.spawn(&sh(&command));
+            }
+        }
+    };
+    b.bind(m, key::s, shoot(|wm| wm.screen().map(|s| s.0)));
+    b.bind(m | SHIFT, key::s, shoot(|wm| wm.focused_rect()));
+    b.bind(m | CTRL, key::s, shoot(|wm| wm.screen().map(|s| s.1)));
+
+    b.always(0, key::XF86AudioRaiseVolume, |_, cx| cx.spawn(&sh(VOLUME_UP))).repeating();
+    b.always(0, key::XF86AudioLowerVolume, |_, cx| cx.spawn(&sh(VOLUME_DOWN))).repeating();
+    b.always(0, key::XF86AudioMute, |_, cx| cx.spawn(&sh(MUTE)));
+    b.always(0, key::XF86AudioMicMute, |_, cx| cx.spawn(&sh(MIC_MUTE)));
+    for k in [key::XF86AudioPlay, key::XF86AudioPause] {
+        b.always(0, k, |_, cx| cx.spawn(&["playerctl", "play-pause"]));
+    }
+    b.always(0, key::XF86AudioNext, |_, cx| cx.spawn(&["playerctl", "next"]));
+    b.always(0, key::XF86AudioPrev, |_, cx| cx.spawn(&["playerctl", "previous"]));
+    b.always(0, key::XF86AudioStop, |_, cx| cx.spawn(&["playerctl", "stop"]));
+
+    let pick = b.mode(wm::PICK_MODE);
+    for (letter, arrow, dir) in DIRS {
+        for k in [letter, arrow] {
+            pick.repeat(0, k, move |wm, _| wm.navigate(dir));
+            pick.repeat(m, k, move |wm, _| wm.navigate(dir));
+        }
+    }
+    for (workspace, k) in DIGITS.into_iter().enumerate() {
+        pick.bind(0, k, move |wm, _| wm.show(workspace));
+    }
+    pick.bind(0, key::Tab, |wm, _| wm.pick_toggle());
+    pick.bind(0, key::Return, |wm, cx| {
+        if let Some(target) = wm.pick_target() {
+            cx.pick(Some(target));
+        }
+    });
+    pick.bind(0, key::Escape, |_, cx| cx.pick(None));
+
+    for (vt, k) in (1..).zip(VTS) {
         b.always(CTRL | ALT, k, move |_, cx| cx.switch_vt(vt));
     }
 }
@@ -142,7 +213,8 @@ pub fn client_caps(executable: &str) -> Caps {
         "fuzzel" | "swaync" | "awww-daemon" => caps::LAYER_SHELL,
         "wl-copy" | "wl-paste" | "wl-clip-persist" => caps::DATA_CONTROL,
         "ninjabrain-box" => caps::LAYER_SHELL | caps::DATA_CONTROL | caps::FOREIGN_TOPLEVEL,
-        "grim" | "xdg-desktop-portal-wlr" => caps::SCREENCOPY | caps::FOREIGN_TOPLEVEL,
+        "xdg-desktop-portal-wlr" => caps::SCREENCOPY | caps::FOREIGN_TOPLEVEL | caps::WORKSPACE_CAPTURE,
+        "grim" => caps::SCREENCOPY | caps::FOREIGN_TOPLEVEL,
         "wl-mirror" | "wl-present" => caps::SCREENCOPY,
         "swayidle" => caps::IDLE_NOTIFY,
         "wlopm" => caps::OUTPUT_POWER,

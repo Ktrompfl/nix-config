@@ -10,7 +10,8 @@ fn renders_fills_and_textures() {
     let red = Pixels { data: vec![0xffff0000; 16], width: 4, height: 4 };
     let tex = renderer.upload(None, &red).unwrap();
     let (source, dst, clip) = ([0.0, 0.0, 4.0, 4.0], Rect::new(4, 4, 4, 4), Rect::new(0, 0, 8, 8));
-    let ops = [Op::Fill(clip, 0xff00ff00), Op::Texture { tex, source, transform: 0, dst, clip, alpha: 1.0 }];
+    let ops =
+        [Op::Fill(clip, 0xff00ff00), Op::Texture { tex, source, transform: 0, dst, clip, alpha: 1.0, opaque: false }];
     let mut out = vec![0; 64];
     renderer.render(&ops, Frame { size: (8, 8), transform: 0 }, Destination::Memory(&mut out), None).unwrap();
     assert_eq!((out[0], out[63]), (0xff00ff00, 0xffff0000));
@@ -23,7 +24,15 @@ fn uploads_regions_and_premultiplies_fills() {
     let red = Pixels { data: vec![0xffff0000; 16], width: 4, height: 4 };
     let tex = renderer.upload(None, &red).unwrap();
     let (frame, full) = (Frame { size: (4, 4), transform: 0 }, Rect::new(0, 0, 4, 4));
-    let draw = [Op::Texture { tex, source: [0.0, 0.0, 4.0, 4.0], transform: 0, dst: full, clip: full, alpha: 1.0 }];
+    let draw = [Op::Texture {
+        tex,
+        source: [0.0, 0.0, 4.0, 4.0],
+        transform: 0,
+        dst: full,
+        clip: full,
+        alpha: 1.0,
+        opaque: false,
+    }];
     let mut out = vec![0; 16];
     renderer.render(&draw, frame, Destination::Memory(&mut out), None).unwrap();
     let green = Pixels { data: vec![0xff00ff00; 16], width: 4, height: 4 };
@@ -41,7 +50,8 @@ fn transformed_textures_are_sampled_with_the_inverse_transform() {
     let (frame, dst) = (Frame { size: (1, 2), transform: 0 }, Rect::new(0, 0, 1, 2));
     let mut out = vec![0; 2];
     for (transform, expected) in [(1, [0xffff0000, 0xff00ff00]), (3, [0xff00ff00, 0xffff0000])] {
-        let op = Op::Texture { tex, source: [0.0, 0.0, 2.0, 1.0], transform, dst, clip: dst, alpha: 1.0 };
+        let op =
+            Op::Texture { tex, source: [0.0, 0.0, 2.0, 1.0], transform, dst, clip: dst, alpha: 1.0, opaque: false };
         renderer.render(&[op], frame, Destination::Memory(&mut out), None).unwrap();
         assert_eq!(out, expected);
     }
@@ -64,7 +74,8 @@ fn staging_memory_is_returned_after_a_large_upload() {
     let large = Pixels { data: vec![0xffff0000; 1024 * 1024], width: 1024, height: 1024 };
     let tex = renderer.upload(None, &large).unwrap();
     let (frame, dst) = (Frame { size: (4, 4), transform: 0 }, Rect::new(0, 0, 4, 4));
-    let draw = [Op::Texture { tex, source: [0.0, 0.0, 4.0, 4.0], transform: 0, dst, clip: dst, alpha: 1.0 }];
+    let draw =
+        [Op::Texture { tex, source: [0.0, 0.0, 4.0, 4.0], transform: 0, dst, clip: dst, alpha: 1.0, opaque: false }];
     let mut out = vec![0; 16];
     renderer.render(&draw, frame, Destination::Memory(&mut out), None).unwrap();
     let before = renderer.staging_size();
@@ -83,4 +94,18 @@ fn the_renderer_runs_on_the_gpu_that_drives_a_display() {
     let nodes = nodes.filter(|e| e.file_name().to_string_lossy().starts_with("renderD"));
     let best = nodes.filter_map(|e| rustix::fs::stat(e.path()).ok()).map(|s| display_rank(s.st_rdev)).max();
     assert_eq!(Some(display_rank(renderer.render_node())), best);
+}
+
+#[test]
+fn textures_marked_opaque_replace_what_is_below_instead_of_blending() {
+    let Ok(mut renderer) = Renderer::new() else { return };
+    let tex = renderer.upload(None, &Pixels { data: vec![0x00ff0000; 4], width: 2, height: 2 }).unwrap();
+    let (frame, full) = (Frame { size: (2, 2), transform: 0 }, Rect::new(0, 0, 2, 2));
+    let mut out = vec![0; 4];
+    for (opaque, expected) in [(false, 0xffffff00), (true, 0xffff0000)] {
+        let texture =
+            Op::Texture { tex, source: [0.0, 0.0, 2.0, 2.0], transform: 0, dst: full, clip: full, alpha: 1.0, opaque };
+        renderer.render(&[Op::Fill(full, 0xff00ff00), texture], frame, Destination::Memory(&mut out), None).unwrap();
+        assert_eq!(out[0], expected, "opaque {opaque}: {:x}", out[0]);
+    }
 }

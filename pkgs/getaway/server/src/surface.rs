@@ -121,6 +121,7 @@ pub struct Surface {
     pub commits: u64,
     pub drawn: u64,
     history: VecDeque<Rect>,
+    changes: VecDeque<(u64, Rect)>,
     pub outputs: Vec<backend::OutputId>,
     pub entered: Vec<u32>,
     pub buffer_scale_sent: i32,
@@ -150,6 +151,12 @@ impl Surface {
         let region = |r: &Region| r.covers(Rect::new(0, 0, w, h));
         let buffer = self.buffer.as_ref().is_some_and(|b| b.opaque() || self.state.opaque.as_ref().is_some_and(region));
         buffer && self.alpha >= 1.0
+    }
+
+    pub fn changed_since(&self, drawn: u64) -> Option<Rect> {
+        let newer = self.changes.iter().take_while(|c| c.0 > drawn);
+        let (count, rect) = newer.fold((0, Rect::default()), |(n, r), c| (n + 1, r.union(c.1)));
+        (self.drawn.checked_sub(drawn) == Some(count)).then_some(rect)
     }
 
     pub fn source(&self) -> [f64; 4] {
@@ -430,8 +437,11 @@ pub fn apply(st: &mut State, key: Key, pending: Pending) {
     if let Some(new) = &pending.buffer {
         surface.buffer = new.clone();
     }
-    if track_damage(surface, key, old.as_ref(), pending.buffer.is_some(), damage) || restyled {
+    let changed = track_damage(surface, key, old.as_ref(), pending.buffer.is_some(), damage);
+    if let Some(changed) = changed.filter(|_| !restyled).or(restyled.then(|| clamped(0, 0, MAX_DAMAGE, MAX_DAMAGE))) {
         surface.drawn += 1;
+        surface.changes.push_front((surface.drawn, changed));
+        surface.changes.truncate(HISTORY);
     }
     if let Some(new) = pending.buffer {
         let release = mem::replace(&mut surface.release, pending.release);
@@ -461,11 +471,18 @@ pub fn apply(st: &mut State, key: Key, pending: Pending) {
     layer_shell::committed(st, key);
 }
 
-fn track_damage(surface: &mut Surface, key: Key, old: Option<&Rc<Buffer>>, attached: bool, damage: Rect) -> bool {
+fn track_damage(
+    surface: &mut Surface,
+    key: Key,
+    old: Option<&Rc<Buffer>>,
+    attached: bool,
+    damage: Rect,
+) -> Option<Rect> {
+    let everything = clamped(0, 0, MAX_DAMAGE, MAX_DAMAGE);
     let Some(buffer) = surface.buffer.clone() else {
-        surface.history.push_front(clamped(0, 0, MAX_DAMAGE, MAX_DAMAGE));
+        surface.history.push_front(everything);
         surface.history.truncate(HISTORY);
-        return old.is_some();
+        return old.is_some().then_some(everything);
     };
     let (w, h) = buffer.size();
     let full = Rect::new(0, 0, w, h);
@@ -487,7 +504,8 @@ fn track_damage(surface: &mut Surface, key: Key, old: Option<&Rc<Buffer>>, attac
     buffer.set_last(key, surface.commits);
     surface.history.push_front(damage);
     surface.history.truncate(HISTORY);
-    !region.is_empty()
+    let shown = if resized || damage.is_empty() { full } else { damage };
+    (!region.is_empty()).then_some(shown)
 }
 
 fn restack(surface: &mut Surface, order: Vec<Option<u32>>) {

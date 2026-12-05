@@ -1,6 +1,7 @@
 use crate::{
     State,
     privileged::{layer_shell, session_lock},
+    render::Content,
     scale::{self, WlOutput},
 };
 use backend::{Mode, OutputEvent, OutputId, OutputInfo};
@@ -206,37 +207,70 @@ pub fn reconfigure(st: &mut State) -> bool {
 
 #[derive(Default)]
 pub struct Damage {
-    shown: Vec<(Rect, u64)>,
-    history: VecDeque<Rect>,
+    shown: Vec<(Rect, Content)>,
+    history: VecDeque<Vec<Rect>>,
     frame: u64,
     drawn: HashMap<u64, u64>,
 }
 
 impl Damage {
-    pub fn update(&mut self, contents: &[(Rect, u64)]) -> Rect {
+    pub fn update(&mut self, contents: &[(Rect, Content)], partial: impl Fn(usize, u64) -> Option<Rect>) -> Vec<Rect> {
         if self.shown == contents {
-            return Rect::default();
+            return vec![];
         }
-        let old: HashSet<(Rect, u64)> = self.shown.iter().copied().collect();
-        let new: HashSet<(Rect, u64)> = contents.iter().copied().collect();
-        let changed = old.symmetric_difference(&new).fold(Rect::default(), |d, c| d.union(c.0));
-        let (kept, still) =
-            (self.shown.iter().filter(|c| new.contains(c)), contents.iter().filter(|c| old.contains(c)));
-        let changed = kept.zip(still).filter(|(a, b)| a != b).fold(changed, |d, (a, b)| d.union(a.0).union(b.0));
+        let place = |c: &(Rect, Content)| (c.0, c.1.id);
+        let old: HashMap<(Rect, u64), u64> = self.shown.iter().map(|c| (place(c), c.1.version)).collect();
+        let new: HashSet<(Rect, u64)> = contents.iter().map(place).collect();
+        let mut changed: Vec<Rect> = self.shown.iter().filter(|c| !new.contains(&place(c))).map(|c| c.0).collect();
+        for (i, c) in contents.iter().enumerate() {
+            match old.get(&place(c)) {
+                None => changed.push(c.0),
+                Some(&version) if version != c.1.version => changed.push(partial(i, version).unwrap_or(c.0)),
+                Some(_) => {}
+            }
+        }
+        let kept = self.shown.iter().filter(|c| new.contains(&place(c)));
+        let still = contents.iter().filter(|c| old.contains_key(&place(c)));
+        changed.extend(kept.zip(still).filter(|(a, b)| place(a) != place(b)).flat_map(|(a, b)| [a.0, b.0]));
+        let changed = disjoint(changed);
         contents.clone_into(&mut self.shown);
         self.frame += 1;
-        self.history.push_front(changed);
+        self.history.push_front(changed.clone());
         self.history.truncate(4);
         changed
     }
 
-    pub fn region(&self, target: u64) -> Option<Rect> {
+    pub fn region(&self, target: u64) -> Option<Vec<Rect>> {
         let age = (self.frame - self.drawn.get(&target)?) as usize;
-        (age <= self.history.len()).then(|| self.history.iter().take(age).fold(Rect::default(), |d, r| d.union(*r)))
+        (age <= self.history.len()).then(|| disjoint(self.history.iter().take(age).flatten().copied().collect()))
     }
 
     pub fn drawn(&mut self, target: u64) {
         self.drawn.insert(target, self.frame);
+    }
+}
+
+const DAMAGE_RECTS: usize = 4;
+
+pub fn disjoint(mut rects: Vec<Rect>) -> Vec<Rect> {
+    rects.retain(|r| !r.is_empty());
+    if rects.len() > 4 * DAMAGE_RECTS {
+        return vec![rects.iter().fold(Rect::default(), |d, r| d.union(*r))];
+    }
+    let area = |r: Rect| i64::from(r.w) * i64::from(r.h);
+    loop {
+        let pairs = (0..rects.len()).flat_map(|i| (i + 1..rects.len()).map(move |j| (i, j)));
+        let pairs: Vec<(usize, usize)> = pairs.collect();
+        let overlapping = pairs.iter().copied().find(|&(i, j)| !rects[i].intersect(rects[j]).is_empty());
+        let cheapest = || {
+            let growth = |&(i, j): &(usize, usize)| area(rects[i].union(rects[j])) - area(rects[i]) - area(rects[j]);
+            pairs.iter().copied().min_by_key(growth)
+        };
+        let Some((i, j)) = overlapping.or_else(|| (rects.len() > DAMAGE_RECTS).then(cheapest).flatten()) else {
+            return rects;
+        };
+        rects[i] = rects[i].union(rects[j]);
+        rects.swap_remove(j);
     }
 }
 

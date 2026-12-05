@@ -549,24 +549,91 @@ fn clicking_a_window_focuses_it_and_delivers_the_click() {
 }
 
 #[test]
-fn focus_previous_toggles_between_the_two_most_recent_windows() {
+fn tab_cycles_through_the_occupied_workspaces_in_key_order() {
     let comp = Compositor::with(headless::user_config());
     let mut a = App::new(&comp);
-    let first = a.open(RED);
-    let second = a.open(GREEN);
-    let third = a.open(BLUE);
+    let one = a.open(RED);
+    logo(&comp, digit(0));
     settle(&comp, &mut [&mut a]);
-    logo(&comp, k::K);
+    let zero = a.open(GREEN);
+    logo(&comp, digit(3));
+    settle(&comp, &mut [&mut a]);
+    let three = a.open(BLUE);
+    logo(&comp, digit(5));
+    settle(&comp, &mut [&mut a]);
+    for expected in [zero, one, three, zero] {
+        logo(&comp, k::TAB);
+        settle(&comp, &mut [&mut a]);
+        assert_focus(&mut a, expected);
+    }
+    for expected in [three, one, zero] {
+        chord(&comp, &[k::META, k::SHIFT], k::TAB);
+        settle(&comp, &mut [&mut a]);
+        assert_focus(&mut a, expected);
+    }
+}
+
+#[test]
+fn force_close_disconnects_the_focused_windows_client_and_focuses_what_remains() {
+    let comp = Compositor::with(headless::user_config());
+    let mut a = App::new(&comp);
+    let mut b = App::new(&comp);
+    let kept = a.open(RED);
+    b.open(GREEN);
+    settle(&comp, &mut [&mut a, &mut b]);
+    chord(&comp, &[k::META, k::SHIFT], k::Q);
+    assert!(!b.c.try_roundtrip() && b.c.closed, "the focused window's client is gone");
+    settle(&comp, &mut [&mut a]);
+    assert_focus(&mut a, kept);
+    comp.alive_and_serving();
+}
+
+#[test]
+fn a_modal_dialog_keeps_the_focus_away_from_its_parent_until_it_closes() {
+    let comp = Compositor::with(headless::user_config());
+    let mut a = App::new(&comp);
+    let parent = a.open(RED);
+    let dialog = a.open(GREEN);
+    settle(&comp, &mut [&mut a]);
+    let (parent_toplevel, dialog_toplevel) = (a.wins[parent].w.toplevel, a.wins[dialog].w.toplevel);
+    a.c.send(dialog_toplevel, "set_parent", args![parent_toplevel]);
+    let manager = a.c.bind("xdg_wm_dialog_v1", 1);
+    let modal = a.c.send(manager, "get_xdg_dialog", args![dialog_toplevel]);
+    a.c.send(modal, "set_modal", args![]);
+    settle(&comp, &mut [&mut a]);
     logo(&comp, k::H);
     settle(&comp, &mut [&mut a]);
-    assert_focus(&mut a, first);
-    logo(&comp, k::TAB);
+    assert_focus(&mut a, dialog);
+    a.c.send(modal, "unset_modal", args![]);
     settle(&comp, &mut [&mut a]);
-    assert_focus(&mut a, second);
-    logo(&comp, k::TAB);
+    logo(&comp, k::H);
     settle(&comp, &mut [&mut a]);
-    assert_focus(&mut a, first);
-    let _ = third;
+    assert_focus(&mut a, parent);
+    a.c.send(modal, "set_modal", args![]);
+    settle(&comp, &mut [&mut a]);
+    assert_focus(&mut a, dialog);
+    a.destroy(dialog);
+    settle(&comp, &mut [&mut a]);
+    assert_focus(&mut a, parent);
+}
+
+#[test]
+fn the_bell_marks_the_workspace_of_an_unfocused_window_urgent() {
+    let comp = Compositor::with(headless::user_config());
+    let mut a = App::new(&comp);
+    let ringing = a.open(RED);
+    chord(&comp, &[k::META, k::SHIFT], digit(3));
+    settle(&comp, &mut [&mut a]);
+    let manager = a.c.bind("ext_workspace_manager_v1", 1);
+    a.c.roundtrip();
+    let bell = a.c.bind("xdg_system_bell_v1", 1);
+    let mark = a.c.mark();
+    a.c.send(bell, "ring", args![a.wins[ringing].w.surface]);
+    a.c.roundtrip();
+    let flag = a.c.value("ext_workspace_handle_v1", "state.urgent");
+    let urgent = a.c.since(mark).iter().any(|e| e.name == "state" && e.uint(0) & flag != 0);
+    assert!(urgent, "a workspace became urgent");
+    let _ = manager;
 }
 
 #[test]
@@ -999,8 +1066,8 @@ fn every_focus_change_leaves_exactly_one_window_activated() {
     let w1 = b.open(GREEN);
     let w2 = a.open(BLUE);
     settle(&comp, &mut [&mut a, &mut b]);
-    let steps: [(u32, (bool, usize)); 5] =
-        [(k::K, (false, w1)), (k::H, (true, w0)), (k::TAB, (false, w1)), (k::J, (true, w2)), (k::TAB, (false, w1))];
+    let steps: [(u32, (bool, usize)); 4] =
+        [(k::K, (false, w1)), (k::J, (true, w2)), (k::K, (false, w1)), (k::H, (true, w0))];
     for (code, (in_a, i)) in steps {
         logo(&comp, code);
         settle(&comp, &mut [&mut a, &mut b]);

@@ -16,7 +16,7 @@ use std::{
     os::fd::AsFd,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use wm::Rect;
 
@@ -32,9 +32,6 @@ pub fn render(st: &mut State) {
     if std::mem::take(&mut st.render_dirty) {
         st.outputs.iter_mut().for_each(|o| o.dirty = true);
     }
-    if st.outputs.iter().any(|o| o.dirty) {
-        crate::dmabuf::refresh_feedback(st);
-    }
     let now = Instant::now();
     let due: Vec<OutputId> = schedule(st).filter(|o| o.1.is_none_or(|t| t <= now)).map(|o| o.0).collect();
     let dark = |o: &&output::Output| o.enabled && o.off && o.mirror.is_none() && capture::pending_on(st, o.id);
@@ -42,6 +39,7 @@ pub fn render(st: &mut State) {
     if due.is_empty() && dark.is_empty() {
         return;
     }
+    crate::dmabuf::refresh_feedback(st);
     let mut items = scene::build(st, true);
     items.extend(crate::dnd::icon(st));
     for id in dark {
@@ -98,8 +96,17 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
     let cursor_state = plane_cursor.as_ref().map(|c| (c.0, c.2));
     let Some(ops) = ops(st, Source::Output(id), scene) else { return false };
     let shown = ops.len(plane_cursor.is_none());
-    let changed = output::find_mut(st, id).map_or(Rect::default(), |o| o.damage.update(&ops.contents[..shown]));
+    let mut damage = output::find_mut(st, id).map(|o| std::mem::take(&mut o.damage)).unwrap_or_default();
+    let changed = damage.update(&ops.contents[..shown], |i, version| partial(st, &ops, i, version));
+    if let Some(o) = output::find_mut(st, id) {
+        o.damage = damage;
+    }
     capture::frames(st, Source::Output(id), &ops);
+    if let Some(workspace) = capture::shown_workspace(st, id).filter(|&w| capture::watched(st, w))
+        && let Some(cropped) = workspace_ops(st, id, &ops)
+    {
+        capture::frames(st, workspace, &cropped);
+    }
     if changed.is_empty() && !waiting(st, id) && cursor_shown == cursor_state && !st.backend.needs_commit(id) {
         output::find_mut(st, id).into_iter().for_each(|o| o.dirty = false);
         return false;
@@ -122,7 +129,7 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
         Target::Memory(pixels) => renderer.render(ops, frame, Destination::Memory(pixels), None).map(|_| None),
         Target::Dmabuf(serial, dmabuf) => {
             let target = self::target(renderer, targets, serial, dmabuf)?;
-            let fence = renderer.render(ops, frame, Destination::Texture(target), damage.region(serial))?;
+            let fence = renderer.render(ops, frame, Destination::Texture(target), damage.region(serial).as_deref())?;
             damage.drawn(serial);
             Ok(fence)
         }
@@ -137,6 +144,9 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
             o.scanout = candidate.as_ref().filter(|_| shown == Shown::Scanout).map(|b| b.serial);
             o.dirty = false;
             o.cursor_shown = cursor_state;
+            if rendered.is_none() {
+                o.gpu_cost = Duration::ZERO;
+            }
             o.render_cost = (o.render_cost * 7 + start.elapsed() + o.gpu_cost) / 8;
             o.gpu_frame = rendered.map(|seq| (seq, start)).or(o.gpu_frame);
             o.aimed = o.next_vblank.filter(|&vblank| !o.vrr && !tearing && start <= vblank);
@@ -176,6 +186,7 @@ pub fn ops(st: &mut State, source: Source, scene: &[Item]) -> Option<Ops> {
     match source {
         Source::Output(id) => output_ops(st, id, scene),
         Source::Window(window) => window_ops(st, *st.windows.get(&window)?),
+        Source::Workspace(_) => None,
         Source::Cursor(key) => cursor_ops(st, capture::cursor_scale(st, key)?),
         Source::Gone => None,
     }
@@ -210,6 +221,27 @@ fn output_ops(st: &mut State, id: OutputId, scene: &[Item]) -> Option<Ops> {
     let cursor = cursor::item(st, id);
     push_items(st, cursor.as_slice(), view, &mut ops);
     Some(ops)
+}
+
+pub fn workspace_area(o: &output::Output) -> Rect {
+    Rect { x: o.usable.x - o.rect.x, y: o.usable.y - o.rect.y, ..o.usable }.scaled(o.scale)
+}
+
+fn workspace_ops(st: &State, id: OutputId, ops: &Ops) -> Option<Ops> {
+    let area = workspace_area(output::find(st, id)?);
+    let mut cropped = Ops::new(Rect::new(0, 0, area.w, area.h));
+    let shift = |r: Rect| Rect { x: r.x - area.x, y: r.y - area.y, ..r };
+    for (i, mut op) in ops.ops.iter().copied().enumerate() {
+        if i == ops.split {
+            cropped.split = cropped.ops.len();
+        }
+        match &mut op {
+            Op::Fill(rect, _) => *rect = shift(*rect).intersect(cropped.bounds),
+            Op::Texture { dst, clip, .. } => (*dst, *clip) = (shift(*dst), shift(*clip).intersect(cropped.bounds)),
+        }
+        cropped.push_from(op, ops.contents[i].1, ops.sources[i].clone(), ops.opaque[i]);
+    }
+    Some(cropped)
 }
 
 fn window_ops(st: &mut State, key: Key) -> Option<Ops> {
@@ -296,10 +328,39 @@ pub fn content_id() -> u64 {
     (1 << 63) | (NEXT.fetch_add(1, Relaxed) + 1)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Content {
+    pub id: u64,
+    pub version: u64,
+    surface: Option<Key>,
+}
+
+impl Content {
+    fn of(id: u64) -> Self {
+        Self { id, version: 0, surface: None }
+    }
+}
+
+pub fn partial(st: &State, ops: &Ops, i: usize, version: u64) -> Option<Rect> {
+    let (area, content) = *ops.contents.get(i)?;
+    let changed = st.surfaces.get(&content.surface?)?.changed_since(version)?;
+    let Op::Texture { source: [sx, sy, sw, sh], dst, transform: 0, .. } = ops.ops[i] else { return None };
+    if changed.is_empty() {
+        return Some(changed);
+    }
+    let (fx, fy) = (f64::from(dst.w) / sw, f64::from(dst.h) / sh);
+    let margin = if fx == 1.0 && fy == 1.0 { 0 } else { 1 };
+    let x = |v: i32, f: fn(f64) -> f64| dst.x + f((f64::from(v) - sx) * fx) as i32;
+    let y = |v: i32, f: fn(f64) -> f64| dst.y + f((f64::from(v) - sy) * fy) as i32;
+    let (x0, y0) = (x(changed.x, f64::floor) - margin, y(changed.y, f64::floor) - margin);
+    let (x1, y1) = (x(changed.right(), f64::ceil) + margin, y(changed.bottom(), f64::ceil) + margin);
+    Some(Rect::new(x0, y0, x1 - x0, y1 - y0).intersect(area))
+}
+
 pub struct Ops {
     bounds: Rect,
     ops: Vec<Op>,
-    contents: Vec<(Rect, u64)>,
+    contents: Vec<(Rect, Content)>,
     sources: Vec<Option<Rc<crate::buffer::Buffer>>>,
     opaque: Vec<bool>,
     split: usize,
@@ -320,7 +381,7 @@ impl Ops {
         if cursor { self.ops.len() } else { self.split.min(self.ops.len()) }
     }
 
-    pub fn shown(&self, cursor: bool) -> (&[Op], &[(Rect, u64)]) {
+    pub fn shown(&self, cursor: bool) -> (&[Op], &[(Rect, Content)]) {
         let len = self.len(cursor);
         (&self.ops[..len], &self.contents[..len])
     }
@@ -338,7 +399,7 @@ impl Ops {
 
     fn push(&mut self, op: Op, content: u64) {
         let opaque = matches!(op, Op::Fill(_, color) if color >> 24 == 0xff);
-        self.push_from(op, content, None, opaque);
+        self.push_from(op, Content::of(content), None, opaque);
     }
 
     fn cull(&mut self) {
@@ -371,10 +432,10 @@ impl Ops {
 
     fn texture(&mut self, tex: TexId, (w, h): (i32, i32), dst: Rect, content: u64) {
         let source = [0.0, 0.0, f64::from(w), f64::from(h)];
-        self.push(Op::Texture { tex, source, transform: 0, dst, clip: dst, alpha: 1.0 }, content);
+        self.push(Op::Texture { tex, source, transform: 0, dst, clip: dst, alpha: 1.0, opaque: false }, content);
     }
 
-    fn push_from(&mut self, op: Op, content: u64, source: Option<Rc<crate::buffer::Buffer>>, opaque: bool) {
+    fn push_from(&mut self, op: Op, content: Content, source: Option<Rc<crate::buffer::Buffer>>, opaque: bool) {
         let area = match op {
             Op::Fill(rect, _) => rect,
             Op::Texture { dst, clip, .. } => dst.intersect(clip),
@@ -461,7 +522,7 @@ pub fn content_key(key: Key, drawn: u64) -> u64 {
 fn push_surface(st: &mut State, key: Key, (x, y): (i32, i32), clip: Rect, view: (Rect, f64), ops: &mut Ops) {
     let Some(surface) = st.surfaces.get(&key) else { return };
     let ((w, h), source, transform, alpha) = (surface.size(), surface.source(), surface.transform, surface.alpha);
-    let content = content_key(key, surface.drawn);
+    let content = Content { id: content_key(key, 0), version: surface.drawn, surface: Some(key) };
     let (children, below) = (surface.children.clone(), surface.below.min(surface.children.len()));
     let (buffer, opaque) = (surface.buffer.clone(), surface.opaque());
     let push_children = |st: &mut State, ops: &mut Ops, children: &[u32]| {
@@ -475,7 +536,7 @@ fn push_surface(st: &mut State, key: Key, (x, y): (i32, i32), clip: Rect, view: 
     push_children(st, ops, &children[..below]);
     if let Some(tex) = buffer.as_ref().and_then(|buffer| buffer.texture(&mut st.renderer)) {
         let dst = Rect::new(x - view.0.x, y - view.0.y, w, h).scaled(view.1);
-        ops.push_from(Op::Texture { tex, source, transform, dst, clip, alpha }, content, buffer, opaque);
+        ops.push_from(Op::Texture { tex, source, transform, dst, clip, alpha, opaque }, content, buffer, opaque);
     }
     push_children(st, ops, &children[below..]);
 }

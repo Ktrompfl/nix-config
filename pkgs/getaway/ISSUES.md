@@ -46,13 +46,13 @@ decorations from it.
   modifier lifts every constraint, so oneshot ones die often, and a client
   that asks again before destroying the old object should not be killed.
 - Tiling policy: a toplevel attached with xdg-toplevel-drag follows the
-  pointer but keeps its tile and is not raised; `xdg_toplevel.set_parent`,
-  xdg-dialog modality, toplevel icons and the system bell are accepted (with
-  all spec errors) but do not affect placement or drawing.
+  pointer but keeps its tile and is not raised; toplevel icons are accepted
+  (with all spec errors) but unused: nothing draws titles or task lists, and
+  ext-foreign-toplevel-list cannot carry icons.
 - `wp_content_type_v1` is stored but unused: tearing already follows the
   tearing-control hint, and VRR is per output in `config.rs`.
-- xdg_wm_base `ping` is never sent: without a kill dialog there is nothing to
-  do with a hung client. Worth adding together with a force-close binding.
+- xdg_wm_base `ping` is never sent: there is no "not responding" dialog;
+  Mod+Shift+Q kills a hung client directly.
 - Windows hidden behind the session lock get no frame callbacks until
   unlock, including windows mapped while locked: nothing is shown, so nothing
   is rendered.
@@ -78,6 +78,30 @@ decorations from it.
   handled but only checked through the headless backend), xwayland-satellite
   supervision. The headless backend renders
   into memory, so these need a real-hardware check.
+
+## Resolved (2026-12-05)
+
+Dialogs: a toplevel with a parent splits the parent's tile; an xdg-dialog
+modal child takes the focus whenever its parent would get it, and closing a
+focused dialog focuses its parent. `xdg_system_bell_v1.ring` marks an
+unfocused window urgent (its workspace shows as urgent in ext-workspace).
+Mod+Shift+Q kills the focused window's client (SIGKILL, except the
+compositor itself, sandboxed clients and xwayland-satellite). Screen-share
+picker: `getaway --pick` (xdg-desktop-portal-wlr `chooser_type=simple`)
+connects to `<wayland socket>.pick`; the WM enters pick mode (arrows move,
+Tab switches window/output, Enter or a click picks, Escape cancels) and the
+answer is `Window: <foreign toplevel identifier>` or `Monitor: <name>`.
+Workspaces are shared through the same portal: clients with
+`caps::WORKSPACE_CAPTURE` (only xdg-desktop-portal-wlr) see one extra
+ext-foreign-toplevel entry per workspace (`workspace-<name>`), and a toplevel
+capture source made from it streams the workspace area of the output showing
+it; while the workspace is hidden the stream keeps its last frame. Tab in
+pick mode cycles window, workspace, output.
+Rendering: per-surface damage reaches output damage (only the changed part
+of a surface is redrawn and reported to capture clients), up to four
+disjoint damage rectangles per frame, opaque content drawn without
+blending, the render budget no longer keeps a stale GPU time during
+scanout, dmabuf feedback is refreshed only when rendering.
 
 ## Resolved (2026-12-03)
 

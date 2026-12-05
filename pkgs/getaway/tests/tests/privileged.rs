@@ -211,6 +211,10 @@ fn titled_window(c: &mut Client, g: &Globals, title: &str, color: u32) -> Window
     Window { surface, xdg_surface, toplevel, size: (0, 0) }.map(c, g, color)
 }
 
+fn windows_only(_: &str) -> server::Caps {
+    !server::caps::WORKSPACE_CAPTURE
+}
+
 fn ext_handles(c: &mut Client, list: Id, count: usize) -> Vec<Id> {
     loop {
         let handles: Vec<Id> = c.find(list, "toplevel").iter().filter_map(|e| e.obj(0)).collect();
@@ -439,6 +443,69 @@ fn output_capture_reports_partial_damage() {
 }
 
 #[test]
+fn output_capture_damage_is_limited_to_the_damaged_part_of_a_window() {
+    let comp = Compositor::new();
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let w = Window::new(&mut c, &g, 0xffff0000);
+    let cap = Capture::new(&mut c);
+    let output = c.bind("wl_output", 4);
+    let source = cap.output_source(&mut c, output);
+    let session = cap.session(&mut c, source, 0);
+    let target = Target::new(&mut c, &cap.shm, (800, 600));
+    let first = cap.frame(&mut c, session, &target, (800, 600));
+    assert_eq!(outcome(&mut c, first), Ok(()));
+    c.send(first.id, "destroy", args![]);
+    let mark = c.mark();
+    let second = cap.frame(&mut c, session, &target, (800, 600));
+    let buffer = g.shm.buffer(&mut c, w.size, 0xff0000ff);
+    c.send(w.surface, "attach", args![buffer, 0, 0]);
+    c.send(w.surface, "damage_buffer", args![100, 100, 20, 20]);
+    c.send(w.surface, "commit", args![]);
+    assert_eq!(outcome(&mut c, second), Ok(()));
+    let damage: Vec<(i32, i32, i32, i32)> =
+        since(&c, mark, second.id, "damage").iter().map(|e| (e.int(0), e.int(1), e.int(2), e.int(3))).collect();
+    let inside = |&(x, y, dw, dh): &(i32, i32, i32, i32)| x >= 100 && y >= 100 && x + dw <= 120 && y + dh <= 120;
+    assert!(!damage.is_empty() && damage.iter().all(inside), "damage was {damage:?}");
+}
+
+#[test]
+fn output_capture_damage_keeps_distant_changes_apart() {
+    let comp = Compositor::new();
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let mut left = Window::new(&mut c, &g, 0xffff0000);
+    let mark = c.mark();
+    let mut right = Window::new(&mut c, &g, 0xff00ff00);
+    let after = c.mark();
+    settle(&mut c, &g, &mut left, mark, 0xffff0000);
+    settle(&mut c, &g, &mut right, after, 0xff00ff00);
+    let cap = Capture::new(&mut c);
+    let output = c.bind("wl_output", 4);
+    let source = cap.output_source(&mut c, output);
+    let session = cap.session(&mut c, source, 0);
+    let target = Target::new(&mut c, &cap.shm, (800, 600));
+    let first = cap.frame(&mut c, session, &target, (800, 600));
+    assert_eq!(outcome(&mut c, first), Ok(()));
+    c.send(first.id, "destroy", args![]);
+    for (w, at) in [(&left, (10, 10)), (&right, (right.size.0 - 20, right.size.1 - 20))] {
+        let buffer = g.shm.buffer(&mut c, w.size, 0xff0000ff);
+        c.send(w.surface, "attach", args![buffer, 0, 0]);
+        c.send(w.surface, "damage_buffer", args![at.0, at.1, 10, 10]);
+        let frame = c.send(w.surface, "frame", args![]);
+        c.send(w.surface, "commit", args![]);
+        c.wait(|e| e.is(frame, "done"));
+    }
+    let mark = c.mark();
+    let second = cap.frame(&mut c, session, &target, (800, 600));
+    assert_eq!(outcome(&mut c, second), Ok(()));
+    let damage: Vec<(i32, i32, i32, i32)> =
+        since(&c, mark, second.id, "damage").iter().map(|e| (e.int(0), e.int(1), e.int(2), e.int(3))).collect();
+    let covers = |&(x, y, dw, dh): &(i32, i32, i32, i32)| x <= 400 && y <= 300 && x + dw > 400 && y + dh > 300;
+    assert!(damage.len() > 1 && !damage.iter().any(covers), "damage was {damage:?}");
+}
+
+#[test]
 fn output_capture_without_cursor_option_omits_the_cursor() {
     let comp = Compositor::new();
     let mut c = comp.connect();
@@ -530,7 +597,7 @@ fn toplevel_capture_copies_the_window() {
 
 #[test]
 fn toplevel_capture_session_stops_when_the_window_closes() {
-    let comp = Compositor::new();
+    let comp = Compositor::with(Options { caps: windows_only, ..Default::default() });
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let list = c.bind("ext_foreign_toplevel_list_v1", 1);
@@ -558,7 +625,7 @@ fn toplevel_capture_session_stops_when_the_window_closes() {
 
 #[test]
 fn toplevel_capture_session_stops_when_the_window_closes_while_locked() {
-    let comp = Compositor::new();
+    let comp = Compositor::with(Options { caps: windows_only, ..Default::default() });
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let list = c.bind("ext_foreign_toplevel_list_v1", 1);
@@ -1448,7 +1515,7 @@ fn output_manager_stop_finishes_the_manager() {
 
 #[test]
 fn ext_foreign_toplevel_list_tracks_windows() {
-    let comp = Compositor::new();
+    let comp = Compositor::with(Options { caps: windows_only, ..Default::default() });
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let list = c.bind("ext_foreign_toplevel_list_v1", 1);
@@ -1590,4 +1657,69 @@ fn ext_workspace_stop_sends_finished() {
     c.send(manager, "stop", args![]);
     c.wait(|e| e.is(manager, "finished"));
     c.ok();
+}
+
+fn handle_named(c: &mut Client, list: Id, id: &str) -> Id {
+    loop {
+        let handles: Vec<Id> = c.find(list, "toplevel").iter().filter_map(|e| e.obj(0)).collect();
+        if let Some(&h) = handles.iter().find(|&&h| c.last(h, "identifier").and_then(|e| e.str(0)) == Some(id)) {
+            return h;
+        }
+        c.wait(|e| e.name == "identifier");
+    }
+}
+
+fn logo_digit(comp: &Compositor, digit: u32) {
+    let code = digit + 1;
+    comp.inputs(vec![key(125, true), key(code, true), key(code, false), key(125, false)]);
+}
+
+#[test]
+fn a_workspace_can_be_captured_through_its_window_list_entry_while_it_is_shown() {
+    let comp = Compositor::with(headless::user_config());
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let list = c.bind("ext_foreign_toplevel_list_v1", 1);
+    let w = Window::new(&mut c, &g, 0xffff0000);
+    let handle = handle_named(&mut c, list, "workspace-1");
+    assert_eq!(c.last(handle, "title").and_then(|e| e.str(0)), Some("Workspace 1"));
+    let cap = Capture::new(&mut c);
+    let toplevels = c.bind("ext_foreign_toplevel_image_capture_source_manager_v1", 1);
+    let source = c.send(toplevels, "create_source", args![handle]);
+    let mark = c.mark();
+    let session = cap.session(&mut c, source, 0);
+    let size = buffer_size(&c, mark, session);
+    assert_eq!(size, (800, 600));
+    let target = Target::new(&mut c, &cap.shm, size);
+    let first = cap.frame(&mut c, session, &target, size);
+    assert_eq!(outcome(&mut c, first), Ok(()));
+    assert_eq!(target.pixel((10, 10)), 0xff0000);
+    c.send(first.id, "destroy", args![]);
+    logo_digit(&comp, 2);
+    c.roundtrip();
+    let mark = c.mark();
+    let second = cap.frame(&mut c, session, &target, size);
+    assert!(within(&mut c, mark, Duration::from_millis(300), |e| e.obj == second.id).is_none(), "frozen while hidden");
+    logo_digit(&comp, 1);
+    recolor(&mut c, &g, &w, 0xff0000ff);
+    assert_eq!(outcome(&mut c, second), Ok(()));
+    assert_eq!(target.pixel((10, 10)), 0x0000ff);
+}
+
+#[test]
+fn workspaces_are_only_listed_for_clients_allowed_to_capture_them() {
+    let comp = Compositor::with(Options { caps: windows_only, ..headless::user_config() });
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let list = c.bind("ext_foreign_toplevel_list_v1", 1);
+    let _w = Window::new(&mut c, &g, 0xffff0000);
+    ext_handles(&mut c, list, 1);
+    c.roundtrip();
+    let ids: Vec<String> = c
+        .find(list, "toplevel")
+        .iter()
+        .filter_map(|e| e.obj(0))
+        .filter_map(|h| c.last(h, "identifier").and_then(|e| e.str(0)).map(String::from))
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
 }

@@ -5,8 +5,8 @@ const KEY_B: u32 = 48;
 fn bound() -> Options {
     Options {
         bindings: |b| {
-            b.bind(0, 0x61, |_, _| {}).inhibitable();
-            b.bind(0, 0x62, |_, _| {});
+            b.bind(0, wm::key::a, |_, _| {}).inhibitable();
+            b.bind(0, wm::key::b, |_, _| {});
         },
         ..Default::default()
     }
@@ -320,9 +320,9 @@ fn shortcuts_inhibit_is_privileged_and_xdg_foreign_is_not() {
 fn bindings_marked_inhibitable_are_the_only_ones_an_inhibitor_receives() {
     let comp = Compositor::with(Options {
         bindings: |b| {
-            b.bind(0, 0x61, |_, _| {}).inhibitable();
-            b.bind(0, 0x62, |_, _| {});
-            b.always(0, 0x63, |_, _| {});
+            b.bind(0, wm::key::a, |_, _| {}).inhibitable();
+            b.bind(0, wm::key::b, |_, _| {});
+            b.always(0, wm::key::c, |_, _| {});
         },
         caps: |_| server::caps::SHORTCUTS_INHIBIT,
         ..Default::default()

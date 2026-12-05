@@ -288,6 +288,7 @@ name = "getaway-wm"
 version = "0.1.0"
 dependencies = [
  "getaway-geom",
+ "kbvm",
 ]
 
 [[package]]

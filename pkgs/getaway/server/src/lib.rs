@@ -11,6 +11,7 @@ mod cursor;
 mod dmabuf;
 mod dnd;
 mod output;
+mod picker;
 mod privileged {
     pub mod capture;
     pub mod foreign_toplevel;
@@ -66,6 +67,7 @@ pub use ::backend::KeymapNames;
 pub use ::backend::OutputInfo;
 pub use kms::{Accel, ClickMethod, DeviceKind, InputConfig, InputDevice, ScrollMethod};
 pub use output::OutputConfig;
+pub use picker::pick;
 pub use seat::Repeat;
 
 pub type ClientId = u64;
@@ -87,6 +89,7 @@ pub mod caps {
     pub const OUTPUT_POWER: Caps = 1024;
     pub const SHORTCUTS_INHIBIT: Caps = 2048;
     pub const SECURITY_CONTEXT: Caps = 4096;
+    pub const WORKSPACE_CAPTURE: Caps = 8192;
 }
 
 const LISTENER: u64 = 0;
@@ -97,6 +100,7 @@ const CHILD: u64 = 3;
 pub struct State {
     epoll: OwnedFd,
     socket: Socket,
+    picker: Option<picker::Picker>,
     signals: Option<OwnedFd>,
     backend: Box<dyn Backend>,
     scanout_targets: HashMap<u64, gfx::TexId>,
@@ -244,9 +248,13 @@ impl State {
             epoll::add(&epoll, fd, EventData::new_u64(BACKEND), EventFlags::IN)?;
         }
         log::info!("WAYLAND_DISPLAY={}", socket.name);
+        let wayland = socket.listener.local_addr()?.as_pathname().map(PathBuf::from);
+        let picker = wayland.map(|path| picker::Picker::bind(&epoll, &path)).transpose();
+        let picker = picker.inspect_err(|e| log::warn!("no screen share picker: {e}")).ok().flatten();
         let mut st = State {
             epoll,
             socket,
+            picker,
             signals,
             backend,
             scanout_targets: HashMap::new(),
@@ -284,7 +292,7 @@ impl State {
             shell: shell::Shell::default(),
             render_dirty: true,
             presented: vec![],
-            next_id: CHILD,
+            next_id: picker::REQUEST,
             next_global: 0,
             exports: HashMap::new(),
             removed_globals: vec![],
@@ -354,6 +362,8 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
                 LISTENER => client::accept(st),
                 CHILD => xwayland::reap(st),
                 BACKEND => backend_readable = true,
+                picker::LISTENER => picker::accept(st),
+                picker::REQUEST => picker::finish(st, None),
                 SIGNALS => {
                     let (terminate, child) = st.signals.as_ref().map_or((false, false), sys::signals);
                     if child {
@@ -413,6 +423,12 @@ impl State {
             match request {
                 Request::Spawn(command) => self.spawn(&command),
                 Request::Close(w) => xdg::close(self, w),
+                Request::Pick(picked) => picker::finish(self, picked),
+                Request::Kill(w) => {
+                    if let Some(&(c, _)) = self.windows.get(&w) {
+                        client::kill(self, c);
+                    }
+                }
                 Request::Quit => self.quit = true,
                 Request::SwitchVt(vt) => self.backend.switch_vt(vt),
                 Request::StepVt(delta) => self.backend.step_vt(delta),
@@ -506,8 +522,8 @@ ignore_requests! {
     wl_callback, wl_keyboard, wl_touch, wl_output, zxdg_output_v1, wp_presentation_feedback, wp_fractional_scale_v1,
     wp_linux_drm_syncobj_timeline_v1, wp_cursor_shape_manager_v1, zwp_idle_inhibitor_v1,
     zwp_relative_pointer_v1, zwp_linux_dmabuf_feedback_v1, zwp_pointer_gestures_v1,
-    zwp_pointer_gesture_swipe_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gesture_hold_v1, xdg_dialog_v1,
-    xdg_system_bell_v1, ext_image_capture_source_v1, ext_foreign_toplevel_handle_v1, ext_idle_notification_v1,
+    zwp_pointer_gesture_swipe_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gesture_hold_v1,
+    ext_image_capture_source_v1, ext_foreign_toplevel_handle_v1, ext_idle_notification_v1,
     ext_workspace_group_handle_v1, zwlr_output_head_v1, zwlr_output_mode_v1, zwp_keyboard_shortcuts_inhibitor_v1,
 }
 

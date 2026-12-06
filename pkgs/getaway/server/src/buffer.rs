@@ -3,11 +3,29 @@ use gfx::{Dmabuf, Pixels, Renderer, Source, TexId};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed},
+        },
+    },
 };
 use wm::Rect;
 
-pub type Garbage = Rc<RefCell<Vec<(u64, Option<TexId>)>>>;
+#[derive(Default)]
+pub struct Bin {
+    pub buffers: Vec<(u64, Option<TexId>)>,
+    pub stages: Vec<Staged>,
+}
+
+pub type Garbage = Rc<RefCell<Bin>>;
+
+pub struct Staged {
+    pub stage: u64,
+    pub rect: Rect,
+    pub done: Arc<AtomicBool>,
+}
 
 pub enum Data {
     Shm(ShmBuffer),
@@ -26,6 +44,7 @@ pub struct Buffer {
     damage: Cell<Rect>,
     last: Cell<Option<(Key, u64)>>,
     sampled: Cell<u64>,
+    staged: RefCell<Vec<Staged>>,
     garbage: Garbage,
 }
 
@@ -34,7 +53,8 @@ impl Buffer {
         let serial = SERIALS.fetch_add(1, Relaxed) + 1;
         let damage = Cell::new(Rect::default());
         let (texture, last, sampled) = (Cell::new(texture), Cell::new(None), Cell::new(0));
-        Self { id, serial, y_invert: false, data, texture, damage, last, sampled, garbage }
+        let staged = RefCell::default();
+        Self { id, serial, y_invert: false, data, texture, damage, last, sampled, staged, garbage }
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -71,6 +91,52 @@ impl Buffer {
         self.shm().is_some_and(|shm| shm.faulted())
     }
 
+    pub fn has_texture(&self) -> bool {
+        self.texture.get().is_some()
+    }
+
+    pub fn pending_damage(&self) -> Rect {
+        self.damage.get()
+    }
+
+    pub fn stage(&self, staged: Staged) {
+        self.staged.borrow_mut().push(staged);
+    }
+
+    fn shm_texture(
+        &self,
+        renderer: &mut Renderer,
+        shm: &ShmBuffer,
+        existing: Option<TexId>,
+        damage: Rect,
+    ) -> crate::backend::Result<TexId> {
+        let staged = self.staged.take();
+        let (done, copying): (Vec<Staged>, Vec<Staged>) = staged.into_iter().partition(|s| s.done.load(Acquire));
+        self.garbage.borrow_mut().stages.extend(copying);
+        let (w, h) = self.size();
+        let needed = if existing.is_some() { damage } else { Rect::new(0, 0, w, h) };
+        let mut texture = existing;
+        let mut staged = done.last().is_some_and(|s| s.rect.intersect(needed) == needed);
+        for s in &done {
+            if !staged {
+                break;
+            }
+            match renderer.upload_staged(texture, (w, h), self.opaque(), s.stage, s.rect) {
+                Ok(t) => texture = Some(t),
+                Err(e) => {
+                    log::warn!("cannot upload a copied shm buffer, uploading it again: {e}");
+                    staged = false;
+                }
+            }
+        }
+        done.iter().for_each(|s| renderer.unstage(s.stage));
+        match texture {
+            Some(texture) if staged || needed.is_empty() => Ok(texture),
+            Some(texture) => renderer.upload_region(texture, shm, needed),
+            None => renderer.upload(None, shm),
+        }
+    }
+
     pub fn damage(&self, region: Rect) {
         self.damage.set(self.damage.get().union(region));
     }
@@ -93,10 +159,11 @@ impl Buffer {
         let texture = match (&self.data, self.texture.get()) {
             (Data::Dmabuf(_) | Data::Pixel(_), Some(texture)) => return Some(texture),
             (Data::Pixel(pixel), None) => renderer.upload(None, pixel),
-            (Data::Shm(_), Some(texture)) if damage.is_empty() => return Some(texture),
             (Data::Dmabuf(dmabuf), None) => renderer.import(dmabuf, false),
-            (Data::Shm(shm), Some(existing)) => renderer.upload_region(existing, shm, damage),
-            (Data::Shm(shm), None) => renderer.upload(None, shm),
+            (Data::Shm(_), Some(texture)) if damage.is_empty() && self.staged.borrow().is_empty() => {
+                return Some(texture);
+            }
+            (Data::Shm(shm), existing) => self.shm_texture(renderer, shm, existing, damage),
         };
         let texture = texture
             .inspect_err(|e| {
@@ -111,6 +178,8 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        self.garbage.borrow_mut().push((self.serial, self.texture.get()));
+        let mut bin = self.garbage.borrow_mut();
+        bin.buffers.push((self.serial, self.texture.get()));
+        bin.stages.extend(self.staged.take());
     }
 }

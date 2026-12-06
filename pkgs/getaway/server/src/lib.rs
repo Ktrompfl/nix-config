@@ -34,6 +34,7 @@ mod shell;
 mod shm;
 mod surface;
 mod sys;
+mod upload;
 mod xdg;
 mod xwayland;
 
@@ -130,6 +131,7 @@ pub struct State {
     presented_feedback: Vec<(Key, OutputId, bool)>,
     xwayland: Option<xwayland::Xwayland>,
     xwayland_wanted: bool,
+    uploader: upload::Uploader,
     renderer: gfx::Renderer,
     garbage: buffer::Garbage,
     format_table: dmabuf::FormatTable,
@@ -138,6 +140,7 @@ pub struct State {
     shell: shell::Shell,
     render_dirty: bool,
     presented: Vec<(Key, OutputId)>,
+    hidden_tick: Option<Instant>,
     next_id: u64,
     next_global: u32,
     exports: HashMap<String, Key>,
@@ -177,7 +180,7 @@ pub fn probe_kms(config: Config) -> Result<(), Box<dyn Error>> {
         log::info!("{}: cursor plane {:?}", info.name, kms.cursor_size(info.id));
         let pixels = [0xffffffff_u32; 32 * 32];
         let cursor = kms::CursorImage { key: 1, pixels: &pixels, size: (32, 32), position: (100, 100) };
-        match kms.present(info.id, kms::Primary::Slot(slot, fence), Some(cursor), false) {
+        match kms.present(info.id, kms::Primary::Slot(slot, fence), Some(cursor), None, false) {
             Ok(()) => log::info!("{}: rendered and committed a {}x{} frame", info.name, size.0, size.1),
             Err(e) => log::info!("{}: rendered a {}x{} frame, commit refused: {e}", info.name, size.0, size.1),
         }
@@ -287,11 +290,13 @@ impl State {
             format_table: dmabuf::FormatTable::new(&renderer)?,
             renderer,
             garbage: Default::default(),
+            uploader: upload::Uploader::new(),
             client_caps: config.client_caps,
             seat: seat::Seat::default(),
             shell: shell::Shell::default(),
             render_dirty: true,
             presented: vec![],
+            hidden_tick: None,
             next_id: picker::REQUEST,
             next_global: 0,
             exports: HashMap::new(),
@@ -413,6 +418,7 @@ impl State {
             Event::Output(event) => output::event(self, event),
             Event::Input(event) => seat::input(self, event),
             Event::Frame { output, flip } => render::frame_done(self, output, flip),
+            Event::Vblank { output, vblank } => render::vblank(self, output, vblank),
             Event::Session(active) => seat::session(self, active),
             Event::Close => self.quit = true,
         }

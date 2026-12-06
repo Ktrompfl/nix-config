@@ -32,7 +32,12 @@ struct Frames {
     gpu: Samples,
     latency: Samples,
     scanout: u32,
+    overlay: u32,
     missed: u32,
+    latch: Option<(Duration, Duration)>,
+    cursor: Samples,
+    idle: u32,
+    reasons: BTreeMap<String, u32>,
 }
 
 #[derive(Default)]
@@ -138,8 +143,7 @@ impl Profile {
             t.name(200 + output, &format!("gpu {name}"));
         }
         self.span("render", 100 + output, start);
-        if let Some(stats) = &mut self.stats {
-            let frames = stats.outputs.entry(output).or_default();
+        if let Some(frames) = self.frames(output) {
             name.clone_into(&mut frames.name);
             frames.cpu.add(cpu);
             frames.scanout += u32::from(scanout);
@@ -152,8 +156,37 @@ impl Profile {
             let _ =
                 writeln!(t.out, r#"{{"name":"gpu","ph":"X","ts":{ts},"dur":{dur},"pid":1,"tid":{}}},"#, 200 + output);
         }
-        if let Some(stats) = &mut self.stats {
-            stats.outputs.entry(output).or_default().gpu.add(gpu);
+        self.frames(output).into_iter().for_each(|f| f.gpu.add(gpu));
+    }
+
+    pub fn stats(&self) -> bool {
+        self.stats.is_some()
+    }
+
+    fn frames(&mut self, output: OutputId) -> Option<&mut Frames> {
+        self.stats.as_mut().map(|s| s.outputs.entry(output).or_default())
+    }
+
+    pub fn cursor(&mut self, output: OutputId, name: &str, latency: Duration) {
+        self.instant("cursor", 100 + output);
+        if let Some(frames) = self.frames(output) {
+            name.clone_into(&mut frames.name);
+            frames.cursor.add(latency);
+        }
+    }
+
+    pub fn overlay(&mut self, output: OutputId) {
+        self.frames(output).into_iter().for_each(|f| f.overlay += 1);
+    }
+
+    pub fn latch(&mut self, output: OutputId, margins: (Duration, Duration)) {
+        self.frames(output).into_iter().for_each(|f| f.latch = Some(margins));
+    }
+
+    pub fn idle(&mut self, output: OutputId, reasons: Vec<String>) {
+        if let Some(frames) = self.frames(output) {
+            frames.idle += 1;
+            reasons.into_iter().for_each(|r| *frames.reasons.entry(r).or_default() += 1);
         }
     }
 
@@ -164,7 +197,7 @@ impl Profile {
     pub fn presented(&mut self, output: OutputId, missed: bool) {
         let Some(latched) = self.latched.remove(&output) else { return };
         self.instant(if missed { "missed vblank" } else { "present" }, 100 + output);
-        if let Some(frames) = self.stats.as_mut().map(|s| s.outputs.entry(output).or_default()) {
+        if let Some(frames) = self.frames(output) {
             frames.latency.add(latched.elapsed());
             frames.missed += u32::from(missed);
         }
@@ -194,11 +227,25 @@ impl Profile {
         for f in stats.outputs.values() {
             let fps = f64::from(f.cpu.count) / elapsed;
             let (cpu, gpu, latency) = (f.cpu.show(), f.gpu.show(), f.latency.show());
-            let (name, scanout, missed) = (&f.name, f.scanout, f.missed);
+            let (name, scanout, overlay, missed) = (&f.name, f.scanout, f.overlay, f.missed);
             let _ = write!(
                 line,
-                " | {name} {fps:.1}fps scanout {scanout} missed {missed} cpu {cpu} gpu {gpu} latency {latency}"
+                " | {name} {fps:.1}fps scanout {scanout} overlay {overlay} missed {missed} cpu {cpu} gpu {gpu} \
+                 latency {latency}"
             );
+            if let Some((render, flip)) = f.latch {
+                let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                let _ = write!(line, " latch {:.2}+{:.2}ms", ms(render), ms(flip));
+            }
+            if f.cursor.count > 0 {
+                let _ = write!(line, " cursor {} {}", f.cursor.count, f.cursor.show());
+            }
+            if f.idle > 0 {
+                let mut reasons: Vec<_> = f.reasons.iter().collect();
+                reasons.sort_unstable_by_key(|r| std::cmp::Reverse(*r.1));
+                let reasons: Vec<String> = reasons.iter().take(4).map(|(r, n)| format!("{r} {n}")).collect();
+                let _ = write!(line, " idle {} ({})", f.idle, reasons.join(", "));
+            }
         }
         log::info!("stats: {line}");
         *stats = Stats { since: Instant::now(), cpu, wakeups: 0, commits: 0, outputs: BTreeMap::new(), ..*stats };

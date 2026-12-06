@@ -35,7 +35,10 @@ pub fn submit(st: &mut State, key: Key, mut pending: Pending) {
         surface::merge(st, key.0, &mut older.pending, pending);
         pending = older.pending;
     }
-    let fences = fences(&pending).into_iter().filter(|f| !sys::signaled(f)).filter_map(|f| watch(st, key, f)).collect();
+    let upload = crate::surface::upload_region(st, key, &pending)
+        .and_then(|(buffer, rect)| crate::upload::start(st, &buffer, rect));
+    let fences = fences(&pending).into_iter().chain(upload);
+    let fences = fences.filter(|f| !sys::signaled(f)).filter_map(|f| watch(st, key, f)).collect();
     let Some(s) = st.surfaces.get_mut(&key) else { return };
     s.queue.push_back(Queued { pending, fences });
     advance(st, key);
@@ -109,6 +112,27 @@ pub fn barrier(st: &State, key: Key) -> Vec<(OutputId, u64)> {
     let on = st.surfaces.get(&key).map(|s| s.outputs.as_slice()).unwrap_or_default();
     let outputs = st.outputs.iter().filter(|o| o.enabled && !o.off && (on.is_empty() || on.contains(&o.id)));
     outputs.map(|o| (o.id, o.frames + 1 + u64::from(!st.backend.ready(o.id)))).collect()
+}
+
+pub fn vblank(st: &mut State, output: OutputId) {
+    let mut waiting = vec![];
+    for (&key, s) in &mut st.surfaces {
+        let lifted = s.barrier.iter().any(|&(o, _)| o == output);
+        if lifted {
+            s.barrier.clear();
+        }
+        if lifted || (!s.queue.is_empty() && s.outputs.contains(&output)) {
+            waiting.push(key);
+        }
+    }
+    waiting.into_iter().for_each(|k| advance(st, k));
+}
+
+pub fn lift(st: &mut State, key: Key) {
+    if let Some(s) = st.surfaces.get_mut(&key) {
+        s.barrier.clear();
+    }
+    advance(st, key);
 }
 
 pub fn presented(st: &mut State, output: OutputId) {

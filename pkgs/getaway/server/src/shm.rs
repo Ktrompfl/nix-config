@@ -158,6 +158,10 @@ impl ShmBuffer {
         self.stride
     }
 
+    pub fn file(&self) -> std::io::Result<(OwnedFd, usize)> {
+        Ok((self.pool.fd.try_clone()?, self.offset))
+    }
+
     pub fn write_from(&self, pixels: &[u32], pixels_width: usize, x: usize, y: usize) -> bool {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let fits = x + w <= pixels_width && (y + h) * pixels_width <= pixels.len();

@@ -35,6 +35,7 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 mod planes;
@@ -157,6 +158,16 @@ struct Output {
     cursor_plane: Option<plane::Handle>,
     cursor: Option<planes::CursorPlane>,
     committed_cursor: Option<(framebuffer::Handle, (i32, i32))>,
+    legacy_cursor: LegacyCursor,
+    pipe: u32,
+    vblank_requested: bool,
+    vblanks_broken: bool,
+    primary_rect: Rect,
+    overlay: Option<OverlayPlane>,
+    overlay_shown: Option<(u64, (i32, i32))>,
+    overlay_front: Option<u64>,
+    overlay_pending: Option<Option<u64>>,
+    reconfiguring: bool,
     gamma_size: Option<u32>,
     pending_gamma: Option<Option<Vec<u16>>>,
     gamma_blob: u32,
@@ -166,6 +177,11 @@ struct Output {
 }
 
 impl Output {
+    fn forget_planes(&mut self) {
+        (self.front, self.pending, self.vblank_requested, self.primary_rect) = (None, None, false, ((0, 0), (0, 0)));
+        (self.overlay_shown, self.overlay_front, self.overlay_pending) = (None, None, None);
+    }
+
     fn info(&self) -> OutputInfo {
         let modes = self.modes.iter().map(mode).collect();
         let preferred = self.modes.iter().find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED)).map(mode);
@@ -206,6 +222,7 @@ pub struct Kms {
     clients: HashMap<u64, planes::ClientFb>,
     handles: planes::Handles,
     rejected: HashSet<u64>,
+    overlay_rejected: HashSet<u64>,
     dead: Vec<u64>,
 }
 
@@ -217,8 +234,45 @@ enum Shown {
 
 pub enum Primary<'a> {
     Slot(usize, Option<OwnedFd>),
-    Client(u64, &'a gfx::Dmabuf),
+    Client(u64, &'a gfx::Dmabuf, (i32, i32)),
     Keep,
+}
+
+type Rect = ((i32, i32), (u32, u32));
+
+#[derive(Clone, Copy, Default)]
+struct LegacyCursor {
+    usable: bool,
+    unknown: bool,
+    image: Option<u64>,
+    position: Option<(i32, i32)>,
+    slow: u32,
+}
+
+const PLANE_PROPERTIES: [&str; 10] =
+    ["FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H"];
+const SLOW_CURSOR: Duration = Duration::from_millis(2);
+const SLOW_CURSOR_LIMIT: u32 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CursorUpdate {
+    Atomic,
+    Unchanged,
+    Deferred,
+    Updated(Duration),
+}
+
+struct OverlayPlane {
+    plane: plane::Handle,
+    formats: Vec<(u32, u64)>,
+    blend_none: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct OverlayImage<'a> {
+    pub key: u64,
+    pub dmabuf: &'a gfx::Dmabuf,
+    pub at: (i32, i32),
 }
 
 #[derive(Clone, Copy)]
@@ -231,11 +285,14 @@ pub struct CursorImage<'a> {
 
 impl Kms {
     pub fn open(config: Config, render_node: u64, formats: &[(u32, u64)], use_seat: bool) -> Result<Self> {
+        Self::open_card(config, &card_path(render_node)?, formats, use_seat)
+    }
+
+    pub fn open_card(config: Config, path: &Path, formats: &[(u32, u64)], use_seat: bool) -> Result<Self> {
         let session = Rc::new(RefCell::new(Session::default()));
-        let path = card_path(render_node)?;
         let card = match use_seat {
-            true => Card(open_with_seat(&session, &path)?),
-            false => Card(rustix::fs::open(&path, rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC, 0.into())?),
+            true => Card(open_with_seat(&session, path)?),
+            false => Card(rustix::fs::open(path, rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC, 0.into())?),
         };
         rustix::fs::fcntl_setfl(&card.0, rustix::fs::fcntl_getfl(&card.0)? | rustix::fs::OFlags::NONBLOCK)?;
         card.set_client_capability(drm::ClientCapability::UniversalPlanes, true)?;
@@ -267,6 +324,7 @@ impl Kms {
             clients: HashMap::new(),
             handles: HashMap::new(),
             rejected: HashSet::new(),
+            overlay_rejected: HashSet::new(),
             dead: vec![],
         };
         kms.scan()?;
@@ -359,9 +417,19 @@ impl Kms {
         id: OutputId,
         primary: Primary,
         cursor: Option<CursorImage>,
+        overlay: Option<OverlayImage>,
         tearing: bool,
     ) -> Result<()> {
         let index = self.outputs.iter().position(|o| o.id == id).ok_or("unknown output")?;
+        let overlay_fb = match overlay {
+            Some(image) => Some((self.import(image.key, image.dmabuf, true)?, image)),
+            None => None,
+        };
+        let placed = match &primary {
+            Primary::Client(_, dmabuf, at) => Some((*at, size(dmabuf))),
+            Primary::Keep => Some(self.outputs[index].primary_rect),
+            Primary::Slot(..) => None,
+        };
         let (framebuffer, shown, fence) = self.primary(index, primary)?;
         let in_fence = fence.as_ref().map(|f| property::Value::SignedRange(f.as_raw_fd().into()));
         let modeset = self.outputs[index].modeset;
@@ -372,7 +440,11 @@ impl Kms {
             _ => None,
         };
         let gamma = o.pending_gamma.take();
-        if tearing && !modeset && cursor == o.committed_cursor && gamma.is_none() {
+        let (w, h) = o.mode.size();
+        let rect = placed.unwrap_or(((0, 0), (w.into(), h.into())));
+        let overlay_state = overlay.map(|image| (image.key, image.at));
+        let planes_kept = rect == o.primary_rect && overlay_state.is_none() && o.overlay_shown.is_none();
+        if tearing && !modeset && planes_kept && cursor == o.committed_cursor && gamma.is_none() {
             match flip_async(&self.card, o, framebuffer, in_fence) {
                 Ok(()) => {
                     o.pending = Some(shown);
@@ -403,12 +475,24 @@ impl Kms {
             }
             flags |= AtomicCommitFlags::ALLOW_MODESET;
         }
-        let (w, h) = o.mode.size();
-        request.place(o.plane, Some((framebuffer, o.crtc)), (0, 0), (w.into(), h.into()));
+        request.place(o.plane, Some((framebuffer, o.crtc)), rect.0, rect.1);
         if let Some(fence) = in_fence {
             request.set(o.plane, "IN_FENCE_FD", fence);
         }
-        if let Some(plane) = &o.cursor {
+        if let Some(plane) = &o.overlay {
+            match overlay_fb {
+                Some((fb, image)) => {
+                    request.place(plane.plane, Some((fb, o.crtc)), image.at, size(image.dmabuf));
+                    if let Some(none) = plane.blend_none {
+                        request.set(plane.plane, "pixel blend mode", property::Value::UnsignedRange(none));
+                    }
+                }
+                None if modeset || o.overlay_shown.is_some() => request.place(plane.plane, None, (0, 0), (0, 0)),
+                None => {}
+            }
+        }
+        let legacy = o.legacy_cursor.usable;
+        if let Some(plane) = o.cursor.as_ref().filter(|_| !legacy || modeset) {
             let (fb, position) = cursor.map_or((None, (0, 0)), |(fb, position)| (Some((fb, o.crtc)), position));
             request.place(plane.plane, fb, position, plane.size);
         }
@@ -430,11 +514,11 @@ impl Kms {
         if let Err(e) = self.card.atomic_commit(flags, request.0) {
             let errno = e.raw_os_error().map(rustix::io::Errno::from_raw_os_error);
             let invalid = matches!(errno, Some(rustix::io::Errno::INVAL | rustix::io::Errno::RANGE));
-            if let Shown::Client(key) = shown
-                && invalid
-                && !modeset
-            {
-                self.rejected.insert(key);
+            match (overlay, shown) {
+                (_, _) if !invalid || modeset => {}
+                (Some(image), _) => drop(self.overlay_rejected.insert(image.key)),
+                (None, Shown::Client(key)) => drop(self.rejected.insert(key)),
+                (None, Shown::Slot(_)) => {}
             }
             blobs.into_iter().for_each(|b| drop(self.card.destroy_property_blob(b)));
             match gamma_blob.is_some() && invalid {
@@ -455,17 +539,38 @@ impl Kms {
                 let _ = self.card.destroy_property_blob(old);
             }
         }
-        if let Some(plane) = o.cursor.as_mut() {
+        if (!legacy || modeset)
+            && let Some(plane) = o.cursor.as_mut()
+        {
             plane.committed(cursor.is_some());
         }
+        if legacy && modeset {
+            o.legacy_cursor = LegacyCursor { usable: true, unknown: cursor.is_some(), ..Default::default() };
+        }
+        let client = |s: Option<Shown>| matches!(s, Some(Shown::Client(_)));
+        let overlay_at = |s: Option<(u64, (i32, i32))>| s.map(|s| s.1);
+        o.reconfiguring = modeset
+            || rect != o.primary_rect
+            || client(Some(shown)) != client(o.front)
+            || overlay_at(overlay_state) != overlay_at(o.overlay_shown);
+        if modeset || overlay_state != o.overlay_shown {
+            o.overlay_pending = Some(overlay_state.map(|s| s.0));
+        }
+        if modeset {
+            (o.vblank_requested, o.vblanks_broken) = (false, false);
+        }
         (o.pending, o.modeset, o.committed_cursor) = (Some(shown), false, cursor);
+        (o.primary_rect, o.overlay_shown) = (rect, overlay_state);
         Ok(())
     }
 
     fn foreign_planes(&self, index: usize) -> Vec<(plane::Handle, property::Handle, property::Handle)> {
         let o = &self.outputs[index];
-        let ours: Vec<plane::Handle> =
-            self.outputs.iter().flat_map(|o| [Some(o.plane), o.cursor.as_ref().map(|c| c.plane)]).flatten().collect();
+        let ours = self
+            .outputs
+            .iter()
+            .flat_map(|o| [Some(o.plane), o.cursor.as_ref().map(|c| c.plane), o.overlay.as_ref().map(|p| p.plane)]);
+        let ours: Vec<plane::Handle> = ours.flatten().collect();
         let planes = self.card.plane_handles().unwrap_or_default();
         let attached = |p: &plane::Handle| self.card.get_plane(*p).is_ok_and(|i| i.crtc() == Some(o.crtc));
         let handles =
@@ -473,16 +578,26 @@ impl Kms {
         planes.into_iter().filter(|p| !ours.contains(p) && attached(p)).filter_map(handles).collect()
     }
 
+    fn import(&mut self, key: u64, dmabuf: &gfx::Dmabuf, overlay: bool) -> Result<framebuffer::Handle> {
+        if let Some(fb) = self.clients.get(&key) {
+            return Ok(fb.framebuffer);
+        }
+        let fb = planes::import(&self.card, dmabuf, &mut self.handles).inspect_err(|_| {
+            match overlay {
+                true => self.overlay_rejected.insert(key),
+                false => self.rejected.insert(key),
+            };
+        })?;
+        let framebuffer = fb.framebuffer;
+        self.clients.insert(key, fb);
+        Ok(framebuffer)
+    }
+
     fn primary(&mut self, index: usize, primary: Primary) -> Result<(framebuffer::Handle, Shown, Option<OwnedFd>)> {
         let (shown, fence) = match primary {
             Primary::Slot(slot, fence) => (Shown::Slot(slot), fence),
-            Primary::Client(key, dmabuf) => {
-                if !self.clients.contains_key(&key) {
-                    let fb = planes::import(&self.card, dmabuf, &mut self.handles).inspect_err(|_| {
-                        self.rejected.insert(key);
-                    })?;
-                    self.clients.insert(key, fb);
-                }
+            Primary::Client(key, dmabuf, _) => {
+                self.import(key, dmabuf, false)?;
                 (Shown::Client(key), None)
             }
             Primary::Keep => (self.outputs[index].front.ok_or("nothing on screen")?, None),
@@ -502,11 +617,91 @@ impl Kms {
         Ok((framebuffer, shown, fence))
     }
 
-    pub fn can_scanout(&self, id: OutputId, key: u64, dmabuf: &gfx::Dmabuf) -> bool {
-        self.output(id).is_some_and(|o| {
-            let (w, h) = o.mode.size();
-            dmabuf.size == (w.into(), h.into()) && o.formats.contains(&(dmabuf.format, dmabuf.modifier))
-        }) && !self.rejected.contains(&key)
+    pub fn can_scanout(&self, id: OutputId, key: u64, dmabuf: &gfx::Dmabuf, at: (i32, i32)) -> bool {
+        self.output(id).is_some_and(|o| fits(o, dmabuf, at) && o.formats.contains(&(dmabuf.format, dmabuf.modifier)))
+            && !self.rejected.contains(&key)
+    }
+
+    pub fn can_overlay(&self, id: OutputId, key: u64, dmabuf: &gfx::Dmabuf, at: (i32, i32)) -> bool {
+        let usable = |o: &Output| {
+            let Some(plane) = &o.overlay else { return false };
+            let opaque = plane.blend_none.is_some() || dmabuf.format as u8 == b'X';
+            opaque && fits(o, dmabuf, at) && plane.formats.contains(&(dmabuf.format, dmabuf.modifier))
+        };
+        self.output(id).is_some_and(usable) && !self.rejected.contains(&key) && !self.overlay_rejected.contains(&key)
+    }
+
+    pub fn vblank_events(&self, id: OutputId) -> bool {
+        self.active && self.output(id).is_some_and(|o| o.enabled && !o.modeset && !o.vblanks_broken)
+    }
+
+    pub fn request_vblank(&mut self, id: OutputId) -> bool {
+        if !self.vblank_events(id) {
+            return false;
+        }
+        let Some(o) = self.outputs.iter_mut().find(|o| o.id == id) else { return false };
+        if o.vblank_requested {
+            return true;
+        }
+        let target = drm::VblankWaitTarget::Relative(1);
+        match self.card.wait_vblank(target, drm::VblankWaitFlags::EVENT, o.pipe, u32::from(o.crtc) as usize) {
+            Ok(_) => o.vblank_requested = true,
+            Err(e) => {
+                log::warn!("{}: no vblank events until the next modeset: {e}", o.name);
+                o.vblanks_broken = true;
+            }
+        }
+        o.vblank_requested
+    }
+
+    pub fn set_cursor(&mut self, id: OutputId, cursor: Option<CursorImage>) -> CursorUpdate {
+        let active = self.active;
+        let Some(o) = self.outputs.iter_mut().find(|o| o.id == id) else { return CursorUpdate::Atomic };
+        let Some(plane) = o.cursor.as_mut().filter(|_| active && o.enabled && !o.modeset && o.legacy_cursor.usable)
+        else {
+            return CursorUpdate::Atomic;
+        };
+        let was = o.legacy_cursor;
+        let (image, position) = match &cursor {
+            Some(c) => (Some(c.key), Some(c.position)),
+            None if was.image.is_none() && !was.unknown => return CursorUpdate::Unchanged,
+            None => (was.image, None),
+        };
+        if !was.unknown && image == was.image && position == was.position {
+            return CursorUpdate::Unchanged;
+        }
+        if o.reconfiguring && o.pending.is_some() {
+            return CursorUpdate::Deferred;
+        }
+        let start = Instant::now();
+        let result = (|| -> Result<()> {
+            if let Some(c) = cursor.as_ref().filter(|c| was.unknown || was.image != Some(c.key)) {
+                plane.framebuffer(c.key, c.pixels, c.size)?;
+                #[allow(deprecated)]
+                self.card.set_cursor2(o.crtc, Some(plane.written_buffer().ok_or("no cursor buffer")?), (0, 0))?;
+                plane.committed(true);
+            }
+            let (w, h) = plane.size;
+            #[allow(deprecated)]
+            self.card.move_cursor(o.crtc, position.unwrap_or((-(w as i32), -(h as i32))))?;
+            Ok(())
+        })();
+        let took = start.elapsed();
+        if let Err(e) = result {
+            log::warn!("{}: cursor updates go with page flips: {e}", o.name);
+            o.legacy_cursor = LegacyCursor::default();
+            return CursorUpdate::Atomic;
+        }
+        let slow = was.slow + u32::from(took > SLOW_CURSOR);
+        o.legacy_cursor = LegacyCursor { usable: true, unknown: false, image, position, slow };
+        if took > SLOW_CURSOR {
+            log::debug!("{}: cursor update blocked for {took:?}", o.name);
+        }
+        if slow >= SLOW_CURSOR_LIMIT {
+            log::warn!("{}: cursor updates keep blocking, they go with page flips", o.name);
+            o.legacy_cursor = LegacyCursor::default();
+        }
+        CursorUpdate::Updated(took)
     }
 
     pub fn cursor_size(&self, id: OutputId) -> Option<(i32, i32)> {
@@ -538,8 +733,12 @@ impl Kms {
     }
 
     pub fn scanned_out(&self) -> Vec<u64> {
-        let shown = self.outputs.iter().flat_map(|o| [o.front, o.pending]).flatten();
-        shown.filter_map(|s| if let Shown::Client(key) = s { Some(key) } else { None }).collect()
+        let primary = self.outputs.iter().flat_map(|o| [o.front, o.pending]).flatten().filter_map(|s| match s {
+            Shown::Client(key) => Some(key),
+            Shown::Slot(_) => None,
+        });
+        let overlay = self.outputs.iter().flat_map(|o| [o.overlay_front, o.overlay_pending.flatten()]).flatten();
+        primary.chain(overlay).collect()
     }
 
     pub fn forget_clients(&mut self, dead: impl IntoIterator<Item = u64>) {
@@ -553,6 +752,7 @@ impl Kms {
                 planes::release(&self.card, fb, &mut self.handles);
             }
             self.rejected.remove(&key);
+            self.overlay_rejected.remove(&key);
         }
     }
 
@@ -562,12 +762,15 @@ impl Kms {
         request.set(o.connector, "CRTC_ID", property::Value::CRTC(None));
         request.set(o.crtc, "ACTIVE", property::Value::Boolean(false));
         request.set(o.crtc, "MODE_ID", property::Value::Blob(0));
-        for plane in [Some(o.plane), o.cursor.as_ref().map(|c| c.plane)].into_iter().flatten() {
+        let planes = [Some(o.plane), o.cursor.as_ref().map(|c| c.plane), o.overlay.as_ref().map(|p| p.plane)];
+        for plane in planes.into_iter().flatten() {
             request.place(plane, None, (0, 0), (0, 0));
         }
         let request = request.0;
         o.committed_cursor = None;
-        (o.enabled, o.front, o.pending) = (false, None, None);
+        o.legacy_cursor = LegacyCursor { usable: o.legacy_cursor.usable, ..Default::default() };
+        o.forget_planes();
+        o.enabled = false;
         if self.active {
             self.card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, request)?;
         }
@@ -593,6 +796,18 @@ impl Kms {
                 .inspect_err(|e| log::warn!("{}: no cursor plane: {e}", o.name))
                 .ok();
         }
+        if self.outputs[index].overlay.is_none() {
+            let claimed: Vec<plane::Handle> =
+                self.outputs.iter().filter_map(|o| Some(o.overlay.as_ref()?.plane)).collect();
+            let o = &mut self.outputs[index];
+            if let Some(plane) = find_overlay(&self.card, o.crtc, &claimed) {
+                collect_properties(&self.card, plane, &PLANE_PROPERTIES, &mut o.properties);
+                collect_properties(&self.card, plane, &["pixel blend mode"], &mut o.properties);
+                let blend_none = enum_value(&self.card, plane, "pixel blend mode", "None");
+                o.overlay = Some(OverlayPlane { plane, formats: planes::formats(&self.card, plane), blend_none });
+            }
+        }
+        let o = &mut self.outputs[index];
         for buffer in &mut buffers {
             self.next_serial += 1;
             buffer.serial = self.next_serial;
@@ -629,11 +844,23 @@ impl Kms {
             && let Ok(drm_events) = self.card.receive_events()
         {
             for event in drm_events {
-                let DrmEvent::PageFlip(flip) = event else { continue };
-                if let Some(o) = self.outputs.iter_mut().find(|o| o.crtc == flip.crtc) {
-                    o.front = o.pending.take().or(o.front);
-                    let flip = Flip { time: flip.duration, sequence: flip.frame.into() };
-                    events.push(Event::Frame { output: o.id, flip: Some(flip) });
+                match event {
+                    DrmEvent::PageFlip(flip) => {
+                        if let Some(o) = self.outputs.iter_mut().find(|o| o.crtc == flip.crtc) {
+                            o.front = o.pending.take().or(o.front);
+                            o.overlay_front = o.overlay_pending.take().unwrap_or(o.overlay_front);
+                            let flip = Flip { time: flip.duration, sequence: flip.frame.into() };
+                            events.push(Event::Frame { output: o.id, flip: Some(flip) });
+                        }
+                    }
+                    DrmEvent::Vblank(vblank) => {
+                        if let Some(o) = self.outputs.iter_mut().find(|o| o.crtc == vblank.crtc) {
+                            o.vblank_requested = false;
+                            let vblank = Flip { time: vblank.time, sequence: vblank.frame.into() };
+                            events.push(Event::Vblank { output: o.id, vblank });
+                        }
+                    }
+                    DrmEvent::Unknown(_) => {}
                 }
             }
         }
@@ -736,7 +963,8 @@ impl Kms {
                 _ => {}
             }
             for o in &mut self.outputs {
-                (o.front, o.pending, o.modeset) = (None, None, o.modeset || active);
+                o.forget_planes();
+                o.modeset |= active;
             }
             events.push(Event::Session(active));
         }
@@ -946,6 +1174,24 @@ fn open_input(session: &Rc<RefCell<Session>>) -> Result<Libinput> {
     Ok(input)
 }
 
+fn size(dmabuf: &gfx::Dmabuf) -> (u32, u32) {
+    (dmabuf.size.0.max(0) as u32, dmabuf.size.1.max(0) as u32)
+}
+
+fn fits(o: &Output, dmabuf: &gfx::Dmabuf, (x, y): (i32, i32)) -> bool {
+    let (w, h) = o.mode.size();
+    x >= 0 && y >= 0 && x + dmabuf.size.0 <= w.into() && y + dmabuf.size.1 <= h.into()
+}
+
+fn find_overlay(card: &Card, crtc: crtc::Handle, claimed: &[plane::Handle]) -> Option<plane::Handle> {
+    let resources = card.resource_handles().ok()?;
+    card.plane_handles().ok()?.into_iter().find(|&p| {
+        !claimed.contains(&p)
+            && property_value(card, p, "type") == Some(0)
+            && card.get_plane(p).is_ok_and(|i| resources.filter_crtcs(i.possible_crtcs()).contains(&crtc))
+    })
+}
+
 fn new_output(
     card: &Card,
     resources: &ResourceHandles,
@@ -981,12 +1227,10 @@ fn new_output(
         &["MODE_ID", "ACTIVE", "VRR_ENABLED", "GAMMA_LUT", "DEGAMMA_LUT", "CTM"],
         &mut properties,
     );
-    let plane_properties =
-        ["FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H"];
-    collect_properties(card, plane, &plane_properties, &mut properties);
+    collect_properties(card, plane, &PLANE_PROPERTIES, &mut properties);
     collect_properties(card, plane, &["IN_FENCE_FD"], &mut properties);
     if let Some(cursor) = cursor_plane {
-        collect_properties(card, cursor, &plane_properties, &mut properties);
+        collect_properties(card, cursor, &PLANE_PROPERTIES, &mut properties);
     }
     let name = format!("{}-{}", info.interface().as_str(), info.interface_id());
     Ok(Output {
@@ -1007,6 +1251,16 @@ fn new_output(
         cursor_plane,
         cursor: None,
         committed_cursor: None,
+        legacy_cursor: LegacyCursor { usable: true, ..Default::default() },
+        pipe: resources.crtcs().iter().position(|&c| c == crtc).unwrap_or(0) as u32,
+        vblank_requested: false,
+        vblanks_broken: false,
+        primary_rect: ((0, 0), (0, 0)),
+        overlay: None,
+        overlay_shown: None,
+        overlay_front: None,
+        overlay_pending: None,
+        reconfiguring: false,
         gamma_size: property_value(card, crtc, "GAMMA_LUT_SIZE").map(|s| s as u32).filter(|&s| s > 0),
         pending_gamma: None,
         gamma_blob: 0,
@@ -1060,6 +1314,13 @@ fn property(card: &Card, object: impl ResourceHandle, name: &str) -> Option<(pro
     let (handles, values) = properties.as_props_and_values();
     let named = |h: &property::Handle| card.get_property(*h).is_ok_and(|p| p.name().to_bytes() == name.as_bytes());
     handles.iter().position(named).map(|i| (handles[i], values[i]))
+}
+
+fn enum_value(card: &Card, object: impl ResourceHandle, name: &str, value: &str) -> Option<u64> {
+    let info = card.get_property(property(card, object, name)?.0).ok()?;
+    let property::ValueType::Enum(values) = info.value_type() else { return None };
+    let (raw, values) = values.values();
+    values.iter().position(|v| v.name().to_bytes() == value.as_bytes()).map(|i| raw[i])
 }
 
 fn property_value(card: &Card, object: impl ResourceHandle, name: &str) -> Option<u64> {

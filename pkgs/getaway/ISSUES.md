@@ -72,12 +72,44 @@ decorations from it.
 
 ### Untested by the harness
 
-- KMS specifics (direct scanout, plane assignment, gamma blobs, VT switch,
-  `IN_FORMATS` in the scanout tranche, `zero_copy` presentation feedback),
-  libinput event coverage (absolute pointer motion and keyboard LEDs are
-  handled but only checked through the headless backend), xwayland-satellite
-  supervision. The headless backend renders
-  into memory, so these need a real-hardware check.
+- KMS specifics (gamma blobs, VT switch, `IN_FORMATS` in the scanout tranche,
+  `zero_copy` presentation feedback), libinput event coverage (absolute pointer
+  motion and keyboard LEDs are handled but only checked through the headless
+  backend), xwayland-satellite supervision. The headless backend renders into
+  memory, so these need a real-hardware check.
+- `kms/tests/vkms.rs` covers flips, vblank events, the legacy cursor, tearing
+  fallback, direct and offset scanout and the overlay plane on vkms. It needs
+  `sudo modprobe vkms enable_cursor=1 enable_overlay=1`, then
+  `nix develop ../..#rust -c cargo test -p getaway-kms --test vkms -- --nocapture`
+  in this directory, then `sudo modprobe -r vkms` (Jay would pick up the
+  virtual output). Without vkms the tests pass without testing.
+
+### Manual test plan (rendering and latency changes of 2026-12-06)
+
+Run with `./dev.sh run`; the stats line in `target/dev/getaway.log` reads
+`NAME fps scanout overlay missed cpu gpu latency [latch] [cursor] [idle (reasons)]`,
+and `target/dev/env` enables debug logs for render and KMS.
+
+1. Overlay plane: a windowed game or mpv in a tile shows `overlay N` at its
+   frame rate with near-zero gpu time; the log says `overlay plane in use` or
+   why not. Popups over it, moving and resizing it end and resume the overlay
+   without black or stale areas; grim and portal screencasts include it.
+2. Shm uploads: foot in a large tile (`seq 1 10000000`, scrolling, selecting),
+   Xwayland clients and resizes show no torn, stale or garbled regions, and
+   `cpu .../max` no longer spikes to 20-30 ms.
+3. Hidden surfaces and vblank callbacks: video in Firefox or Discord on another
+   workspace resumes at once when shown and causes no `idle (...[frame])`;
+   changing the layout of a hidden workspace leaves no window at its old size;
+   smooth scrolling and video on the 60 Hz output stay smooth with `missed` 0
+   and `latch` at a few ms.
+4. Cursor: smooth on the VRR output on an idle desktop (`idle (cursor N)`),
+   no `cursor update blocked` around fullscreen switches or the overlay turning
+   on; animated cursors, drag icons, crossing outputs, Xwayland clients, VT
+   switch, `wlopm` off/on and the lock screen all show it correctly.
+5. Fullscreen games: direct scanout with tearing (`scanout` = fps, latency
+   about 0.2 ms); a visible cursor (Deadlock's shop) barely raises it.
+6. Letterboxed scanout: a fullscreen game rendering unscaled below native
+   resolution counts as `scanout`.
 
 ## Resolved (2026-12-05)
 

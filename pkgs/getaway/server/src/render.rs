@@ -1,6 +1,6 @@
 use crate::{
     Key, State,
-    backend::{Cursor, Frame, Result, Shown, Target},
+    backend::{Cursor, CursorUpdate, Frame, Result, Shown, Target},
     base, client, cursor, output,
     privileged::{
         capture::{self, Source},
@@ -21,11 +21,28 @@ use std::{
 use wm::Rect;
 
 pub fn render(st: &mut State) {
-    let dead = st.garbage.take();
+    render_outputs(st);
+    let floating = Floating::of(st);
+    request_vblanks(st, &floating);
+}
+
+fn free_garbage(st: &mut State) {
+    let (dead, stages) = {
+        let mut bin = st.garbage.borrow_mut();
+        (std::mem::take(&mut bin.buffers), std::mem::take(&mut bin.stages))
+    };
     for &(serial, texture) in &dead {
         texture.into_iter().chain(st.capture_targets.remove(&serial)).for_each(|t| st.renderer.free(t));
     }
     st.backend.forget(&dead.iter().map(|d| d.0).collect::<Vec<_>>());
+    let (done, copying): (Vec<_>, Vec<_>) =
+        stages.into_iter().partition(|s| s.done.load(std::sync::atomic::Ordering::Acquire));
+    done.iter().for_each(|s| st.renderer.unstage(s.stage));
+    st.garbage.borrow_mut().stages.extend(copying);
+}
+
+fn render_outputs(st: &mut State) {
+    free_garbage(st);
     gpu_done(st);
     capture::window_frames(st);
     capture::cursors(st);
@@ -33,6 +50,9 @@ pub fn render(st: &mut State) {
         st.outputs.iter_mut().for_each(|o| o.dirty = true);
     }
     let now = Instant::now();
+    cursor_sync(st);
+    let floating = Floating::of(st);
+    hidden_surfaces(st, now, &floating);
     let due: Vec<OutputId> = schedule(st).filter(|o| o.1.is_none_or(|t| t <= now)).map(|o| o.0).collect();
     let dark = |o: &&output::Output| o.enabled && o.off && o.mirror.is_none() && capture::pending_on(st, o.id);
     let dark: Vec<OutputId> = st.outputs.iter().filter(dark).map(|o| o.id).collect();
@@ -50,23 +70,25 @@ pub fn render(st: &mut State) {
     if due.is_empty() {
         return;
     }
-    let presented: Vec<OutputId> = due.into_iter().filter(|&output| render_output(st, output, &items)).collect();
-    let Some(&fallback) = presented.first() else { return };
+    let presented: Vec<OutputId> =
+        due.into_iter().filter(|&output| render_output(st, output, &items, &floating)).collect();
+    if presented.is_empty() {
+        return;
+    }
     st.profile.all_latched();
     let mut discarded = vec![];
     let hidden: HashSet<Key> = st.surfaces.keys().copied().filter(|&k| session_lock::hides(st, k)).collect();
     let scanouts: Vec<(OutputId, u64)> = st.outputs.iter().filter_map(|o| Some((o.id, o.scanout?))).collect();
-    for (key, surface) in st.surfaces.iter_mut().filter(|(k, _)| !hidden.contains(k)) {
-        let shown = surface.outputs.iter().copied().find(|o| presented.contains(o));
-        let Some(output) = shown.or(surface.outputs.is_empty().then_some(fallback)) else { continue };
+    for (&key, surface) in st.surfaces.iter_mut().filter(|(k, _)| !hidden.contains(k)) {
+        let Some(output) = presented.iter().copied().find(|&o| floating.on(key, surface, o)) else { continue };
         st.presented.extend(surface.callbacks.drain(..).map(|id| ((key.0, id), output)));
-        match shown {
-            Some(_) => {
+        match !surface.outputs.is_empty() {
+            true => {
                 let serial = surface.buffer.as_ref().map(|b| b.serial);
                 let zero_copy = scanouts.iter().any(|&(o, s)| o == output && Some(s) == serial);
                 st.presented_feedback.extend(surface.feedbacks.drain(..).map(|id| ((key.0, id), output, zero_copy)));
             }
-            None => discarded.push((key.0, std::mem::take(&mut surface.feedbacks))),
+            false => discarded.push((key.0, std::mem::take(&mut surface.feedbacks))),
         }
     }
     for (c, feedbacks) in discarded {
@@ -87,17 +109,39 @@ fn gpu_done(st: &mut State) {
     surface::release_retired(st);
 }
 
-fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
+fn render_output(st: &mut State, id: OutputId, scene: &[Item], floating: &Floating) -> bool {
     let start = Instant::now();
     let Some(output) = output::find(st, id) else { return false };
-    let (frame, mirror, cursor_shown) = (output.frame(), output.mirror, output.cursor_shown);
+    let (frame, mirror, cursor_shown, direct) =
+        (output.frame(), output.mirror, output.cursor_shown, output.cursor_direct);
     let plane_cursor =
         st.backend.cursor_size(id).filter(|_| mirror.is_none()).and_then(|size| cursor_image(st, id, size));
-    let cursor_state = plane_cursor.as_ref().map(|c| (c.0, c.2));
+    let framed_cursor = plane_cursor.as_ref().filter(|_| !direct);
+    let cursor_state = framed_cursor.map(|c| (c.0, c.2));
     let Some(ops) = ops(st, Source::Output(id), scene) else { return false };
     let shown = ops.len(plane_cursor.is_none());
+    let candidate = scanout_candidate(&ops, shown, frame);
+    let overlay = match (&candidate, mirror) {
+        (None, None) => {
+            let found = overlay_candidate(st, id, &ops, shown, frame);
+            let why = found.as_ref().err().copied();
+            if let Some(o) = output::find_mut(st, id)
+                && o.overlay_why != why
+            {
+                let state = why.map_or("in use".into(), |w| format!("unused: {w}"));
+                log::debug!("{}: overlay plane {state}", o.info.name);
+                o.overlay_why = why;
+            }
+            found.ok()
+        }
+        _ => None,
+    };
+    let holed = overlay.as_ref().map(|(i, ..)| ops.with_hole(*i));
+    let composed = holed.as_ref().unwrap_or(&ops);
+    let overlay_state = overlay.as_ref().map(|(_, b, at)| (b.serial, *at));
+    let overlay_changed = overlay_state != output::find(st, id).and_then(|o| o.overlay_shown);
     let mut damage = output::find_mut(st, id).map(|o| std::mem::take(&mut o.damage)).unwrap_or_default();
-    let changed = damage.update(&ops.contents[..shown], |i, version| partial(st, &ops, i, version));
+    let changed = damage.update(&composed.contents[..shown], |i, version| partial(st, composed, i, version));
     if let Some(o) = output::find_mut(st, id) {
         o.damage = damage;
     }
@@ -107,21 +151,28 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
     {
         capture::frames(st, workspace, &cropped);
     }
-    if changed.is_empty() && !waiting(st, id) && cursor_shown == cursor_state && !st.backend.needs_commit(id) {
+    let unchanged = changed.is_empty() && !overlay_changed;
+    let cursor_refresh = output::find(st, id).is_some_and(|o| o.cursor_refresh);
+    let cursor_moved = cursor_shown != cursor_state || cursor_refresh;
+    if unchanged && !waiting(st, id, floating) && !cursor_moved && !st.backend.needs_commit(id) {
         output::find_mut(st, id).into_iter().for_each(|o| o.dirty = false);
         return false;
     }
-    let candidate = scanout_candidate(&ops, shown, frame);
-    let ops = &ops.ops[..shown];
-    let cursor = plane_cursor.as_ref().map(|(key, pixels, position)| Cursor {
+    let idle = (unchanged && st.profile.stats()).then(|| match cursor_moved {
+        true => vec!["cursor".into()],
+        false => idle_reasons(st, id, floating),
+    });
+    let ops = &composed.ops[..shown];
+    let cursor = framed_cursor.map(|(key, pixels, position)| Cursor {
         key: *key,
         pixels: &pixels.data,
         size: (pixels.width, pixels.height),
         position: *position,
     });
-    let scanout = candidate.as_ref().and_then(|b| Some((b.serial, b.dmabuf()?)));
-    let tearing = tearing(st, id);
-    let frame_info = Frame { scanout, keep: changed.is_empty(), cursor, tearing };
+    let scanout = candidate.as_ref().and_then(|(b, at)| Some((b.serial, b.dmabuf()?, *at)));
+    let overlay_frame = overlay.as_ref().and_then(|(_, b, at)| Some((b.serial, b.dmabuf()?, *at)));
+    let tearing = tearing(st, id) && overlay.is_none();
+    let frame_info = Frame { scanout, overlay: overlay_frame, keep: changed.is_empty(), cursor, tearing };
     let submitted = st.renderer.submitted();
     let o = st.outputs.iter_mut().find(|o| o.id == id).expect("rendered output exists");
     let (renderer, targets, damage) = (&mut st.renderer, &mut st.scanout_targets, &mut o.damage);
@@ -139,15 +190,33 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item]) -> bool {
     o.retry = None;
     match presented {
         Ok(Shown::Nothing) => false,
+        Err(e)
+            if overlay
+                .as_ref()
+                .is_some_and(|(_, b, at)| b.dmabuf().is_none_or(|d| !st.backend.can_overlay(id, b.serial, d, *at))) =>
+        {
+            log::debug!("{}: overlay plane refused a buffer, composing it: {e}", o.info.name);
+            o.damage = Default::default();
+            render_output(st, id, scene, floating)
+        }
         Ok(shown) => {
             st.profile.rendered(id, &o.info.name, start, shown == Shown::Scanout);
-            o.scanout = candidate.as_ref().filter(|_| shown == Shown::Scanout).map(|b| b.serial);
+            if overlay.is_some() {
+                st.profile.overlay(id);
+            }
+            (o.overlay_shown, o.cursor_refresh) = (overlay_state, false);
+            if let Some(waiters) = idle {
+                st.profile.idle(id, waiters);
+            }
+            let on_plane = |s: &Shown| *s == Shown::Scanout;
+            o.scanout =
+                candidate.as_ref().filter(|_| on_plane(&shown)).map(|(b, _)| b.serial).or(overlay_state.map(|s| s.0));
             o.dirty = false;
             o.cursor_shown = cursor_state;
             if rendered.is_none() {
                 o.gpu_cost = Duration::ZERO;
             }
-            o.render_cost = (o.render_cost * 7 + start.elapsed() + o.gpu_cost) / 8;
+            o.latch.rendered(start.elapsed() + o.gpu_cost);
             o.gpu_frame = rendered.map(|seq| (seq, start)).or(o.gpu_frame);
             o.aimed = o.next_vblank.filter(|&vblank| !o.vrr && !tearing && start <= vblank);
             true
@@ -377,6 +446,29 @@ impl Ops {
         (self.bounds.w, self.bounds.h)
     }
 
+    fn with_hole(&self, i: usize) -> Self {
+        const HOLE: u64 = u64::MAX - 1;
+        let mut holed = Self {
+            bounds: self.bounds,
+            ops: self.ops.clone(),
+            contents: self.contents.clone(),
+            sources: self.sources.clone(),
+            opaque: self.opaque.clone(),
+            split: self.split,
+            hotspot: self.hotspot,
+        };
+        if let (Some(op), Some(content)) = (holed.ops.get_mut(i), holed.contents.get_mut(i)) {
+            let area = match *op {
+                Op::Fill(rect, _) => rect,
+                Op::Texture { dst, clip, .. } => dst.intersect(clip),
+            };
+            *op = Op::Fill(area, 0xff00_0000);
+            *content = (content.0, Content::of(HOLE));
+            holed.sources[i] = None;
+        }
+        holed
+    }
+
     fn len(&self, cursor: bool) -> usize {
         if cursor { self.ops.len() } else { self.split.min(self.ops.len()) }
     }
@@ -451,17 +543,149 @@ impl Ops {
     }
 }
 
-fn waiting(st: &State, output: OutputId) -> bool {
-    let mirror = output::find(st, output).is_some_and(|o| o.mirror.is_some());
-    let on = |s: &surface::Surface| !mirror && (s.outputs.is_empty() || s.outputs.contains(&output));
-    let pending = |s: &surface::Surface| !s.callbacks.is_empty() || !s.feedbacks.is_empty();
-    capture::wants(st, output)
-        || session_lock::announcing(st)
-        || st.surfaces.values().any(|s| s.barrier.iter().any(|b| b.0 == output))
-        || st.surfaces.iter().any(|(&k, s)| on(s) && pending(s) && !session_lock::hides(st, k))
+enum Reason {
+    Capture,
+    Lock,
+    Feedback(Key),
+    Frame(Key),
+    Fifo(Key),
 }
 
-fn scanout_candidate(ops: &Ops, len: usize, frame: gfx::Frame) -> Option<Rc<crate::buffer::Buffer>> {
+fn reasons<'a>(st: &'a State, output: OutputId, floating: &'a Floating) -> impl Iterator<Item = Reason> + 'a {
+    let mirror = output::find(st, output).is_none_or(|o| o.mirror.is_some());
+    let vblanks = st.backend.vblank_events(output);
+    let global = [(capture::wants(st, output), Reason::Capture), (session_lock::announcing(st), Reason::Lock)];
+    let surfaces = st.surfaces.iter().filter(move |_| !mirror).filter_map(move |(&k, s)| {
+        if !floating.on(k, s, output) || session_lock::hides(st, k) {
+            return None;
+        }
+        match () {
+            () if !s.feedbacks.is_empty() => Some(Reason::Feedback(k)),
+            () if !vblanks && !s.callbacks.is_empty() => Some(Reason::Frame(k)),
+            () if !vblanks && s.barrier.iter().any(|b| b.0 == output) => Some(Reason::Fifo(k)),
+            () => None,
+        }
+    });
+    global.into_iter().filter_map(|(on, reason)| on.then_some(reason)).chain(surfaces)
+}
+
+fn waiting(st: &State, output: OutputId, floating: &Floating) -> bool {
+    reasons(st, output, floating).next().is_some()
+}
+
+fn idle_reasons(st: &State, output: OutputId, floating: &Floating) -> Vec<String> {
+    let exe = |k: Key| {
+        let exe = st.clients.get(&k.0).map_or("?", |c| c.exe.as_str());
+        exe.rsplit('/').next().unwrap_or(exe).to_owned()
+    };
+    let mut names: Vec<String> = reasons(st, output, floating)
+        .map(|reason| match reason {
+            Reason::Capture => "capture".into(),
+            Reason::Lock => "lock".into(),
+            Reason::Feedback(k) => format!("{}[feedback]", exe(k)),
+            Reason::Frame(k) => format!("{}[frame]", exe(k)),
+            Reason::Fifo(k) => format!("{}[fifo]", exe(k)),
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        names.push("other".into());
+    }
+    names
+}
+
+pub struct Floating {
+    keys: Vec<Key>,
+    pointer: Option<OutputId>,
+}
+
+impl Floating {
+    pub fn of(st: &State) -> Self {
+        let cursor = match st.cursor {
+            cursor::Cursor::Surface { key, .. } => Some(key),
+            _ => None,
+        };
+        let roleless = st.surfaces.iter().filter(|(_, s)| matches!(s.role, Role::None)).map(|(&k, _)| k);
+        let keys = cursor.into_iter().chain(crate::dnd::icon_key(st)).chain(roleless).collect();
+        let under = st.seat.pointer().and_then(|(x, y)| output::at(st, x, y));
+        let pointer = under.or_else(|| st.outputs.iter().find(|o| o.in_layout())).map(|o| o.id);
+        Self { keys, pointer }
+    }
+
+    fn on(&self, key: Key, s: &surface::Surface, output: OutputId) -> bool {
+        match s.outputs.is_empty() {
+            false => s.outputs.contains(&output),
+            true => self.pointer == Some(output) && self.keys.contains(&key),
+        }
+    }
+
+    fn hidden(&self, key: Key, s: &surface::Surface) -> bool {
+        s.outputs.is_empty() && !self.keys.contains(&key)
+    }
+}
+
+type Overlay = (usize, Rc<crate::buffer::Buffer>, (i32, i32));
+
+const OVERLAY_MIN: i32 = 256 * 256;
+
+fn overlay_candidate(
+    st: &State,
+    id: OutputId,
+    ops: &Ops,
+    len: usize,
+    frame: gfx::Frame,
+) -> std::result::Result<Overlay, &'static str> {
+    if frame.transform != 0 {
+        return Err("output transformed");
+    }
+    let full = Rect::new(0, 0, frame.size.0, frame.size.1);
+    let mut above: Vec<Rect> = vec![];
+    let mut why = "no dmabuf";
+    for i in (0..len).rev() {
+        let area = match ops.ops[i] {
+            Op::Fill(rect, _) => rect,
+            Op::Texture { dst, clip, .. } => dst.intersect(clip),
+        };
+        let found = || {
+            let buffer = ops.sources[i].clone().ok_or("no buffer")?;
+            let dmabuf = buffer.dmabuf().ok_or("not a dmabuf")?;
+            let Op::Texture { dst, clip, alpha, source, transform, .. } = ops.ops[i] else {
+                return Err("not a texture");
+            };
+            let (w, h) = buffer.size();
+            let checks = [
+                (transform == 0, "transformed"),
+                (source == [0.0, 0.0, f64::from(w), f64::from(h)], "cropped"),
+                ((dst.w, dst.h) == (w, h), "scaled"),
+                (ops.opaque[i] && alpha >= 1.0, "translucent"),
+                (clip.intersect(dst) == dst, "clipped"),
+                (full.intersect(dst) == dst && dst != full, "off or covering the output"),
+                (above.iter().all(|r| r.intersect(dst).is_empty()), "covered"),
+                (w * h >= OVERLAY_MIN, "small"),
+            ];
+            if let Some(&(_, why)) = checks.iter().find(|c| !c.0) {
+                return Err(why);
+            }
+            let at = (dst.x, dst.y);
+            match st.backend.can_overlay(id, buffer.serial, dmabuf, at) {
+                true => Ok((i, buffer.clone(), at)),
+                false => Err("refused by the plane"),
+            }
+        };
+        match found() {
+            Ok(found) => return Ok(found),
+            Err("no buffer" | "not a dmabuf" | "not a texture") => {}
+            Err(e) => why = e,
+        }
+        if !area.is_empty() {
+            above.push(area);
+        }
+    }
+    Err(why)
+}
+
+fn scanout_candidate(ops: &Ops, len: usize, frame: gfx::Frame) -> Option<(Rc<crate::buffer::Buffer>, (i32, i32))> {
     let (op, buffer) = ops.ops[..len].last().zip(ops.sources[..len].last())?;
     let opaque = ops.opaque[len - 1];
     let buffer = buffer.clone().filter(|b| opaque && b.dmabuf().is_some() && frame.transform == 0)?;
@@ -469,7 +693,18 @@ fn scanout_candidate(ops: &Ops, len: usize, frame: gfx::Frame) -> Option<Rc<crat
     let full = Rect::new(0, 0, frame.size.0, frame.size.1);
     let (w, h) = buffer.size();
     let whole = source == [0.0, 0.0, f64::from(w), f64::from(h)];
-    (dst == full && clip.intersect(dst) == full && alpha >= 1.0 && whole).then_some(buffer)
+    if !(whole && alpha >= 1.0 && clip.intersect(dst) == dst && full.intersect(dst) == dst) {
+        return None;
+    }
+    if dst == full {
+        return Some((buffer, (0, 0)));
+    }
+    let black = |op: &Op| match *op {
+        Op::Fill(rect, color) => color & 0x00ff_ffff == 0 || dst.intersect(rect) == rect,
+        Op::Texture { dst: d, clip: c, .. } => dst.intersect(d.intersect(c)) == d.intersect(c),
+    };
+    let unscaled = (dst.w, dst.h) == (w, h);
+    (unscaled && ops.ops[..len - 1].iter().all(black)).then_some((buffer, (dst.x, dst.y)))
 }
 
 fn cursor_image(st: &mut State, id: OutputId, (cw, ch): (i32, i32)) -> Option<(u64, Rc<gfx::Pixels>, (i32, i32))> {
@@ -550,7 +785,109 @@ fn disconnect_faulted(st: &mut State) {
 }
 
 pub fn deadline(st: &State) -> Option<Instant> {
-    schedule(st).filter_map(|o| o.1).min()
+    schedule(st).filter_map(|o| o.1).chain(st.hidden_tick).min()
+}
+
+fn cursor_sync(st: &mut State) {
+    let moved = st.seat.moved_at.take();
+    let ids: Vec<(OutputId, bool)> =
+        st.outputs.iter().map(|o| (o.id, o.enabled && !o.off && o.mirror.is_none())).collect();
+    for (id, live) in ids {
+        let Some(size) = st.backend.cursor_size(id) else { continue };
+        let image = cursor_image(st, id, size).filter(|_| live);
+        let cursor = image.as_ref().map(|(key, pixels, position)| Cursor {
+            key: *key,
+            pixels: &pixels.data,
+            size: (pixels.width, pixels.height),
+            position: *position,
+        });
+        let update = st.backend.set_cursor(id, cursor);
+        let Some(o) = st.outputs.iter_mut().find(|o| o.id == id) else { continue };
+        o.cursor_direct = live && update != CursorUpdate::Atomic;
+        if matches!(update, CursorUpdate::Updated(_)) && o.vrr && live {
+            (o.cursor_refresh, o.dirty) = (true, true);
+        }
+        if update == CursorUpdate::Deferred {
+            st.seat.moved_at = st.seat.moved_at.or(moved);
+        }
+        if let CursorUpdate::Updated(took) = update {
+            st.profile.cursor(id, &o.info.name, moved.map_or(took, |m| m.elapsed()));
+        }
+    }
+}
+
+const HIDDEN_PERIOD: Duration = Duration::from_millis(25);
+
+fn hidden_surfaces(st: &mut State, now: Instant, floating: &Floating) {
+    let pending = |s: &surface::Surface| !s.callbacks.is_empty() || !s.feedbacks.is_empty() || !s.barrier.is_empty();
+    let hidden: Vec<Key> =
+        st.surfaces.iter().filter(|&(&k, s)| floating.hidden(k, s) && pending(s)).map(|(&k, _)| k).collect();
+    let hidden: Vec<Key> = hidden.into_iter().filter(|&k| !session_lock::hides(st, k)).collect();
+    let mut waiting = vec![];
+    for key in hidden {
+        let configuring = crate::xdg::configuring(st, key);
+        let Some(s) = st.surfaces.get_mut(&key) else { continue };
+        let feedbacks = std::mem::take(&mut s.feedbacks);
+        if !s.barrier.is_empty() || (configuring && !s.callbacks.is_empty()) {
+            waiting.push((key, configuring));
+        }
+        if !feedbacks.is_empty() {
+            surface::discard(st, key.0, feedbacks);
+        }
+    }
+    if waiting.is_empty() {
+        st.hidden_tick = None;
+        return;
+    }
+    if now < *st.hidden_tick.get_or_insert(now + HIDDEN_PERIOD) {
+        return;
+    }
+    st.hidden_tick = None;
+    let time = st.time();
+    for (key, configuring) in waiting {
+        let callbacks = match st.surfaces.get_mut(&key) {
+            Some(s) if configuring => std::mem::take(&mut s.callbacks),
+            _ => vec![],
+        };
+        callbacks.into_iter().for_each(|callback| base::callback_done(st, key.0, callback, time));
+        crate::commit::lift(st, key);
+    }
+}
+
+fn request_vblanks(st: &mut State, floating: &Floating) {
+    let ids: Vec<OutputId> =
+        st.outputs.iter().filter(|o| o.enabled && !o.off && o.mirror.is_none()).map(|o| o.id).collect();
+    for id in ids {
+        let waits = |(&k, s): (&Key, &surface::Surface)| {
+            let refresh = !s.callbacks.is_empty() || s.barrier.iter().any(|b| b.0 == id);
+            refresh && floating.on(k, s, id) && !session_lock::hides(st, k)
+        };
+        if st.backend.vblank_events(id) && st.surfaces.iter().any(waits) && !st.backend.request_vblank(id) {
+            output::find_mut(st, id).into_iter().for_each(|o| o.dirty = true);
+        }
+    }
+}
+
+pub fn vblank(st: &mut State, output: OutputId, vblank: backend::Flip) {
+    let (now_sec, now_nsec) = crate::monotonic();
+    let at = Instant::now() - std::time::Duration::new(now_sec, now_nsec).saturating_sub(vblank.time);
+    if let Some(o) = output::find_mut(st, output) {
+        o.next_vblank = Some(at + o.period());
+    }
+    let floating = Floating::of(st);
+    let keys: Vec<Key> = st
+        .surfaces
+        .iter()
+        .filter(|&(&k, s)| !s.callbacks.is_empty() && floating.on(k, s, output))
+        .map(|(&k, _)| k)
+        .filter(|&k| !session_lock::hides(st, k))
+        .collect();
+    let time = st.time();
+    for key in keys {
+        let callbacks = st.surfaces.get_mut(&key).map(|s| std::mem::take(&mut s.callbacks)).unwrap_or_default();
+        callbacks.into_iter().for_each(|callback| base::callback_done(st, key.0, callback, time));
+    }
+    crate::commit::vblank(st, output);
 }
 
 fn schedule(st: &State) -> impl Iterator<Item = (OutputId, Option<Instant>)> {
@@ -560,8 +897,13 @@ fn schedule(st: &State) -> impl Iterator<Item = (OutputId, Option<Instant>)> {
 
 fn tearing(st: &State, output: OutputId) -> bool {
     let Some(rect) = output::find(st, output).map(|o| o.rect) else { return false };
-    let tears = |w| st.windows.get(w).and_then(|k| st.surfaces.get(k)).is_some_and(|s| s.tearing);
+    let tears = |w| st.windows.get(w).is_some_and(|&k| tree_tears(st, k));
     st.shell.shown.windows.iter().any(|p| p.fullscreen && p.rect.intersect(rect) == p.rect && tears(&p.window))
+}
+
+fn tree_tears(st: &State, key: Key) -> bool {
+    let Some(s) = st.surfaces.get(&key) else { return false };
+    s.tearing || s.children.iter().any(|&c| tree_tears(st, (key.0, c)))
 }
 
 pub fn frame_done(st: &mut State, output: OutputId, flip: Option<backend::Flip>) {
@@ -575,6 +917,11 @@ pub fn frame_done(st: &mut State, output: OutputId, flip: Option<backend::Flip>)
     st.profile.presented(output, missed);
     let Some(o) = output::find_mut(st, output) else { return };
     o.frames += 1;
+    let period = o.period();
+    o.latch.flipped(missed, period);
+    let margins = o.latch.margins();
+    st.profile.latch(output, margins);
+    let Some(o) = output::find_mut(st, output) else { return };
     if let Some(flipped) = flipped {
         o.next_vblank = Some(flipped + o.period());
     }

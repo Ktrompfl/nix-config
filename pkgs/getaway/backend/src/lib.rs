@@ -76,6 +76,7 @@ pub enum Event {
     Output(OutputEvent),
     Input(InputEvent),
     Frame { output: OutputId, flip: Option<Flip> },
+    Vblank { output: OutputId, vblank: Flip },
     Session(bool),
     Close,
 }

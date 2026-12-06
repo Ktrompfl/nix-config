@@ -2137,7 +2137,8 @@ fn presentation_feedback_is_discarded_when_superseded() {
     let blue = g.shm.buffer(&mut c, w.size, BLUE);
     c.send(w.surface, "attach", args![blue, 0, 0]);
     c.send(w.surface, "commit", args![]);
-    c.roundtrip();
+    // large shm commits latch once their upload thread copied them
+    c.wait(|e| e.is(first, "discarded"));
     assert_eq!(fired(&c, since, first, "discarded"), 1);
     assert_eq!(fired(&c, since, second, "presented") + fired(&c, since, second, "discarded"), 0);
     next_frame(&comp, &mut c);

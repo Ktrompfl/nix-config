@@ -272,6 +272,10 @@ fn forget_offers(st: &mut State, offers: &[Key]) {
     }
 }
 
+pub fn icon_key(st: &State) -> Option<Key> {
+    st.drag.as_ref()?.icon.map(|i| i.0)
+}
+
 pub fn icon(st: &State) -> Option<Item> {
     let (key, (dx, dy)) = st.drag.as_ref()?.icon?;
     let (x, y) = st.seat.pointer()?;

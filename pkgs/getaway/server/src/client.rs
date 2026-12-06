@@ -30,6 +30,7 @@ pub struct Client {
     pub caps: Caps,
     pub pools: Rc<Cell<usize>>,
     pub sandbox: Option<Rc<security::Sandbox>>,
+    pub exe: String,
 }
 
 pub trait Slot: Sized + 'static {
@@ -249,7 +250,7 @@ pub fn add(st: &mut State, stream: UnixStream, caps: Caps, sandbox: Option<Rc<se
     }
     let exe = executable(&stream).unwrap_or_default();
     log::debug!("client {c} connected: {exe} caps {caps:#x} sandbox {sandbox:?}");
-    st.clients.insert(c, Client { conn: Connection::new(stream), caps, pools: Default::default(), sandbox });
+    st.clients.insert(c, Client { conn: Connection::new(stream), caps, pools: Default::default(), sandbox, exe });
 }
 
 fn executable(stream: &impl AsFd) -> Option<String> {

@@ -18,6 +18,10 @@ impl<T: Copy> Configures<T> {
         self.acked
     }
 
+    pub fn outstanding(&self) -> bool {
+        self.sent.back().is_some_and(|&(serial, _)| self.acked.is_none_or(|a| !reached(a, serial)))
+    }
+
     pub fn send(&mut self, serial: u32, state: T) {
         if self.sent.len() == MAX_CONFIGURES {
             self.sent.pop_front();

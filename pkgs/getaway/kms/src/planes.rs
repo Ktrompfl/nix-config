@@ -134,6 +134,10 @@ impl CursorPlane {
         Ok(self.buffers[index].1)
     }
 
+    pub fn written_buffer(&self) -> Option<&BufferObject<()>> {
+        self.written.map(|(_, index)| &self.buffers[index].0)
+    }
+
     pub fn committed(&mut self, shown: bool) {
         self.committed = self.written.map(|w| w.1).filter(|_| shown);
     }

@@ -34,6 +34,7 @@ const RECENT_SERIALS: usize = 16;
 
 #[derive(Default)]
 pub struct Seat {
+    pub moved_at: Option<std::time::Instant>,
     keymap: Option<(OwnedFd, u32)>,
     default_keymap: Option<KeymapNames>,
     compiled: Vec<(Option<KeymapNames>, OwnedFd, u32)>,
@@ -534,6 +535,9 @@ fn hover(st: &mut State, x: f64, y: f64, moved: bool) {
         return dnd::motion(st, x, y);
     }
     st.render_dirty |= moved;
+    if moved {
+        st.seat.moved_at.get_or_insert_with(std::time::Instant::now);
+    }
     let grab = grabbing_popup(st).map(|k| k.0);
     let held = st.seat.grab.and_then(|k| scene::surface_origin(st, k).map(|(ox, oy)| (k, ox, oy)));
     let hit = match held {

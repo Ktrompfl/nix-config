@@ -139,6 +139,7 @@ fn update_surfaces(st: &mut State, resync: bool) {
     let default = output::default_scale(st);
     let rects = scene::visible_rects(st);
     let mut bound = HashMap::new();
+    let mut shown = false;
     for (&key, s) in &mut st.surfaces {
         let Some(client) = st.clients.get_mut(&key.0) else { continue };
         let rect = rects.get(&key).copied();
@@ -155,6 +156,7 @@ fn update_surfaces(st: &mut State, resync: bool) {
                 true => wl_surface::enter(&mut client.out, obj, id),
                 false => wl_surface::leave(&mut client.out, obj, id),
             });
+            shown |= s.outputs.is_empty() && !outputs.is_empty() && !s.callbacks.is_empty();
             s.outputs = outputs;
         }
         let scale = preferred.ceil() as i32;
@@ -171,4 +173,5 @@ fn update_surfaces(st: &mut State, resync: bool) {
             wp_fractional_scale_v1::preferred_scale(&mut client.out, Obj { id: *id, version: 1 }, fraction);
         }
     }
+    st.render_dirty |= shown;
 }

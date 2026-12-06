@@ -126,7 +126,15 @@ struct Upload {
     offset: u64,
     rect: Rect,
     discard: bool,
+    stage: Option<u64>,
 }
+
+pub struct Stage {
+    pub id: u64,
+    pub ptr: *mut u8,
+}
+
+const FREE_STAGES: usize = 4;
 
 #[repr(C)]
 struct Push {
@@ -172,6 +180,9 @@ pub struct Renderer {
     deferred: Vec<(u64, Texture)>,
     next_id: u32,
     uploads: Vec<Upload>,
+    stages: HashMap<u64, (Mapped, Option<u64>)>,
+    free_stages: Vec<Mapped>,
+    next_stage: u64,
     target: Option<Target>,
     dummy: TexId,
     render_node: u64,
@@ -284,6 +295,9 @@ impl Renderer {
                 deferred: vec![],
                 next_id: 0,
                 uploads: vec![],
+                stages: HashMap::new(),
+                free_stages: vec![],
+                next_stage: 0,
                 target: None,
                 dummy: TexId(0),
                 render_node,
@@ -334,22 +348,88 @@ impl Renderer {
         self.upload_damaged(Some(existing), src, Some(region))
     }
 
-    fn upload_damaged(&mut self, existing: Option<TexId>, src: &dyn Source, region: Option<Rect>) -> Result<TexId> {
-        let (w, h) = src.size();
+    fn upload_target(
+        &mut self,
+        existing: Option<TexId>,
+        (w, h): (i32, i32),
+        opaque: bool,
+        region: Option<Rect>,
+    ) -> Result<(TexId, Option<Rect>)> {
         if w <= 0 || h <= 0 {
             return Err("empty texture".into());
         }
-        let reusable = |t: &Texture| t.size == (w, h) && t.opaque == src.opaque() && !t.foreign;
-        let (id, region) = match existing.filter(|id| self.textures.get(id).is_some_and(reusable)) {
+        let reusable = |t: &Texture| t.size == (w, h) && t.opaque == opaque && !t.foreign;
+        Ok(match existing.filter(|id| self.textures.get(id).is_some_and(reusable)) {
             Some(id) => (id, region),
             None => {
                 existing.into_iter().for_each(|old| self.free(old));
                 let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
                 let info = image_info((w, h), TARGET_FORMAT, usage);
-                let texture = unsafe { self.create_image(&info, src.opaque(), None)? };
+                let texture = unsafe { self.create_image(&info, opaque, None)? };
                 (self.insert(texture), None)
             }
+        })
+    }
+
+    pub fn stage(&mut self, len: u64) -> Result<Stage> {
+        self.recycle_stages();
+        let mapped = match self.free_stages.iter().position(|m| m.size >= len) {
+            Some(i) => self.free_stages.swap_remove(i),
+            None => self.mapped(len.max(STAGING_MIN), vk::BufferUsageFlags::TRANSFER_SRC, false)?,
         };
+        self.next_stage += 1;
+        let stage = Stage { id: self.next_stage, ptr: mapped.ptr };
+        self.stages.insert(stage.id, (mapped, None));
+        Ok(stage)
+    }
+
+    pub fn upload_staged(
+        &mut self,
+        existing: Option<TexId>,
+        size: (i32, i32),
+        opaque: bool,
+        stage: u64,
+        rect: Rect,
+    ) -> Result<TexId> {
+        let full = Rect::new(0, 0, size.0, size.1);
+        let reusable = existing
+            .and_then(|id| self.textures.get(&id))
+            .is_some_and(|t| t.size == size && t.opaque == opaque && !t.foreign);
+        let ready = self.stages.get(&stage).is_some_and(|s| s.1.is_none());
+        if !ready || rect.is_empty() || rect.intersect(full) != rect || (!reusable && rect != full) {
+            return Err("stage does not fit the texture".into());
+        }
+        let (id, _) = self.upload_target(existing, size, opaque, Some(rect))?;
+        let discard = rect == full;
+        if discard {
+            self.uploads.retain(|u| u.id != id);
+        }
+        self.uploads.push(Upload { id, offset: 0, rect, discard, stage: Some(stage) });
+        Ok(id)
+    }
+
+    pub fn unstage(&mut self, stage: u64) {
+        if let Some(entry) = self.stages.get_mut(&stage) {
+            entry.1 = Some(self.submitted + 1);
+        }
+    }
+
+    fn recycle_stages(&mut self) {
+        let done = self.completed().min(self.submitted);
+        let free: Vec<u64> =
+            self.stages.iter().filter(|(_, (_, at))| at.is_some_and(|at| at <= done)).map(|(&id, _)| id).collect();
+        for id in free {
+            let Some((mapped, _)) = self.stages.remove(&id) else { continue };
+            match self.free_stages.len() < FREE_STAGES {
+                true => self.free_stages.push(mapped),
+                false => self.destroy_mapped(mapped),
+            }
+        }
+    }
+
+    fn upload_damaged(&mut self, existing: Option<TexId>, src: &dyn Source, region: Option<Rect>) -> Result<TexId> {
+        let (w, h) = src.size();
+        let (id, region) = self.upload_target(existing, (w, h), src.opaque(), region)?;
         let full = Rect::new(0, 0, w, h);
         let rect = region.map_or(full, |r| r.intersect(full));
         if rect.is_empty() {
@@ -368,7 +448,7 @@ impl Renderer {
                 src.read_row(rect.x, y, row);
             }
         }
-        self.uploads.push(Upload { id, offset, rect, discard });
+        self.uploads.push(Upload { id, offset, rect, discard, stage: None });
         Ok(id)
     }
 
@@ -588,9 +668,10 @@ impl Renderer {
     }
 
     unsafe fn record_uploads(&self, cmd: vk::CommandBuffer) {
-        let Some(staging) = self.slots[self.current].staging.as_ref().filter(|_| !self.uploads.is_empty()) else {
+        if self.uploads.is_empty() {
             return;
-        };
+        }
+        let staging = self.slots[self.current].staging.as_ref().map(|s| s.buffer);
         let d = &self.device;
         let mut first: Vec<(vk::Image, bool)> = vec![];
         for u in &self.uploads {
@@ -613,12 +694,17 @@ impl Renderer {
         );
         for u in &self.uploads {
             let Some(t) = self.textures.get(&u.id) else { continue };
+            let source = match u.stage {
+                Some(stage) => self.stages.get(&stage).map(|s| s.0.buffer),
+                None => staging,
+            };
+            let Some(source) = source else { continue };
             let region = vk::BufferImageCopy::default()
                 .buffer_offset(u.offset)
                 .image_subresource(color_layers())
                 .image_offset(vk::Offset3D { x: u.rect.x, y: u.rect.y, z: 0 })
                 .image_extent(vk::Extent3D { width: u.rect.w as u32, height: u.rect.h as u32, depth: 1 });
-            unsafe { d.cmd_copy_buffer_to_image(cmd, staging.buffer, t.image, dst, &[region]) };
+            unsafe { d.cmd_copy_buffer_to_image(cmd, source, t.image, dst, &[region]) };
         }
         transition(first.iter().map(|&(image, _)| layout_barrier(image, dst, read)).collect());
     }
@@ -838,6 +924,12 @@ impl Drop for Renderer {
                 self.device.destroy_semaphore(slot.semaphore, None);
                 self.device.destroy_query_pool(slot.queries, None);
             }
+        }
+        for (mapped, _) in std::mem::take(&mut self.stages).into_values() {
+            self.destroy_mapped(mapped);
+        }
+        for mapped in std::mem::take(&mut self.free_stages) {
+            self.destroy_mapped(mapped);
         }
         unsafe {
             self.pipelines.iter().for_each(|&p| self.device.destroy_pipeline(p, None));

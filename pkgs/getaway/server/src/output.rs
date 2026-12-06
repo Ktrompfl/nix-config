@@ -75,6 +75,10 @@ pub fn override_of(st: &State, info: &OutputInfo) -> ([String; 4], Override) {
 #[derive(Default)]
 pub struct Output {
     pub id: OutputId,
+    pub cursor_direct: bool,
+    pub overlay_shown: Option<(u64, (i32, i32))>,
+    pub cursor_refresh: bool,
+    pub overlay_why: Option<&'static str>,
     pub info: OutputInfo,
     pub rect: Rect,
     pub usable: Rect,
@@ -90,8 +94,8 @@ pub struct Output {
     pub cursor_shown: Option<(u64, (i32, i32))>,
     pub mirror: Option<OutputId>,
     pub frozen: Option<(gfx::TexId, (i32, i32), u64)>,
-    pub render_cost: Duration,
     pub gpu_cost: Duration,
+    pub latch: Latch,
     pub gpu_frame: Option<(u64, Instant)>,
     pub aimed: Option<Instant>,
     pub scanout: Option<u64>,
@@ -114,7 +118,7 @@ impl Output {
     }
 
     pub fn render_at(&self, tearing: bool) -> Option<Instant> {
-        let budget = (self.render_cost * 2 + Duration::from_micros(1500)).min(self.period());
+        let budget = self.latch.budget().min(self.period());
         let latch = self.next_vblank.filter(|_| !self.vrr && !tearing).map(|vblank| vblank - budget);
         latch.max(self.retry)
     }
@@ -126,14 +130,9 @@ pub fn event(st: &mut State, event: OutputEvent) {
         st.outputs.iter_mut().for_each(|o| o.damage = Damage::default());
     }
     match event {
-        OutputEvent::Added(info) => st.outputs.push(Output {
-            id: info.id,
-            scale: info.scale,
-            info,
-            dirty: true,
-            render_cost: Duration::from_millis(1),
-            ..Default::default()
-        }),
+        OutputEvent::Added(info) => {
+            st.outputs.push(Output { id: info.id, scale: info.scale, info, dirty: true, ..Default::default() })
+        }
         OutputEvent::Changed(info) => {
             if let Some(output) = find_mut(st, info.id) {
                 output.info = info;
@@ -376,4 +375,54 @@ fn logical(physical: i32, scale: f64) -> i32 {
 
 pub fn default_scale(st: &State) -> f64 {
     primary(st).map_or(1.0, |o| o.scale)
+}
+
+#[derive(Clone, Copy)]
+pub struct Latch {
+    render: Duration,
+    flip: Duration,
+    window: Option<Instant>,
+    slowest: Duration,
+    missed: bool,
+}
+
+const FLIP_MARGIN: Duration = Duration::from_micros(1500);
+const FLIP_STEP: Duration = Duration::from_micros(500);
+
+impl Default for Latch {
+    fn default() -> Self {
+        let render = Duration::from_millis(2);
+        Self { render, flip: FLIP_MARGIN, window: None, slowest: Duration::ZERO, missed: false }
+    }
+}
+
+impl Latch {
+    pub fn budget(&self) -> Duration {
+        self.render + self.flip
+    }
+
+    pub fn margins(&self) -> (Duration, Duration) {
+        (self.render, self.flip)
+    }
+
+    pub fn rendered(&mut self, cost: Duration) {
+        self.slowest = self.slowest.max(cost);
+    }
+
+    pub fn flipped(&mut self, missed: bool, period: Duration) {
+        self.missed |= missed;
+        let now = Instant::now();
+        let start = *self.window.get_or_insert(now);
+        if now - start < Duration::from_secs(1) {
+            return;
+        }
+        if self.slowest > Duration::ZERO {
+            self.render = (self.render + self.slowest) / 2;
+        }
+        self.flip = match self.missed {
+            true => (self.flip + FLIP_STEP).min(period),
+            false => self.flip - (self.flip.saturating_sub(FLIP_MARGIN)) / 10,
+        };
+        (self.window, self.slowest, self.missed) = (Some(now), Duration::ZERO, false);
+    }
 }

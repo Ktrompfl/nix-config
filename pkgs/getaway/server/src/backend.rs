@@ -13,9 +13,11 @@ pub enum Target<'a> {
 }
 
 pub type Cursor<'a> = kms::CursorImage<'a>;
+pub use kms::CursorUpdate;
 
 pub struct Frame<'a> {
-    pub scanout: Option<(u64, &'a gfx::Dmabuf)>,
+    pub scanout: Option<(u64, &'a gfx::Dmabuf, (i32, i32))>,
+    pub overlay: Option<(u64, &'a gfx::Dmabuf, (i32, i32))>,
     pub keep: bool,
     pub cursor: Option<Cursor<'a>>,
     pub tearing: bool,
@@ -49,6 +51,18 @@ pub trait Backend {
     }
     fn cursor_size(&self, _output: OutputId) -> Option<(i32, i32)> {
         None
+    }
+    fn set_cursor(&mut self, _output: OutputId, _cursor: Option<Cursor>) -> CursorUpdate {
+        CursorUpdate::Atomic
+    }
+    fn can_overlay(&self, _output: OutputId, _key: u64, _dmabuf: &gfx::Dmabuf, _at: (i32, i32)) -> bool {
+        false
+    }
+    fn vblank_events(&self, _output: OutputId) -> bool {
+        false
+    }
+    fn request_vblank(&mut self, _output: OutputId) -> bool {
+        false
     }
     fn gamma_size(&self, _output: OutputId) -> Option<u32> {
         None
@@ -85,18 +99,20 @@ impl Backend for Kms {
     }
 
     fn show(&mut self, id: OutputId, frame: Frame, compose: Compose) -> Result<Shown> {
-        if let Some((serial, dmabuf)) = frame.scanout.filter(|(s, d)| self.can_scanout(id, *s, d)) {
-            match self.present(id, kms::Primary::Client(serial, dmabuf), frame.cursor, frame.tearing) {
+        let overlay = frame.overlay.map(|(key, dmabuf, at)| kms::OverlayImage { key, dmabuf, at });
+        if let Some((serial, dmabuf, at)) = frame.scanout.filter(|(s, d, at)| self.can_scanout(id, *s, d, *at)) {
+            match self.present(id, kms::Primary::Client(serial, dmabuf, at), frame.cursor, None, frame.tearing) {
                 Ok(()) => return Ok(Shown::Scanout),
                 Err(e) => log::debug!("direct scanout refused, compositing: {e}"),
             }
         }
         if frame.keep && self.has_front(id) {
-            return self.present(id, kms::Primary::Keep, frame.cursor, frame.tearing).map(|()| Shown::Kept);
+            return self.present(id, kms::Primary::Keep, frame.cursor, overlay, frame.tearing).map(|()| Shown::Kept);
         }
         let Some((slot, scanout)) = self.next_buffer(id) else { return Ok(Shown::Nothing) };
         let fence = compose(Target::Dmabuf(scanout.serial, &scanout.dmabuf))?;
-        self.present(id, kms::Primary::Slot(slot, fence), frame.cursor, frame.tearing).map(|()| Shown::Composited)
+        self.present(id, kms::Primary::Slot(slot, fence), frame.cursor, overlay, frame.tearing)
+            .map(|()| Shown::Composited)
     }
 
     fn forget(&mut self, serials: &[u64]) {
@@ -117,6 +133,22 @@ impl Backend for Kms {
 
     fn cursor_size(&self, output: OutputId) -> Option<(i32, i32)> {
         Kms::cursor_size(self, output)
+    }
+
+    fn set_cursor(&mut self, output: OutputId, cursor: Option<Cursor>) -> CursorUpdate {
+        Kms::set_cursor(self, output, cursor)
+    }
+
+    fn vblank_events(&self, output: OutputId) -> bool {
+        Kms::vblank_events(self, output)
+    }
+
+    fn can_overlay(&self, output: OutputId, key: u64, dmabuf: &gfx::Dmabuf, at: (i32, i32)) -> bool {
+        Kms::can_overlay(self, output, key, dmabuf, at)
+    }
+
+    fn request_vblank(&mut self, output: OutputId) -> bool {
+        Kms::request_vblank(self, output)
     }
 
     fn gamma_size(&self, output: OutputId) -> Option<u32> {

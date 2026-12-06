@@ -417,16 +417,7 @@ pub fn apply(st: &mut State, key: Key, pending: Pending) {
     if let Some(order) = pending.order {
         restack(surface, order);
     }
-    let s = &surface.state;
-    let viewported = s.source.is_some() || s.destination.is_some() || s.transform != 0;
-    let scaled = match viewported {
-        true if !pending.surface_damage.is_empty() => clamped(0, 0, MAX_DAMAGE, MAX_DAMAGE),
-        _ => {
-            let (r, s) = (pending.surface_damage, i64::from(s.scale));
-            clamped(i64::from(r.x) * s, i64::from(r.y) * s, i64::from(r.w) * s, i64::from(r.h) * s)
-        }
-    };
-    let damage = pending.damage.union(scaled);
+    let damage = commit_damage(&surface.state, pending.damage, pending.surface_damage);
     discard(st, key.0, replaced);
     if pending.offset != (0, 0) {
         crate::cursor::offset(st, key, pending.offset);
@@ -471,6 +462,67 @@ pub fn apply(st: &mut State, key: Key, pending: Pending) {
     layer_shell::committed(st, key);
 }
 
+fn commit_damage(s: &Latched, damage: Rect, surface_damage: Rect) -> Rect {
+    let viewported = s.source.is_some() || s.destination.is_some() || s.transform != 0;
+    let scaled = match viewported {
+        true if !surface_damage.is_empty() => clamped(0, 0, MAX_DAMAGE, MAX_DAMAGE),
+        _ => {
+            let (r, s) = (surface_damage, i64::from(s.scale));
+            clamped(i64::from(r.x) * s, i64::from(r.y) * s, i64::from(r.w) * s, i64::from(r.h) * s)
+        }
+    };
+    damage.union(scaled)
+}
+
+fn buffer_region(
+    surface: &Surface,
+    key: Key,
+    commits: u64,
+    old: Option<&Rc<Buffer>>,
+    buffer: &Rc<Buffer>,
+    attached: bool,
+    damage: Rect,
+) -> (Rect, Rect, bool) {
+    let (w, h) = buffer.size();
+    let full = Rect::new(0, 0, w, h);
+    let resized = old.is_none_or(|o| o.size() != (w, h));
+    let damage = if resized { full } else { damage.intersect(full) };
+    let reattached = old.is_some_and(|o| Rc::ptr_eq(o, buffer));
+    let since = |n: u64| {
+        let age = usize::try_from(commits - n).ok().filter(|&a| (1..=surface.history.len() + 1).contains(&a))?;
+        Some(surface.history.iter().take(age - 1).fold(damage, |r, d| r.union(*d)))
+    };
+    let region = match buffer.last() {
+        _ if !attached || reattached => damage,
+        _ if damage.is_empty() => full,
+        Some((k, n)) if k == key => since(n).unwrap_or(full),
+        _ => full,
+    };
+    (region.intersect(full), damage, resized)
+}
+
+const ASYNC_UPLOAD: i64 = 256 * 1024;
+
+pub fn upload_region(st: &State, key: Key, pending: &Pending) -> Option<(Rc<Buffer>, Rect)> {
+    let buffer = pending.attached()?;
+    buffer.shm()?;
+    let surface = st.surfaces.get(&key)?;
+    let (w, h) = buffer.size();
+    let full = Rect::new(0, 0, w, h);
+    let region = match surface.queue.is_empty() && buffer.has_texture() {
+        false => full,
+        true => {
+            let state = pending.state.over(surface.state.clone());
+            let damage = commit_damage(&state, pending.damage, pending.surface_damage);
+            let old = surface.buffer.as_ref();
+            let (region, ..) = buffer_region(surface, key, surface.commits + 1, old, buffer, true, damage);
+            region.union(buffer.pending_damage()).intersect(full)
+        }
+    };
+    let bytes = i64::from(region.w) * i64::from(region.h) * 4;
+    (bytes >= ASYNC_UPLOAD).then(|| (buffer.clone(), region))
+}
+
 fn track_damage(
     surface: &mut Surface,
     key: Key,
@@ -486,21 +538,8 @@ fn track_damage(
     };
     let (w, h) = buffer.size();
     let full = Rect::new(0, 0, w, h);
-    let resized = old.is_none_or(|o| o.size() != (w, h));
-    let damage = if resized { full } else { damage.intersect(full) };
-    let reattached = old.is_some_and(|o| Rc::ptr_eq(o, &buffer));
-    let since = |n: u64| {
-        let age =
-            usize::try_from(surface.commits - n).ok().filter(|&a| (1..=surface.history.len() + 1).contains(&a))?;
-        Some(surface.history.iter().take(age - 1).fold(damage, |r, d| r.union(*d)))
-    };
-    let region = match buffer.last() {
-        _ if !attached || reattached => damage,
-        _ if damage.is_empty() => full,
-        Some((k, n)) if k == key => since(n).unwrap_or(full),
-        _ => full,
-    };
-    buffer.damage(region.intersect(full));
+    let (region, damage, resized) = buffer_region(surface, key, surface.commits, old, &buffer, attached, damage);
+    buffer.damage(region);
     buffer.set_last(key, surface.commits);
     surface.history.push_front(damage);
     surface.history.truncate(HISTORY);

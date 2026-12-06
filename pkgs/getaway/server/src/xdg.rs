@@ -982,3 +982,11 @@ pub fn revoke(st: &mut State, handle: &str) {
     st.forget::<Imported>(|i| i.handle == handle, zxdg_imported_v2::destroyed);
     gone.into_iter().for_each(|c| reset_parent(st, c));
 }
+
+pub fn configuring(st: &State, key: Key) -> bool {
+    match st.role(crate::scene::root(st, key)) {
+        Some(Role::Toplevel(t)) => t.configures.outstanding(),
+        Some(Role::Popup(p)) => p.configures.outstanding(),
+        _ => false,
+    }
+}

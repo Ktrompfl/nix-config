@@ -128,7 +128,10 @@ Workspaces are shared through the same portal: clients with
 ext-foreign-toplevel entry per workspace (`workspace-<name>`), and a toplevel
 capture source made from it streams the workspace area of the output showing
 it; while the workspace is hidden the stream keeps its last frame. Tab in
-pick mode cycles window, workspace, output.
+pick mode cycles window, workspace, output (Shift+Tab backwards); Enter and
+Escape work with or without Mod, as do digits, arrows and Mod+Tab for moving
+between workspaces. The WM overlay (picker and focus frame, edge selection)
+is drawn above top-layer surfaces such as bars.
 Rendering: per-surface damage reaches output damage (only the changed part
 of a surface is redrawn and reported to capture clients), up to four
 disjoint damage rectangles per frame, opaque content drawn without

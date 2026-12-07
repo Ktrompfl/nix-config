@@ -50,9 +50,9 @@ pub fn build(st: &State, overlay: bool) -> Vec<Item> {
             None => Item::Ghost { window: p.window, rect: p.rect },
         });
     }
-    items.extend(shown.overlay.iter().filter(|_| overlay).map(deco));
     push_popups(st, false, &mut items);
     push_layers(st, LayerKind::Top, &mut items, |r| !covered(r));
+    items.extend(shown.overlay.iter().filter(|_| overlay).map(deco));
     push_layers(st, LayerKind::Overlay, &mut items, |_| true);
     push_popups(st, true, &mut items);
     items

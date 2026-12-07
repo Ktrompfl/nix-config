@@ -637,6 +637,26 @@ fn the_bell_marks_the_workspace_of_an_unfocused_window_urgent() {
 }
 
 #[test]
+fn the_picker_frame_is_drawn_above_a_bar() {
+    let comp = Compositor::with(headless::user_config());
+    let mut a = App::new(&comp);
+    a.open(RED);
+    layer(&mut a, TOP | LEFT_EDGE | RIGHT_EDGE, (0, 30), 0, YELLOW);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(rgb(&comp, 1, (400, 1)), YELLOW & 0xffffff);
+    let _picker = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("pick")).unwrap();
+    let frame = headless::theme().border_focused & 0xffffff;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rgb(&comp, 1, (1, 300)) != frame {
+        assert!(Instant::now() < deadline, "pick mode frames the window");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    chord(&comp, &[k::SHIFT], k::TAB);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(rgb(&comp, 1, (400, 1)), frame, "the output frame covers the bar");
+}
+
+#[test]
 fn closing_the_focused_window_focuses_its_successor() {
     let comp = Compositor::with(headless::user_config());
     let mut a = App::new(&comp);

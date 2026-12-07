@@ -185,22 +185,26 @@ pub fn bindings(b: &mut Bindings<Wm>) {
     b.always(0, key::XF86AudioStop, |_, cx| cx.spawn(&["playerctl", "stop"]));
 
     let pick = b.mode(wm::PICK_MODE);
-    for (letter, arrow, dir) in DIRS {
-        for k in [letter, arrow] {
-            pick.repeat(0, k, move |wm, _| wm.navigate(dir));
-            pick.repeat(m, k, move |wm, _| wm.navigate(dir));
+    for mods in [0, m] {
+        for (letter, arrow, dir) in DIRS {
+            for k in [letter, arrow] {
+                pick.repeat(mods, k, move |wm, _| wm.navigate(dir));
+            }
         }
-    }
-    for (workspace, k) in DIGITS.into_iter().enumerate() {
-        pick.bind(0, k, move |wm, _| wm.show(workspace));
-    }
-    pick.bind(0, key::Tab, |wm, _| wm.pick_toggle());
-    pick.bind(0, key::Return, |wm, cx| {
-        if let Some(target) = wm.pick_target() {
-            cx.pick(Some(target));
+        for (workspace, k) in DIGITS.into_iter().enumerate() {
+            pick.bind(mods, k, move |wm, _| wm.show(workspace));
         }
-    });
-    pick.bind(0, key::Escape, |_, cx| cx.pick(None));
+        pick.bind(mods, key::Return, |wm, cx| {
+            if let Some(target) = wm.pick_target() {
+                cx.pick(Some(target));
+            }
+        });
+        pick.bind(mods, key::Escape, |_, cx| cx.pick(None));
+    }
+    pick.bind(0, key::Tab, |wm, _| wm.pick_toggle(true));
+    pick.bind(SHIFT, key::Tab, |wm, _| wm.pick_toggle(false));
+    pick.repeat(m, key::Tab, |wm, _| wm.cycle_workspaces(true));
+    pick.repeat(m | SHIFT, key::Tab, |wm, _| wm.cycle_workspaces(false));
 
     for (vt, k) in (1..).zip(VTS) {
         b.always(CTRL | ALT, k, move |_, cx| cx.switch_vt(vt));

@@ -1386,7 +1386,7 @@ fn picking_a_window_answers_with_its_foreign_toplevel_identifier() {
 }
 
 #[test]
-fn tab_switches_the_picker_to_outputs() {
+fn shift_tab_switches_the_picker_backwards_to_outputs() {
     let mut comp = Compositor::with(Options { outputs: vec![], config: user_outputs, ..headless::user_config() });
     comp.add_output_info(named(1, (800, 600), "DP-1", "left"));
     comp.add_output_info(named(2, (800, 600), "DP-2", "right"));
@@ -1394,8 +1394,7 @@ fn tab_switches_the_picker_to_outputs() {
     a.open(RED);
     settle(&comp, &mut [&mut a]);
     let picker = start_pick(&comp, (400, 1));
-    press(&comp, k::TAB);
-    press(&comp, k::TAB);
+    chord(&comp, &[k::SHIFT], k::TAB);
     press(&comp, k::RIGHT);
     press(&comp, k::ENTER);
     assert_eq!(picker.join().unwrap(), "Monitor: DP-2\n");
@@ -1451,8 +1450,8 @@ fn picking_a_workspace_answers_with_its_window_list_entry() {
     let (mut a, _, _) = two_windows(&comp);
     let picker = start_pick(&comp, (600, 1));
     press(&comp, k::TAB);
-    press(&comp, 4);
+    logo(&comp, 4);
     settle(&comp, &mut [&mut a]);
-    press(&comp, k::ENTER);
+    logo(&comp, k::ENTER);
     assert_eq!(picker.join().unwrap(), "Window: workspace-3\n");
 }

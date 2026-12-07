@@ -590,12 +590,11 @@ impl TileWm {
         self.spaces[self.active].selection().is_some()
     }
 
-    pub fn pick_toggle(&mut self) {
-        self.picking = self.picking.map(|p| match p {
-            Picking::Window => Picking::Workspace,
-            Picking::Workspace => Picking::Output,
-            Picking::Output => Picking::Window,
-        });
+    pub fn pick_toggle(&mut self, forward: bool) {
+        const ORDER: [Picking; 3] = [Picking::Window, Picking::Workspace, Picking::Output];
+        let step = if forward { 1 } else { ORDER.len() - 1 };
+        let next = |p| ORDER[(ORDER.iter().position(|&o| o == p).unwrap_or(0) + step) % ORDER.len()];
+        self.picking = self.picking.map(next);
     }
 
     pub fn pick_target(&self) -> Option<Picked> {

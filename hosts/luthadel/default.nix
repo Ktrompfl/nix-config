@@ -104,30 +104,6 @@
 
     # wayland session
     pipewire.enable = true;
-
-    # greeter
-    greetd =
-      let
-        session = "/run/wrappers/bin/jay run";
-      in
-      {
-        enable = true;
-        settings = {
-          terminal.vt = 1;
-
-          # auto-login into session without requiring a password on initial boot (disk decryption prompts for a password anyways)
-          initial_session = {
-            command = session;
-            user = "jacobsen";
-          };
-
-          # require username and password on subsequent logins
-          default_session = {
-            command = ''${pkgs.greetd}/bin/agreety --cmd "${session}"'';
-            user = "greeter";
-          };
-        };
-      };
   };
 
   services.logind.settings.Login = {

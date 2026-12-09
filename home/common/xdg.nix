@@ -7,6 +7,7 @@
   };
 
   preservation.preserveAt.state-dir.directories = [
+    ".cache"
     ".local/cache"
     ".local/share"
     ".local/state"

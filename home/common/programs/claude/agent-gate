@@ -1,0 +1,29 @@
+#!/bin/bash
+# Forced command for the agent key: runs what was asked niced, on at most three
+# quarters of the cores, and refuses all but cleanup and inspection while the
+# disk quota is 90% used or memory runs short.
+set -u
+MIN_FREE_PCT=25
+
+cmd="${SSH_ORIGINAL_COMMAND:-}"
+first="${cmd%% *}"
+cleanup="rm du ls find quota df cat tail head ps free kill pkill tmux"
+
+# the first "<used> of <limit>" line of `quota`, as a percentage; 0 where there is none
+disk=$(quota 2>/dev/null | awk '
+    function bytes(s) { u = substr(s, length(s)); n = s + 0
+        return n * (u == "T" ? 2^40 : u == "G" ? 2^30 : u == "M" ? 2^20 : u == "K" ? 2^10 : 1) }
+    / of / && !done { for (i = 1; i < NF; i++) if ($(i + 1) == "of") {
+        print int(100 * bytes($i) / bytes($(i + 2))); done = 1; exit } }
+    END { if (!done) print 0 }')
+free=$(awk '/MemAvailable/ {a=$2} /MemTotal/ {t=$2} END {print int(100*a/t)}' /proc/meminfo)
+
+if { [ "$disk" -ge 90 ] || [ "$free" -lt "$MIN_FREE_PCT" ]; } &&
+    [[ " $cleanup " != *" $first "* ]]; then
+    echo "gate: quota ${disk}% used, ${free}% memory free; only cleanup runs" >&2
+    exit 1
+fi
+
+wrap=(nice -n 19 ionice -c 3 taskset -c "0-$(($(nproc --all) * 3 / 4 - 1))")
+[ -n "$cmd" ] && exec "${wrap[@]}" bash -c "$cmd"
+exec "${wrap[@]}" bash -l

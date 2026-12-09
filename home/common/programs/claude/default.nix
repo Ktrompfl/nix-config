@@ -47,6 +47,24 @@ let
   pluginName = "local";
   pluginDir = ".claude/skills/nix-managed";
 
+  # an ssh key for agents. `agent-authorize HOST [TARGET...]` installs it on HOST,
+  # running every command through ./agent-gate and forwarding only to the
+  # TARGETs' port 22, which is what a jump host needs and no other host gets.
+  agentKey = osConfig.sops.secrets."ssh/agent".path;
+  agentKnownHosts = osConfig.sops.secrets."ssh/agent-known-hosts".path;
+  agentAuthorize = pkgs.writeShellScriptBin "agent-authorize" ''
+    set -eu
+    host=$1; shift
+    forward=no-port-forwarding
+    [ $# -gt 0 ] && forward=$(printf 'permitopen="%s:22",' "$@") && forward=''${forward%,}
+    key=$(ssh-keygen -y -f ${agentKey})
+    line="command=\"~/.agent-gate\",no-agent-forwarding,no-X11-forwarding,$forward $key agent-key"
+    scp -q ${./agent-gate} "$host":.agent-gate
+    ssh "$host" "chmod 755 ~/.agent-gate && mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys &&
+      { grep -v agent-key ~/.ssh/authorized_keys; echo '$line'; } > ~/.ssh/ak.tmp &&
+      mv ~/.ssh/ak.tmp ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+  '';
+
   context7 = pkgs.writeShellScriptBin "mcp-context7" ''
     export CONTEXT7_API_KEY="$(cat ${osConfig.sops.secrets."api-keys/context7".path})"
     exec ${lib.getExe pkgs.context7-mcp} "$@"
@@ -84,6 +102,24 @@ in
           ];
         };
       };
+
+      # host keys are pinned in the sops secret, so a server needs a line there too
+      ".ssh/config".text = ''
+        Host skylla
+          HostName skylla.mathematik.uni-kl.de
+        Host cipserv0?
+          HostName %h.math.rptu.de
+          ProxyJump skylla
+        Host *
+          User jacobsen
+          IdentityFile ${agentKey}
+          IdentitiesOnly yes
+          UserKnownHostsFile ${agentKnownHosts}
+          StrictHostKeyChecking yes
+          ControlMaster auto
+          ControlPath /tmp/ssh-%C
+          ControlPersist 5m
+      '';
 
       ".claude/CLAUDE.md".text = ''
         # Environment
@@ -168,6 +204,8 @@ in
         # direnv looks for its allow list in the private data home
         (try-ro-bind "${data}/direnv" "${home}/.local/share/direnv")
         (readonly osConfig.sops.secrets."api-keys/context7".path)
+        (readonly agentKey)
+        (readonly agentKnownHosts)
 
         # nix goes through the host daemon
         (readonly "/nix/var/nix/daemon-socket")
@@ -207,7 +245,10 @@ in
   };
 
   # for ccusage and claudecode.nvim on the host
-  packages = [ llm-packages.ccusage ];
+  packages = [
+    llm-packages.ccusage
+    agentAuthorize
+  ];
   environment.sessionVariables.CLAUDE_CONFIG_DIR = "${storage}/.claude";
 
   systemd.tmpfiles.rules = [ "e ${storage}/tmp - - - 7d" ];

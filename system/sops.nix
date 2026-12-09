@@ -31,4 +31,7 @@
   };
 
   sops.secrets."api-keys/context7".owner = "jacobsen"; # read by the claude mcp wrapper
+  # the agent ssh key and the host keys it trusts, bound into the claude jail
+  sops.secrets."ssh/agent".owner = "jacobsen";
+  sops.secrets."ssh/agent-known-hosts".owner = "jacobsen";
 }

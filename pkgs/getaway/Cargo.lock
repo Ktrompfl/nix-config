@@ -203,6 +203,7 @@ dependencies = [
  "getaway-wm",
  "getaway-wm-tiles",
  "log",
+ "rustix 1.1.6",
  "toml",
 ]
 

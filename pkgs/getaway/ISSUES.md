@@ -111,6 +111,15 @@ and `target/dev/env` enables debug logs for render and KMS.
 6. Letterboxed scanout: a fullscreen game rendering unscaled below native
    resolution counts as `scanout`.
 
+## Resolved (2026-12-07)
+
+Logging: when stderr is a terminal (greetd connects sessions to the VT),
+getaway connects stdout and stderr to the journal stream socket under the
+identifier `getaway` (children inherit it) and falls back to the terminal if
+that fails; under the journal, by its own connection or `JOURNAL_STREAM`,
+every line carries its syslog priority. Panics are logged at error priority
+with a backtrace. The level stays `info` unless `RUST_LOG` says otherwise.
+
 ## Resolved (2026-12-05)
 
 Dialogs: a toplevel with a parent splits the parent's tile; an xdg-dialog

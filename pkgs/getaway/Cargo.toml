@@ -8,7 +8,7 @@ version = "0.1.0"
 license = "GPL-3.0-only"
 
 [workspace.dependencies]
-rustix = { version = "1", features = ["event", "net", "fs", "mm", "param", "process", "thread", "time"] }
+rustix = { version = "1", features = ["event", "net", "fs", "mm", "param", "process", "stdio", "thread", "time"] }
 libc = "0.2"
 log = "0.4"
 

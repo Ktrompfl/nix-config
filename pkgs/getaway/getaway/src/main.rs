@@ -2,7 +2,7 @@ use getaway::config;
 use wm::{Bindings, Shell};
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    getaway::logging::init("getaway");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("--probe-kms") => server::probe_kms(config::server()),

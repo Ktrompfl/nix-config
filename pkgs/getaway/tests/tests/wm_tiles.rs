@@ -647,6 +647,17 @@ fn an_empty_focused_tile_is_framed_only_while_the_modifier_is_held() {
     assert_eq!(fills(&arrangement(&wm).overlay)[0], (r(33, 33, 34, 4), FOCUSED));
 }
 
+#[test]
+fn an_empty_workspace_is_framed_inside_the_bar_while_the_modifier_is_held() {
+    let mut wm = new_wm();
+    let usable = r(0, 10, 100, 90);
+    wm.outputs_changed(&[Output { id: 1, full: r(0, 0, 100, 100), usable, workspaces: vec![1] }]);
+    assert_eq!(arrangement(&wm).overlay, []);
+    wm.modifiers(LOGO);
+    let frame = wm::edges(usable, 4).map(|r| (r, FOCUSED)).to_vec();
+    assert_eq!(fills(&arrangement(&wm).overlay), frame, "around the usable area, leaving the bar out");
+}
+
 fn warps(wm: &TileWm) -> u64 {
     arrangement(wm).warps
 }

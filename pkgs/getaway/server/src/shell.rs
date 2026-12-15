@@ -30,6 +30,7 @@ pub struct Shell {
 
 struct Transaction {
     waiting: HashMap<WindowId, u32>,
+    started: Instant,
     deadline: Instant,
 }
 
@@ -59,9 +60,10 @@ fn arrange(st: &mut State) {
     capture::workspaces_changed(st);
     for p in &next.windows {
         if let Some(serial) = xdg::configure(st, p) {
-            let deadline = Instant::now() + TRANSACTION_TIMEOUT;
+            let started = Instant::now();
+            let deadline = started + TRANSACTION_TIMEOUT;
             let transaction =
-                st.shell.transaction.get_or_insert_with(|| Transaction { waiting: HashMap::new(), deadline });
+                st.shell.transaction.get_or_insert_with(|| Transaction { waiting: HashMap::new(), started, deadline });
             transaction.waiting.insert(p.window, serial);
         }
     }
@@ -81,6 +83,9 @@ fn arrange(st: &mut State) {
 }
 
 fn finish(st: &mut State) {
+    if let Some(t) = &st.shell.transaction {
+        report(st, t);
+    }
     (st.shell.transaction, st.shell.changed) = (None, false);
     let held: Vec<Key> = st.surfaces.iter().filter(|(_, s)| s.held.is_some()).map(|(k, _)| *k).collect();
     for key in held {
@@ -99,6 +104,21 @@ fn finish(st: &mut State) {
     match st.shell.shown.pointer.filter(|_| warp && !session_lock::locked(st)) {
         Some(r) => seat::warp_to_center(st, r),
         None => seat::rehover(st),
+    }
+}
+
+fn report(st: &State, t: &Transaction) {
+    let took = t.started.elapsed();
+    let exe = |w: &WindowId| {
+        let exe = st.windows.get(w).and_then(|k| st.clients.get(&k.0)).map_or("?", |c| c.exe.as_str());
+        exe.rsplit('/').next().unwrap_or(exe).to_owned()
+    };
+    match t.waiting.is_empty() {
+        true => log::debug!("transaction settled in {:.1}ms", took.as_secs_f64() * 1e3),
+        false => {
+            let late: Vec<String> = t.waiting.keys().map(exe).collect();
+            log::info!("transaction timed out after {:.1}ms waiting for {}", took.as_secs_f64() * 1e3, late.join(", "));
+        }
     }
 }
 

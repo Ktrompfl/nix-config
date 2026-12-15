@@ -993,7 +993,9 @@ impl TileWm {
         let space = &self.spaces[self.active];
         let rect = match out.focus {
             Some(w) => out.windows.iter().find(|p| p.window == w).map(|p| p.rect),
-            None if space.selection().is_none() => space.tiles.get(space.focus).map(|t| t.area.pixels(output.usable)),
+            None if space.selection().is_none() => {
+                Some(space.tiles.get(space.focus).map_or(output.usable, |t| t.area.pixels(output.usable)))
+            }
             None => None,
         };
         let rect = match self.picking {

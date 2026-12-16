@@ -1,5 +1,5 @@
 use crate::{
-    State,
+    Key, State,
     client::{self, Data},
 };
 use backend::OutputId;
@@ -123,6 +123,10 @@ pub fn sync(st: &mut State) {
             ext_workspace_manager_v1::done(&mut client.out, manager);
         }
     }
+}
+
+pub fn name_of(st: &State, workspace: Key) -> Option<String> {
+    Some(st.get::<Workspace>(workspace)?.name.clone())
 }
 
 impl ext_workspace_manager_v1::Handler for State {

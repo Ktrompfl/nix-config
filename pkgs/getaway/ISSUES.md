@@ -66,6 +66,16 @@ decorations from it.
   renaming a binary. Such a process is not confined anyway; sandboxed
   clients connect through security-context-v1 and get no privileges.
 
+### TODO
+
+- Picker: `getaway --pick` only answers whole windows, workspaces and
+  outputs. Add a region mode (drag a rectangle, answer
+  `region:<x>,<y>,<w>,<h>` in logical layout coordinates) and a point mode
+  (answer `region:<x>,<y>,1,1`). xdg-desktop-portal-blit already crops screenshots
+  to regions and offers `region` in `BLIT_TYPES` for screenshots
+  only, so the picker should allow regions only when that variable lists
+  them. A point would also let the portal implement PickColor.
+
 ### Missing protocols in scope
 
 - drm-lease (only if VR is ever needed)
@@ -128,15 +138,16 @@ focused dialog focuses its parent. `xdg_system_bell_v1.ring` marks an
 unfocused window urgent (its workspace shows as urgent in ext-workspace).
 Mod+Shift+Q kills the focused window's client (SIGKILL, except the
 compositor itself, sandboxed clients and xwayland-satellite). Screen-share
-picker: `getaway --pick` (xdg-desktop-portal-wlr `chooser_type=simple`)
+picker: `getaway --pick` (the chooser of xdg-desktop-portal-blit)
 connects to `<wayland socket>.pick`; the WM enters pick mode (arrows move,
 Tab switches window/output, Enter or a click picks, Escape cancels) and the
-answer is `Window: <foreign toplevel identifier>` or `Monitor: <name>`.
-Workspaces are shared through the same portal: clients with
-`caps::WORKSPACE_CAPTURE` (only xdg-desktop-portal-wlr) see one extra
-ext-foreign-toplevel entry per workspace (`workspace-<name>`), and a toplevel
-capture source made from it streams the workspace area of the output showing
-it; while the workspace is hidden the stream keeps its last frame. Tab in
+answer is `toplevel:<foreign toplevel identifier>`, `workspace:<name>` or
+`output:<name>`. Workspaces are captured through
+`blit_workspace_image_capture_source_manager_v1` (from an
+ext-workspace handle): the source streams the workspace area of the output
+showing it, freezes without rendering while the workspace is hidden (also
+when it is empty and drops out of ext-workspace) and never stops, since
+workspaces are never destroyed. Tab in
 pick mode cycles window, workspace, output (Shift+Tab backwards); Enter and
 Escape work with or without Mod, as do digits, arrows and Mod+Tab for moving
 between workspaces. The WM overlay (picker and focus frame, edge selection)

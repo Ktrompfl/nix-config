@@ -1,9 +1,4 @@
-use crate::{
-    Key, State, caps,
-    client::Data,
-    privileged::capture::{self, Source},
-    xdg,
-};
+use crate::{Key, State, client::Data, privileged::capture::Source, xdg};
 use wire::*;
 
 #[derive(Default)]
@@ -23,26 +18,20 @@ struct Entry {
     source: Source,
 }
 
-fn entries(st: &State, workspaces: bool) -> Vec<Entry> {
-    let windows = xdg::managed_windows(st).map(|(w, mapping, info)| Entry {
-        id: mapping.to_string(),
-        title: info.title.clone(),
-        app_id: info.app_id.clone(),
-        source: Source::Window(w),
-    });
-    let spaces = st.shell.workspaces.iter().filter(|_| workspaces).map(|w| Entry {
-        id: format!("workspace-{}", w.name),
-        title: format!("Workspace {}", w.name),
-        app_id: "getaway".into(),
-        source: capture::workspace(&w.name),
-    });
-    windows.chain(spaces).collect()
+fn entries(st: &State) -> Vec<Entry> {
+    xdg::managed_windows(st)
+        .map(|(w, mapping, info)| Entry {
+            id: mapping.to_string(),
+            title: info.title.clone(),
+            app_id: info.app_id.clone(),
+            source: Source::Window(w),
+        })
+        .collect()
 }
 
 pub fn sync(st: &mut State) {
-    let lists = [entries(st, false), entries(st, true)];
+    let entries = entries(st);
     for client in st.clients_with::<List>() {
-        let entries = &lists[usize::from(client.caps & caps::WORKSPACE_CAPTURE != 0)];
         let mut new = vec![];
         client.each_state(|_, list, l: &mut List| {
             new.extend(entries.iter().filter(|e| !l.announced.contains(&e.id)).map(|e| (list, e.id.clone())));
@@ -80,6 +69,5 @@ impl ext_foreign_toplevel_list_v1::Handler for State {
 
 pub fn source_of(st: &State, handle: Key) -> Option<Source> {
     let id = st.get::<Handle>(handle)?.id.as_ref()?;
-    let workspaces = st.clients.get(&handle.0).is_some_and(|c| c.caps & caps::WORKSPACE_CAPTURE != 0);
-    entries(st, workspaces).into_iter().find(|e| &e.id == id).map(|e| e.source)
+    entries(st).into_iter().find(|e| &e.id == id).map(|e| e.source)
 }

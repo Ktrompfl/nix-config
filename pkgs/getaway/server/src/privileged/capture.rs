@@ -2,7 +2,7 @@ use crate::{
     ClientId, Key, State,
     buffer::Buffer,
     output,
-    privileged::{foreign_toplevel, session_lock},
+    privileged::{foreign_toplevel, session_lock, workspaces},
     render,
 };
 use backend::OutputId;
@@ -53,6 +53,13 @@ impl ext_foreign_toplevel_image_capture_source_manager_v1::Handler for State {
     }
 }
 
+impl blit_workspace_image_capture_source_manager_v1::Handler for State {
+    fn create_source(&mut self, cx: Cx, source: Obj, handle: u32) {
+        let found = workspaces::name_of(self, (cx.client, handle)).map(|name| workspace(&name));
+        self.set((cx.client, source.id), found.unwrap_or(Source::Gone));
+    }
+}
+
 pub fn workspace(name: &str) -> Source {
     let mut hasher = std::hash::DefaultHasher::new();
     std::hash::Hash::hash(name, &mut hasher);
@@ -73,8 +80,9 @@ pub fn watched(st: &State, source: Source) -> bool {
 }
 
 pub fn workspaces_changed(st: &mut State) {
-    let gone = sessions(st, |s| matches!(s.source, Source::Workspace(_)) && source_size(st, s.source).is_none());
-    gone.into_iter().for_each(|k| constrain(st, k));
+    let moved = |s: &Session| source_size(st, s.source).is_some_and(|size| size != s.size);
+    let resized = sessions(st, |s| matches!(s.source, Source::Workspace(_)) && moved(s));
+    resized.into_iter().for_each(|k| constrain(st, k));
 }
 
 fn capture_source(st: &State, key: Key) -> Source {

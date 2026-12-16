@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PRIVILEGED: [&str; 13] = [
+const PRIVILEGED: [&str; 14] = [
     "zwlr_layer_shell_v1",
     "zwlr_output_manager_v1",
     "zwlr_gamma_control_manager_v1",
@@ -13,6 +13,7 @@ const PRIVILEGED: [&str; 13] = [
     "ext_image_copy_capture_manager_v1",
     "ext_output_image_capture_source_manager_v1",
     "ext_foreign_toplevel_image_capture_source_manager_v1",
+    "blit_workspace_image_capture_source_manager_v1",
     "ext_session_lock_manager_v1",
     "ext_idle_notifier_v1",
     "ext_foreign_toplevel_list_v1",
@@ -211,10 +212,6 @@ fn titled_window(c: &mut Client, g: &Globals, title: &str, color: u32) -> Window
     Window { surface, xdg_surface, toplevel, size: (0, 0) }.map(c, g, color)
 }
 
-fn windows_only(_: &str) -> server::Caps {
-    !server::caps::WORKSPACE_CAPTURE
-}
-
 fn ext_handles(c: &mut Client, list: Id, count: usize) -> Vec<Id> {
     loop {
         let handles: Vec<Id> = c.find(list, "toplevel").iter().filter_map(|e| e.obj(0)).collect();
@@ -330,7 +327,8 @@ fn partial_privileges_expose_only_the_granted_globals() {
         [
             "ext_image_copy_capture_manager_v1",
             "ext_output_image_capture_source_manager_v1",
-            "ext_foreign_toplevel_image_capture_source_manager_v1"
+            "ext_foreign_toplevel_image_capture_source_manager_v1",
+            "blit_workspace_image_capture_source_manager_v1"
         ]
     );
 }
@@ -597,7 +595,7 @@ fn toplevel_capture_copies_the_window() {
 
 #[test]
 fn toplevel_capture_session_stops_when_the_window_closes() {
-    let comp = Compositor::with(Options { caps: windows_only, ..Default::default() });
+    let comp = Compositor::with(Options::default());
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let list = c.bind("ext_foreign_toplevel_list_v1", 1);
@@ -625,7 +623,7 @@ fn toplevel_capture_session_stops_when_the_window_closes() {
 
 #[test]
 fn toplevel_capture_session_stops_when_the_window_closes_while_locked() {
-    let comp = Compositor::with(Options { caps: windows_only, ..Default::default() });
+    let comp = Compositor::with(Options::default());
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let list = c.bind("ext_foreign_toplevel_list_v1", 1);
@@ -1515,7 +1513,7 @@ fn output_manager_stop_finishes_the_manager() {
 
 #[test]
 fn ext_foreign_toplevel_list_tracks_windows() {
-    let comp = Compositor::with(Options { caps: windows_only, ..Default::default() });
+    let comp = Compositor::with(Options::default());
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let list = c.bind("ext_foreign_toplevel_list_v1", 1);
@@ -1659,14 +1657,20 @@ fn ext_workspace_stop_sends_finished() {
     c.ok();
 }
 
-fn handle_named(c: &mut Client, list: Id, id: &str) -> Id {
+fn workspace_named(c: &mut Client, manager: Id, name: &str) -> Id {
     loop {
-        let handles: Vec<Id> = c.find(list, "toplevel").iter().filter_map(|e| e.obj(0)).collect();
-        if let Some(&h) = handles.iter().find(|&&h| c.last(h, "identifier").and_then(|e| e.str(0)) == Some(id)) {
-            return h;
+        if let Some((workspace, _)) = workspaces(c, manager).into_iter().find(|w| w.1 == name) {
+            return workspace;
         }
-        c.wait(|e| e.name == "identifier");
+        c.wait(|e| e.is(manager, "done"));
     }
+}
+
+fn workspace_source(c: &mut Client, name: &str) -> Id {
+    let manager = c.bind("ext_workspace_manager_v1", 1);
+    let workspace = workspace_named(c, manager, name);
+    let sources = c.bind("blit_workspace_image_capture_source_manager_v1", 1);
+    c.send(sources, "create_source", args![workspace])
 }
 
 fn logo_digit(comp: &Compositor, digit: u32) {
@@ -1675,17 +1679,13 @@ fn logo_digit(comp: &Compositor, digit: u32) {
 }
 
 #[test]
-fn a_workspace_can_be_captured_through_its_window_list_entry_while_it_is_shown() {
+fn a_workspace_freezes_while_hidden_and_resumes_when_shown() {
     let comp = Compositor::with(headless::user_config());
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
-    let list = c.bind("ext_foreign_toplevel_list_v1", 1);
     let w = Window::new(&mut c, &g, 0xffff0000);
-    let handle = handle_named(&mut c, list, "workspace-1");
-    assert_eq!(c.last(handle, "title").and_then(|e| e.str(0)), Some("Workspace 1"));
+    let source = workspace_source(&mut c, "1");
     let cap = Capture::new(&mut c);
-    let toplevels = c.bind("ext_foreign_toplevel_image_capture_source_manager_v1", 1);
-    let source = c.send(toplevels, "create_source", args![handle]);
     let mark = c.mark();
     let session = cap.session(&mut c, source, 0);
     let size = buffer_size(&c, mark, session);
@@ -1707,19 +1707,42 @@ fn a_workspace_can_be_captured_through_its_window_list_entry_while_it_is_shown()
 }
 
 #[test]
-fn workspaces_are_only_listed_for_clients_allowed_to_capture_them() {
-    let comp = Compositor::with(Options { caps: windows_only, ..headless::user_config() });
+fn an_empty_workspace_stays_capturable_while_hidden_and_can_be_filled() {
+    let comp = Compositor::with(headless::user_config());
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let _w = Window::new(&mut c, &g, 0xffff0000);
+    logo_digit(&comp, 2);
+    let source = workspace_source(&mut c, "2");
+    let cap = Capture::new(&mut c);
+    let mark = c.mark();
+    let session = cap.session(&mut c, source, 0);
+    let size = buffer_size(&c, mark, session);
+    let target = Target::new(&mut c, &cap.shm, size);
+    let first = cap.frame(&mut c, session, &target, size);
+    assert_eq!(outcome(&mut c, first), Ok(()));
+    assert_ne!(target.pixel((10, 10)), 0xff0000);
+    c.send(first.id, "destroy", args![]);
+    logo_digit(&comp, 1);
+    c.roundtrip();
+    let mark = c.mark();
+    let second = cap.frame(&mut c, session, &target, size);
+    let idle = within(&mut c, mark, Duration::from_millis(300), |e| e.obj == second.id || e.is(session, "stopped"));
+    assert!(idle.is_none(), "an empty hidden workspace freezes instead of stopping");
+    logo_digit(&comp, 2);
+    let _filled = Window::new(&mut c, &g, 0xff00ff00);
+    assert_eq!(outcome(&mut c, second), Ok(()));
+    assert_eq!(target.pixel((10, 10)), 0x00ff00);
+}
+
+#[test]
+fn the_window_list_only_lists_windows() {
+    let comp = Compositor::with(headless::user_config());
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let list = c.bind("ext_foreign_toplevel_list_v1", 1);
     let _w = Window::new(&mut c, &g, 0xffff0000);
     ext_handles(&mut c, list, 1);
     c.roundtrip();
-    let ids: Vec<String> = c
-        .find(list, "toplevel")
-        .iter()
-        .filter_map(|e| e.obj(0))
-        .filter_map(|h| c.last(h, "identifier").and_then(|e| e.str(0)).map(String::from))
-        .collect();
-    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert_eq!(c.find(list, "toplevel").len(), 1);
 }

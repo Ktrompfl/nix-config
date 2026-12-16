@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.blit
+Exec=@libexecdir@/xdg-desktop-portal-blit
+SystemdService=xdg-desktop-portal-blit.service

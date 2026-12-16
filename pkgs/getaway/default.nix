@@ -27,6 +27,10 @@ let
         mkdir -p $out/wlroots
         cp ${wlroots.src}/protocol/virtual-keyboard-unstable-v1.xml $out/wlroots/
       '')
+      (runCommand "blit-protocols" { } ''
+        mkdir -p $out/blit
+        cp ${../xdg-desktop-portal-blit/protocol}/*.xml $out/blit/
+      '')
     ];
   };
 
@@ -37,13 +41,6 @@ let
     Exec=getaway
     Type=Application
     DesktopNames=getaway
-  '';
-
-  portals = pkgs.writeText "getaway-portals.conf" ''
-    [preferred]
-    default=gtk
-    org.freedesktop.impl.portal.ScreenCast=wlr
-    org.freedesktop.impl.portal.Screenshot=wlr
   '';
 
   # only what cargo builds: anything else here (nix files, notes, untracked files)
@@ -89,7 +86,6 @@ craneLib.buildPackage (
     cargoArtifacts = craneLib.buildDepsOnly common;
     postInstall = ''
       install -Dm644 ${desktop} $out/share/wayland-sessions/getaway.desktop
-      install -Dm644 ${portals} $out/share/xdg-desktop-portal/getaway-portals.conf
     '';
     postFixup = "patchelf --add-rpath ${pkgs.vulkan-loader}/lib $out/bin/getaway";
     passthru = {

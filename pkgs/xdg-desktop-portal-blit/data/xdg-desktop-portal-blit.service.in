@@ -1,0 +1,10 @@
+[Unit]
+Description=Screen sharing and screenshot portal
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.blit
+ExecStart=@libexecdir@/xdg-desktop-portal-blit
+Restart=on-failure

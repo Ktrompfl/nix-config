@@ -54,6 +54,7 @@ const GLOBALS: &[(Interface, u32, Caps)] = &[
     (Interface::ExtImageCopyCaptureManagerV1, 1, caps::SCREENCOPY),
     (Interface::ExtOutputImageCaptureSourceManagerV1, 1, caps::SCREENCOPY),
     (Interface::ExtForeignToplevelImageCaptureSourceManagerV1, 1, caps::SCREENCOPY),
+    (Interface::BlitWorkspaceImageCaptureSourceManagerV1, 1, caps::SCREENCOPY),
     (Interface::ExtSessionLockManagerV1, 1, caps::SESSION_LOCK),
     (Interface::ExtIdleNotifierV1, 2, caps::IDLE_NOTIFY),
     (Interface::ExtForeignToplevelListV1, 1, caps::FOREIGN_TOPLEVEL),

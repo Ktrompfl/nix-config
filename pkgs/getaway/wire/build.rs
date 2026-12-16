@@ -73,6 +73,7 @@ const PROTOCOLS: &[&str] = &[
     "wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-gamma-control-unstable-v1.xml",
     "plasma-wayland-protocols/server-decoration.xml",
+    "blit/blit-workspace-capture-v1.xml",
     "wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-output-management-unstable-v1.xml",
     "wlr-protocols/unstable/wlr-output-power-management-unstable-v1.xml",

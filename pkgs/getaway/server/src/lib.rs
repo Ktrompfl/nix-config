@@ -90,7 +90,6 @@ pub mod caps {
     pub const OUTPUT_POWER: Caps = 1024;
     pub const SHORTCUTS_INHIBIT: Caps = 2048;
     pub const SECURITY_CONTEXT: Caps = 4096;
-    pub const WORKSPACE_CAPTURE: Caps = 8192;
 }
 
 const LISTENER: u64 = 0;

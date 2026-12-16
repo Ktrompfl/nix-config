@@ -217,7 +217,7 @@ pub fn client_caps(executable: &str) -> Caps {
         "fuzzel" | "swaync" | "awww-daemon" => caps::LAYER_SHELL,
         "wl-copy" | "wl-paste" | "wl-clip-persist" => caps::DATA_CONTROL,
         "ninjabrain-box" => caps::LAYER_SHELL | caps::DATA_CONTROL | caps::FOREIGN_TOPLEVEL,
-        "xdg-desktop-portal-wlr" => caps::SCREENCOPY | caps::FOREIGN_TOPLEVEL | caps::WORKSPACE_CAPTURE,
+        "xdg-desktop-portal-blit" => caps::SCREENCOPY | caps::FOREIGN_TOPLEVEL | caps::WORKSPACES,
         "grim" => caps::SCREENCOPY | caps::FOREIGN_TOPLEVEL,
         "wl-mirror" | "wl-present" => caps::SCREENCOPY,
         "swayidle" => caps::IDLE_NOTIFY,

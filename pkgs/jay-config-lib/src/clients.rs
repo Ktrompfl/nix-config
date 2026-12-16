@@ -1,6 +1,7 @@
 use jay_config::client::{
-    CC_DATA_CONTROL, CC_FOREIGN_TOPLEVEL_MANAGER, CC_HEAD_MANAGER, CC_IDLE_NOTIFIER,
-    CC_LAYER_SHELL, CC_SCREENCOPY, CC_SESSION_LOCK, CC_WORKSPACE_MANAGER, ClientCriterion,
+    CC_DATA_CONTROL, CC_FOREIGN_TOPLEVEL_LIST, CC_FOREIGN_TOPLEVEL_MANAGER, CC_HEAD_MANAGER,
+    CC_IDLE_NOTIFIER, CC_LAYER_SHELL, CC_SCREENCOPY, CC_SESSION_LOCK, CC_WORKSPACE_MANAGER,
+    ClientCriterion,
 };
 
 pub fn setup() {
@@ -11,6 +12,7 @@ pub fn setup() {
             "ninjabrain-box",
             CC_DATA_CONTROL | CC_FOREIGN_TOPLEVEL_MANAGER | CC_LAYER_SHELL,
         ),
+        ("xdg-desktop-portal-blit", CC_SCREENCOPY | CC_FOREIGN_TOPLEVEL_LIST),
         ("shikane", CC_HEAD_MANAGER),
         ("swayidle", CC_IDLE_NOTIFIER),
         ("swaylock", CC_LAYER_SHELL | CC_SESSION_LOCK),

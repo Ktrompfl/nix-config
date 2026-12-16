@@ -12,4 +12,5 @@ in
   tinted-discord = callPackage ./tinted-discord { };
   tinted-vscode = callPackage ./tinted-vscode { };
   tinted-zed = callPackage ./tinted-zed { };
+  xdg-desktop-portal-blit = callPackage ./xdg-desktop-portal-blit { };
 }

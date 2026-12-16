@@ -1380,7 +1380,7 @@ fn picking_a_window_answers_with_its_foreign_toplevel_identifier() {
     let picker = start_pick(&comp, (600, 1));
     press(&comp, k::LEFT);
     press(&comp, k::ENTER);
-    assert_eq!(picker.join().unwrap(), format!("Window: {}\n", ids[0]));
+    assert_eq!(picker.join().unwrap(), format!("toplevel:{}\n", ids[0]));
     settle(&comp, &mut [&mut a]);
     assert_ne!(rgb(&comp, 1, (200, 1)), headless::theme().border_focused & 0xffffff, "the frame is gone");
 }
@@ -1397,7 +1397,7 @@ fn shift_tab_switches_the_picker_backwards_to_outputs() {
     chord(&comp, &[k::SHIFT], k::TAB);
     press(&comp, k::RIGHT);
     press(&comp, k::ENTER);
-    assert_eq!(picker.join().unwrap(), "Monitor: DP-2\n");
+    assert_eq!(picker.join().unwrap(), "output:DP-2\n");
 }
 
 #[test]
@@ -1418,7 +1418,7 @@ fn clicking_a_window_picks_it() {
     let (mut a, left, _) = two_windows(&comp);
     let picker = start_pick(&comp, (600, 1));
     comp.inputs(vec![motion(1, 100.0, 300.0), button(BTN_LEFT, true), button(BTN_LEFT, false)]);
-    assert!(picker.join().unwrap().starts_with("Window: "));
+    assert!(picker.join().unwrap().starts_with("toplevel:"));
     settle(&comp, &mut [&mut a]);
     assert_focus(&mut a, left);
     let buttons = a.c.find(a.seat.pointer, "button").len();
@@ -1453,5 +1453,5 @@ fn picking_a_workspace_answers_with_its_window_list_entry() {
     logo(&comp, 4);
     settle(&comp, &mut [&mut a]);
     logo(&comp, k::ENTER);
-    assert_eq!(picker.join().unwrap(), "Window: workspace-3\n");
+    assert_eq!(picker.join().unwrap(), "workspace:3\n");
 }

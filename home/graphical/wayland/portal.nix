@@ -1,4 +1,44 @@
 { lib, pkgs, ... }:
+let
+  jayChooser = pkgs.writeShellApplication {
+    name = "blit-jay-chooser";
+    runtimeInputs = with pkgs; [
+      jay
+      jq
+      fuzzel
+    ];
+    text = ''
+      offers() {
+        case " ''${BLIT_TYPES:-} " in
+          *" $1 "*) return 0 ;;
+          *) return 1 ;;
+        esac
+      }
+
+      window() {
+        jay --json tree query select-window | jq -er 'select(.toplevel_id) | "toplevel:" + .toplevel_id'
+      }
+
+      screen() {
+        jay --json tree query select-workspace | jq -er 'select(.output) | "output:" + .output'
+      }
+
+      if offers toplevel && offers output; then
+        case "$(printf 'window\nscreen\n' | fuzzel --dmenu --prompt 'share ')" in
+          window) window ;;
+          screen) screen ;;
+          *) exit 1 ;;
+        esac
+      elif offers toplevel; then
+        window
+      elif offers output; then
+        screen
+      else
+        exit 1
+      fi
+    '';
+  };
+in
 {
   # upstream's unit without Requisite=graphical-session.target: a portal still
   # running after the session ends would keep the target "needed", so it never
@@ -16,9 +56,11 @@
     Slice=session.slice
   '';
 
-  xdg.config.files."xdg-desktop-portal-wlr/config".text = ''
-    [screencast]
-    chooser_type=simple
-    chooser_cmd=${lib.getExe pkgs.getaway} --pick
+  xdg.config.files."xdg-desktop-portal-blit/config".text = ''
+    [getaway]
+    chooser=${lib.getExe pkgs.getaway} --pick
+
+    [jay]
+    chooser=${lib.getExe jayChooser}
   '';
 }

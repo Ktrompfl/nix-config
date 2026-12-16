@@ -53,9 +53,9 @@ pub fn accept(st: &mut State) {
 
 pub fn finish(st: &mut State, picked: Option<Picked>) {
     let reply = match picked {
-        Some(Picked::Window(w)) => xdg::managed_windows(st).find(|m| m.0 == w).map(|m| format!("Window: {}\n", m.1)),
-        Some(Picked::Workspace(name)) => Some(format!("Window: workspace-{name}\n")),
-        Some(Picked::Output(o)) => output::find(st, o).map(|o| format!("Monitor: {}\n", o.info.name)),
+        Some(Picked::Window(w)) => xdg::managed_windows(st).find(|m| m.0 == w).map(|m| format!("toplevel:{}\n", m.1)),
+        Some(Picked::Workspace(name)) => Some(format!("workspace:{name}\n")),
+        Some(Picked::Output(o)) => output::find(st, o).map(|o| format!("output:{}\n", o.info.name)),
         None => None,
     };
     if let Some(mut stream) = st.picker.as_mut().and_then(|p| p.request.take()) {

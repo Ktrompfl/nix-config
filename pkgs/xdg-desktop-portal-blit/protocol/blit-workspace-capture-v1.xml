@@ -2,13 +2,18 @@
 <protocol name="blit_workspace_capture_v1">
   <interface name="blit_workspace_image_capture_source_manager_v1" version="1">
     <description summary="image capture sources for workspaces">
-      A workspace source shows a workspace as its output displays it. While
-      the workspace is not shown it produces no frames, so captures freeze
-      without rendering. Its sessions stop only once the workspace is
-      destroyed; a workspace that is merely empty or hidden keeps them.
+      A workspace source captures the usable area of the output showing the
+      workspace. While the workspace is hidden it produces no frames.
+
+      The source follows the workspace, not its handle: sessions survive the
+      handle's removal and resume when the workspace is shown again.
     </description>
 
     <request name="create_source">
+      <description summary="create a source for a workspace">
+        If the handle is inert or the workspace has no enabled output,
+        sessions from this source are stopped immediately.
+      </description>
       <arg name="source" type="new_id" interface="ext_image_capture_source_v1"/>
       <arg name="workspace" type="object" interface="ext_workspace_handle_v1"/>
     </request>

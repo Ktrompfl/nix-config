@@ -28,7 +28,7 @@ chooser=slurp -f 'region:%x,%y,%w,%h'
 | `chooser`     | shell command that picks a source; without it, interactive requests fail |
 | `log`         | `error`, `warning`, `info` (default) or `debug`, on standard error       |
 | `max-fps`     | highest frame rate offered to consumers, 1 to 1000                       |
-| `screenshots` | absolute or `~/` directory, default `$XDG_RUNTIME_DIR/xdg-desktop-portal-blit` |
+| `screenshots` | absolute or `~/` directory; by default `$XDG_RUNTIME_DIR/xdg-desktop-portal-blit`, where screenshots older than five minutes are removed |
 
 ## Chooser protocol
 
@@ -42,8 +42,9 @@ echo a candidate line. Targets:
 - `region:<x>,<y>,<w>,<h>` or slurp's `<x>,<y> <w>x<h>`, in logical compositor coordinates
 - `Monitor: <name>` and `Window: <identifier>` as written by xdg-desktop-portal-wlr choosers
 
-Screenshots accept every kind. Screen casts accept a region only when it
-covers exactly one output.
+Screenshots accept every kind, but only shown workspaces, since a hidden one
+has no image. Screen casts accept a region only when it covers exactly one
+output.
 
 ## Tests
 

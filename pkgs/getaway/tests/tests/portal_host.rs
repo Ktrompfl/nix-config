@@ -20,6 +20,12 @@ fn portal_host() {
     let handle = c.find(list, "toplevel")[0].obj(0).unwrap();
     let id = c.last(handle, "identifier").unwrap().str(0).unwrap().to_owned();
     std::fs::write(dir.join("toplevel"), id).unwrap();
+    let show = |digit: u32| comp.inputs(vec![key(125, true), key(digit + 1, true), key(digit + 1, false), key(125, false)]);
+    show(2);
+    c.roundtrip();
+    let _hidden = Window::new(&mut c, &g, 0xff00ff00);
+    show(1);
+    c.roundtrip();
     std::fs::write(dir.join("socket"), comp.socket.to_str().unwrap()).unwrap();
     let buffers = [g.shm.buffer(&mut c, w.size, 0xffff0000), g.shm.buffer(&mut c, w.size, 0xff0000ff)];
     let end = Instant::now() + Duration::from_secs(seconds);

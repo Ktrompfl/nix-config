@@ -54,6 +54,7 @@ struct handle {
 	struct wl_list link;
 	void *proxy;
 	char *id, *name, *detail;
+	bool shown, pending_shown;
 };
 
 struct format {
@@ -80,7 +81,7 @@ struct buffer {
 	uint32_t format, width, height;
 	int planes;
 	int fds[4];
-	uint32_t strides[4], offsets[4];
+	uint32_t strides[4], offsets[4], sizes[4];
 	void *map;
 	size_t size;
 	struct damage damage;
@@ -162,7 +163,8 @@ unsigned kinds_available(void);
 const char *toplevel_app_id(const char *id);
 const char *toplevel_with_app_id(const char *app_id);
 bool region_to_output(struct target *target);
-void candidates_write(FILE *file, unsigned kinds);
+void candidates_write(FILE *file, unsigned kinds, bool hidden);
+bool workspace_shown(const char *id);
 struct ext_image_capture_source_v1 *source_create(const struct target *target);
 bool target_exists(const struct target *target);
 bool gbm_open(dev_t device);
@@ -190,7 +192,7 @@ bool target_parse(const char *text, struct target *target);
 char *target_string(const struct target *target);
 void target_move(struct target *to, struct target *from);
 void target_clear(struct target *target);
-struct pick *pick_start(unsigned kinds, void (*done)(void *data, struct target *picked), void *data);
+struct pick *pick_start(unsigned kinds, bool hidden, void (*done)(void *data, struct target *picked), void *data);
 void pick_cancel(struct pick *pick);
 
 void say(enum level level, const char *format, ...) __attribute__((format(printf, 2, 3)));

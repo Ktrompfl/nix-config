@@ -98,7 +98,7 @@ void target_clear(struct target *target) {
 	target->id = NULL;
 }
 
-static FILE *candidates(unsigned kinds) {
+static FILE *candidates(unsigned kinds, bool hidden) {
 	int fd = memfd_create("blit-candidates", MFD_CLOEXEC);
 	FILE *file = fd >= 0 ? fdopen(fd, "w+") : NULL;
 	if (!file) {
@@ -107,7 +107,7 @@ static FILE *candidates(unsigned kinds) {
 		}
 		return NULL;
 	}
-	candidates_write(file, kinds);
+	candidates_write(file, kinds, hidden);
 	if (fflush(file) != 0) {
 		fclose(file);
 		return NULL;
@@ -213,9 +213,9 @@ static int exited(sd_event_source *source, int pidfd, uint32_t events, void *dat
 	return 0;
 }
 
-struct pick *pick_start(unsigned kinds, void (*done)(void *data, struct target *picked), void *data) {
+struct pick *pick_start(unsigned kinds, bool hidden, void (*done)(void *data, struct target *picked), void *data) {
 	char *command = config_value("chooser");
-	FILE *input = command ? candidates(kinds) : NULL;
+	FILE *input = command ? candidates(kinds, hidden) : NULL;
 	int fds[2] = { -1, -1 };
 	if (!input || pipe2(fds, O_CLOEXEC) < 0) {
 		say(LOG_ERROR, "%s", command ? "cannot run the chooser" : "no chooser is configured for this desktop");

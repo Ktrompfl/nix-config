@@ -320,6 +320,11 @@ static void workspace_name(void *data, struct ext_workspace_handle_v1 *proxy, co
 	replace(&handle->name, name);
 }
 
+static void workspace_state(void *data, struct ext_workspace_handle_v1 *proxy, uint32_t state) {
+	struct handle *handle = data;
+	handle->pending_shown = state & EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE;
+}
+
 static void workspace_removed(void *data, struct ext_workspace_handle_v1 *proxy) {
 	ext_workspace_handle_v1_destroy(proxy);
 	handle_remove(data);
@@ -329,7 +334,7 @@ static const struct ext_workspace_handle_v1_listener workspace_listener = {
 	.id = workspace_id,
 	.name = workspace_name,
 	.coordinates = noop,
-	.state = noop,
+	.state = workspace_state,
 	.capabilities = noop,
 	.removed = workspace_removed,
 };
@@ -360,6 +365,13 @@ static void workspace_added(void *data, struct ext_workspace_manager_v1 *manager
 	}
 }
 
+static void workspaces_done(void *data, struct ext_workspace_manager_v1 *manager) {
+	struct handle *handle;
+	wl_list_for_each(handle, &portal.workspaces, link) {
+		handle->shown = handle->pending_shown;
+	}
+}
+
 static void workspaces_finished(void *data, struct ext_workspace_manager_v1 *manager) {
 	ext_workspace_manager_v1_destroy(manager);
 	portal.workspace_manager = NULL;
@@ -368,7 +380,7 @@ static void workspaces_finished(void *data, struct ext_workspace_manager_v1 *man
 static const struct ext_workspace_manager_v1_listener workspace_manager_listener = {
 	.workspace_group = group_added,
 	.workspace = workspace_added,
-	.done = noop,
+	.done = workspaces_done,
 	.finished = workspaces_finished,
 };
 
@@ -481,6 +493,11 @@ const char *toplevel_with_app_id(const char *app_id) {
 	return found ? found->id : NULL;
 }
 
+bool workspace_shown(const char *id) {
+	struct handle *handle = handle_find(&portal.workspaces, id);
+	return handle && handle->shown;
+}
+
 bool region_to_output(struct target *target) {
 	struct output *output;
 	wl_list_for_each(output, &portal.outputs, link) {
@@ -502,7 +519,7 @@ static const char *or(const char *value, const char *fallback) {
 	return value && *value ? value : fallback;
 }
 
-void candidates_write(FILE *file, unsigned kinds) {
+void candidates_write(FILE *file, unsigned kinds, bool hidden) {
 	kinds &= kinds_available();
 	struct output *output;
 	wl_list_for_each(output, &portal.outputs, link) {
@@ -512,7 +529,7 @@ void candidates_write(FILE *file, unsigned kinds) {
 	}
 	struct handle *handle;
 	wl_list_for_each(handle, &portal.workspaces, link) {
-		if (kinds & KIND_WORKSPACE && handle->id) {
+		if (kinds & KIND_WORKSPACE && handle->id && (hidden || handle->shown)) {
 			fprintf(file, "workspace:%s\tworkspace %s\n", handle->id, or(handle->name, handle->id));
 		}
 	}
@@ -648,6 +665,7 @@ struct buffer *buffer_shm(uint32_t format, uint32_t width, uint32_t height) {
 	buffer->planes = 1;
 	buffer->strides[0] = width * 4;
 	buffer->size = (size_t)buffer->strides[0] * height;
+	buffer->sizes[0] = buffer->size;
 	buffer->fds[0] = memfd_create("blit", MFD_CLOEXEC);
 	if (buffer->fds[0] < 0 || ftruncate(buffer->fds[0], buffer->size) < 0
 			|| (buffer->map = mmap(NULL, buffer->size, PROT_READ | PROT_WRITE, MAP_SHARED, buffer->fds[0], 0)) == MAP_FAILED) {
@@ -678,6 +696,8 @@ struct buffer *buffer_dmabuf(uint32_t format, uint32_t width, uint32_t height, u
 		buffer->strides[i] = gbm_bo_get_stride_for_plane(bo, i);
 		buffer->offsets[i] = gbm_bo_get_offset(bo, i);
 		complete = buffer->fds[i] >= 0;
+		off_t end = complete ? lseek(buffer->fds[i], 0, SEEK_END) : -1;
+		buffer->sizes[i] = end > buffer->offsets[i] ? end - buffer->offsets[i] : buffer->strides[i] * height;
 		if (complete) {
 			zwp_linux_buffer_params_v1_add(params, buffer->fds[i], i, buffer->offsets[i], buffer->strides[i], modifier >> 32, modifier & 0xffffffff);
 		}

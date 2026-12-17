@@ -1,32 +1,56 @@
 #include <errno.h>
 #include <pipewire/pipewire.h>
+#include <spa/utils/result.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 
 #include "portal.h"
 
+static sd_event_source *wayland;
+
+static int quit(const char *reason) {
+	say(LOG_ERROR, "%s, exiting", reason);
+	return sd_event_exit(portal.event, EXIT_FAILURE);
+}
+
+static int wayland_flush(void) {
+	if (wl_display_flush(portal.display) >= 0) {
+		return sd_event_source_set_io_events(wayland, EPOLLIN);
+	}
+	return errno == EAGAIN ? sd_event_source_set_io_events(wayland, EPOLLIN | EPOLLOUT) : quit("cannot write to the wayland compositor");
+}
+
 static int wayland_event(sd_event_source *source, int fd, uint32_t events, void *data) {
-	if ((events & (EPOLLERR | EPOLLHUP)) || wl_display_dispatch(portal.display) < 0) {
-		return sd_event_exit(portal.event, EXIT_FAILURE);
+	if (events & (EPOLLERR | EPOLLHUP)) {
+		return quit("lost the connection to the wayland compositor");
+	}
+	if (events & EPOLLOUT) {
+		wayland_flush();
+	}
+	if (events & EPOLLIN && wl_display_dispatch(portal.display) < 0) {
+		return quit("lost the connection to the wayland compositor");
 	}
 	return 0;
 }
 
 static int wayland_prepare(sd_event_source *source, void *data) {
-	if (wl_display_dispatch_pending(portal.display) < 0 || (wl_display_flush(portal.display) < 0 && errno != EAGAIN)) {
-		return sd_event_exit(portal.event, EXIT_FAILURE);
+	if (wl_display_dispatch_pending(portal.display) < 0) {
+		return quit("cannot handle wayland events");
 	}
+	wayland_flush();
 	return 0;
 }
 
 static int pipewire_event(sd_event_source *source, int fd, uint32_t events, void *data) {
-	return pw_loop_iterate(portal.loop, 0) < 0 ? sd_event_exit(portal.event, EXIT_FAILURE) : 0;
+	return pw_loop_iterate(portal.loop, 0) < 0 ? quit("cannot handle pipewire events") : 0;
 }
 
 static void core_error(void *data, uint32_t id, int seq, int res, const char *message) {
 	if (id == PW_ID_CORE) {
-		sd_event_exit(portal.event, EXIT_FAILURE);
+		char reason[512];
+		snprintf(reason, sizeof(reason), "pipewire failed: %s (%s)", message ? message : "no message", spa_strerror(res));
+		quit(reason);
 	}
 }
 
@@ -48,7 +72,6 @@ static int pipewire_init(void) {
 }
 
 static int events_init(void) {
-	sd_event_source *wayland;
 	int r = sd_event_add_io(portal.event, &wayland, wl_display_get_fd(portal.display), EPOLLIN, wayland_event, NULL);
 	if (r >= 0) {
 		r = sd_event_source_set_prepare(wayland, wayland_prepare);

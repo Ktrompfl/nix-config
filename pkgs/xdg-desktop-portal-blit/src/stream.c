@@ -334,7 +334,7 @@ static void add_buffer(void *data, struct pw_buffer *pw_buffer) {
 		d->flags = SPA_DATA_FLAG_READABLE | (stream->dmabuf ? 0 : SPA_DATA_FLAG_MAPPABLE);
 		d->fd = buffer->fds[i];
 		d->mapoffset = 0;
-		d->maxsize = buffer->offsets[i] + buffer->strides[i] * buffer->height;
+		d->maxsize = buffer->offsets[i] + buffer->sizes[i];
 		d->data = NULL;
 	}
 }
@@ -437,7 +437,7 @@ static void ready(void *data, const struct frame *frame) {
 		*spa->datas[i].chunk = (struct spa_chunk){
 			.offset = buffer->offsets[i],
 			.stride = buffer->strides[i],
-			.size = buffer->strides[i] * buffer->height,
+			.size = buffer->sizes[i],
 		};
 	}
 	pw_stream_queue_buffer(stream->pw, pw_buffer);

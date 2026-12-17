@@ -8,3 +8,4 @@ Type=dbus
 BusName=org.freedesktop.impl.portal.desktop.blit
 ExecStart=@libexecdir@/xdg-desktop-portal-blit
 Restart=on-failure
+RestartSec=1

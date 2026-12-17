@@ -19,6 +19,8 @@ meson setup "${reconfigure[@]}" "$work/build" "$pkgs/xdg-desktop-portal-blit" --
 ninja -C "$work/build" >/dev/null
 read -ra pipewire_flags <<<"$(pkg-config --cflags --libs libpipewire-0.3)"
 cc -O1 -o "$work/consumer" "$here/consumer.c" "${pipewire_flags[@]}"
+read -ra systemd_flags <<<"$(pkg-config --cflags --libs libsystemd)"
+cc -O1 -Wall -Werror -o "$work/frontend" "$here/frontend.c" "${systemd_flags[@]}"
 host=$(cd "$pkgs/getaway" && cargo test -q -p getaway-tests --test portal_host --no-run --message-format=json \
   | jq -r 'select(.executable != null and .target.name == "portal_host") | .executable')
 
@@ -50,16 +52,20 @@ portal() { busctl --user --json=short call org.freedesktop.impl.portal.desktop.b
 property() { busctl --user get-property org.freedesktop.impl.portal.desktop.blit /org/freedesktop/portal/desktop "$@"; }
 response() { jq -r '.data[0]'; }
 sessions=0
+coproc FRONTEND { "$work/frontend"; }
+front() { printf '%s\n' "$*" >&"${FRONTEND[1]}"; IFS= read -r reply <&"${FRONTEND[0]}"; }
 cast() {
   local types=$1 cursor=$2 restore=("${@:3}") s
   sessions=$((sessions + 1)); s=$sessions
-  portal org.freedesktop.impl.portal.ScreenCast CreateSession 'oosa{sv}' /r/c$s /s/$s app 0 >/dev/null
-  local options=(3 types u "$types" cursor_mode u "$cursor" persist_mode u 2)
-  if [ ${#restore[@]} -gt 0 ]; then options=(4 types u "$types" cursor_mode u "$cursor" persist_mode u 2 "${restore[@]}"); fi
-  selected=$(portal org.freedesktop.impl.portal.ScreenCast SelectSources 'oosa{sv}' /r/s$s /s/$s app "${options[@]}" | response)
-  started=""
-  if [ "$selected" = 0 ]; then started=$(portal org.freedesktop.impl.portal.ScreenCast Start 'oossa{sv}' /r/t$s /s/$s app "" 0); fi
-  node=$(jq -r '.data[1].streams.data[0][0] // empty' <<<"$started")
+  front create $s
+  front select $s "$types" "$cursor" "${restore[@]}"
+  selected=${reply#selected }
+  started="" node=""
+  if [ "$selected" = 0 ]; then
+    front start $s
+    started=$reply
+    node=$(awk '$2 == 0 && $3 != 0 { print $3 }' <<<"$reply")
+  fi
 }
 consume() { timeout 30 "$work/consumer" "$node" "$@" 2>/dev/null | tail -2 | tr '\n' ' '; }
 field() { sed -n "s/.*\b$1 \([^ ]*\).*/\1/p" <<<"$2"; }
@@ -114,11 +120,17 @@ configure '[getaway]' "chooser=echo toplevel:$toplevel"
 cast 2 1
 grep -q org.example.portal <<<"$started" && pass "window restore data names the app" || fail "window restore data names the app"
 configure '[getaway]' 'chooser=exit 1'
-cast 1 1 restore_data '(suv)' blit 1 s output:HEADLESS-1
+cast 1 1 blit 1 output:HEADLESS-1
 [ -n "$node" ] && pass "version 1 restore data skips the chooser" || fail "version 1 restore data skips the chooser"
-cast 2 1 restore_data '(suv)' blit 2 'a{sv}' 2 target s toplevel:closed app_id s org.example.portal
+cast 2 1 blit 2 toplevel:closed org.example.portal
 [ -n "$node" ] && grep -q "toplevel:$toplevel" <<<"$started" && pass "a closed window restores to the only window of its app" || fail "a closed window restores to the only window of its app"
-cast 1 1 restore_data '(suv)' someone-else 1 s output:HEADLESS-1
+sessions=$((sessions + 1))
+front create $sessions
+front select $sessions 1 1 blit 2 output:HEADLESS-1
+front select $sessions 1 1
+selected=${reply#selected }
+[ "$selected" = 1 ] && pass "restore data applies only to the call that carries it" || fail "restore data applies only to the call that carries it"
+cast 1 1 someone-else 1 output:HEADLESS-1
 [ "$selected" = 1 ] && pass "foreign restore data falls back to the chooser" || fail "foreign restore data falls back to the chooser"
 
 echo "chooser"
@@ -126,7 +138,7 @@ configure '[getaway]' "chooser=cat >$work/stdin; echo \"\$BLIT_TYPES\" >$work/ty
 cast 2 1
 [ "$(cat "$work/types")" = "toplevel " ] && ! grep -qv "^toplevel:" "$work/stdin" && pass "windows only are offered for a window cast" || fail "windows only are offered for a window cast"
 cast 1 1
-grep -q "^output:HEADLESS-1	" "$work/stdin" && grep -q "^workspace:1	" "$work/stdin" && pass "outputs and workspaces are offered for a monitor cast" || fail "outputs and workspaces are offered for a monitor cast"
+grep -q "^output:HEADLESS-1	" "$work/stdin" && grep -q "^workspace:1	" "$work/stdin" && grep -q "^workspace:2	" "$work/stdin" && pass "outputs and all workspaces are offered for a monitor cast" || fail "outputs and all workspaces are offered for a monitor cast"
 configure '[getaway]' 'chooser=head -n1'
 cast 1 1
 [ -n "$node" ] && pass "a dmenu-style line is accepted" || fail "a dmenu-style line is accepted"
@@ -147,6 +159,12 @@ cast 1 1
 [ -n "$node" ] && pass "[default] applies to other desktops" || fail "[default] applies to other desktops"
 busctl --user call org.freedesktop.impl.portal.desktop.blit /s/$sessions org.freedesktop.impl.portal.Session Close
 ! busctl --user introspect org.freedesktop.impl.portal.desktop.blit /s/$sessions >/dev/null 2>&1 && pass "a session can be closed" || fail "a session can be closed"
+configure '[getaway]' 'chooser=echo output:HEADLESS-1'
+gone=$(printf 'create gone\nselect gone 1 1\nstart gone\n' | "$work/frontend")
+sleep 0.5
+grep -q "^started 0 [1-9]" <<<"$gone" && ! busctl --user introspect org.freedesktop.impl.portal.desktop.blit /s/gone >/dev/null 2>&1 \
+  && grep -q "the portal frontend disconnected, closing its session /s/gone" "$work/portal.log" \
+  && pass "a session ends when its frontend disconnects" || fail "a session ends when its frontend disconnects"
 
 echo "screenshots"
 configure '[default]' "screenshots=$work/shots" '[getaway]' "chooser=echo toplevel:$toplevel"
@@ -163,6 +181,30 @@ shot true
 configure '[default]' "screenshots=$work/shots" '[getaway]' 'chooser=echo nonsense'
 shot true
 [ "$shot_response" = 1 ] && pass "an unknown answer cancels" || fail "an unknown answer cancels"
+configure '[default]' "screenshots=$work/shots" '[getaway]' "chooser=cat >$work/stdin; echo workspace:1"
+shot true
+[ "$shot_response" = 0 ] && [ "$(png_size "$shot_file")" = 800x600 ] && pass "a shown workspace can be picked" || fail "a shown workspace can be picked"
+grep -q "^workspace:1	" "$work/stdin" && ! grep -q "^workspace:2	" "$work/stdin" && pass "hidden workspaces are not offered for screenshots" || fail "hidden workspaces are not offered for screenshots"
+configure '[default]' "screenshots=$work/shots" '[getaway]' 'chooser=echo workspace:2'
+started_at=$(date +%s)
+shot true
+[ "$shot_response" = 2 ] && [ $(( $(date +%s) - started_at )) -lt 5 ] && grep -q "workspace 2 is hidden" "$work/portal.log" && pass "a hidden workspace fails at once" || fail "a hidden workspace fails at once"
+configure '[default]' "screenshots=$work/shots" '[getaway]' 'chooser=echo workspace:9'
+shot true
+[ "$shot_response" = 2 ] && pass "a missing source fails" || fail "a missing source fails"
+
+temporary=$XDG_RUNTIME_DIR/xdg-desktop-portal-blit
+mkdir -p "$temporary"
+touch -d '10 minutes ago' "$temporary/screenshot-old123.png" "$temporary/notes.png" "$work/shots/screenshot-old123.png"
+touch "$temporary/screenshot-new123.png"
+configure '[getaway]' 'chooser=echo output:HEADLESS-1'
+shot true
+[ "$shot_response" = 0 ] && [ "$(dirname "$shot_file")" = "$temporary" ] && [ ! -e "$temporary/screenshot-old123.png" ] \
+  && [ -e "$temporary/screenshot-new123.png" ] && [ -e "$temporary/notes.png" ] \
+  && pass "old screenshots are removed from the runtime directory" || fail "old screenshots are removed from the runtime directory"
+configure '[default]' "screenshots=$work/shots" '[getaway]' 'chooser=echo output:HEADLESS-1'
+shot true
+[ -e "$work/shots/screenshot-old123.png" ] && pass "a configured directory is never cleaned" || fail "a configured directory is never cleaned"
 
 echo "portal"
 ! grep -q "^exit" "$work/portal.log" && pass "the portal is still running" || fail "the portal is still running"

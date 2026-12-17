@@ -1,9 +1,12 @@
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -12,6 +15,7 @@
 enum { SUCCESS = 0, CANCELLED = 1, FAILED = 2 };
 
 static const uint64_t timeout_usec = 10 * 1000000;
+static const time_t keep_seconds = 5 * 60;
 
 struct part {
 	struct shot *shot;
@@ -175,7 +179,7 @@ static bool make_directories(char *path) {
 	return mkdir(path, 0700) == 0 || errno == EEXIST;
 }
 
-static char *directory(void) {
+static char *directory(bool *temporary) {
 	char *configured = config_value("screenshots"), *path = NULL;
 	const char *home = getenv("HOME"), *runtime = getenv("XDG_RUNTIME_DIR");
 	if (configured && configured[0] == '~' && configured[1] == '/' && home) {
@@ -187,6 +191,7 @@ static char *directory(void) {
 	} else if (configured) {
 		say(LOG_WARNING, "ignoring screenshots=%s, the directory must be absolute or start with ~/", configured);
 	}
+	*temporary = !path;
 	if (!path && runtime && asprintf(&path, "%s/xdg-desktop-portal-blit", runtime) < 0) {
 		path = NULL;
 	}
@@ -199,8 +204,32 @@ static char *directory(void) {
 	return path;
 }
 
+static void forget_old(const char *dir) {
+	DIR *d = opendir(dir);
+	if (!d) {
+		return;
+	}
+	time_t limit = time(NULL) - keep_seconds;
+	struct dirent *entry;
+	while ((entry = readdir(d))) {
+		const char *name = entry->d_name;
+		size_t length = strlen(name);
+		struct stat st;
+		bool ours = !strncmp(name, "screenshot-", 11) && length > 15 && !strcmp(name + length - 4, ".png");
+		if (ours && fstatat(dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode) && st.st_mtime < limit
+				&& unlinkat(dirfd(d), name, 0) == 0) {
+			say(LOG_DEBUG, "removed the old screenshot %s/%s", dir, name);
+		}
+	}
+	closedir(d);
+}
+
 static FILE *create(char **path) {
-	char *dir = directory();
+	bool temporary;
+	char *dir = directory(&temporary);
+	if (dir && temporary) {
+		forget_old(dir);
+	}
 	if (!dir || asprintf(path, "%s/screenshot-XXXXXX.png", dir) < 0) {
 		free(dir);
 		return NULL;
@@ -291,7 +320,7 @@ static const struct capture_events part_events = {
 };
 
 static int expired(sd_event_source *source, uint64_t usec, void *data) {
-	say(LOG_WARNING, "the compositor delivered no screenshot in time");
+	say(LOG_WARNING, "the compositor delivered no screenshot within %llu seconds", (unsigned long long)(timeout_usec / 1000000));
 	finish(data, FAILED, NULL);
 	return 0;
 }
@@ -333,6 +362,12 @@ static void picked(void *data, struct target *target) {
 	request_unexport(&shot->request);
 	if (!target) {
 		finish(shot, CANCELLED, NULL);
+	} else if (!target_exists(target)) {
+		say(LOG_WARNING, "the picked source does not exist");
+		finish(shot, FAILED, NULL);
+	} else if (target->kind == WORKSPACE && !workspace_shown(target->id)) {
+		say(LOG_WARNING, "workspace %s is hidden, and hidden workspaces have no image to capture", target->id);
+		finish(shot, FAILED, NULL);
 	} else if (target->kind == REGION) {
 		shoot_outputs(shot, target->region);
 	} else {
@@ -363,7 +398,7 @@ static int screenshot(sd_bus_message *message, void *data, sd_bus_error *error) 
 	shot->call = sd_bus_message_ref(message);
 	if (!interactive) {
 		shoot_outputs(shot, (struct rect){ 0 });
-	} else if (!(shot->pick = pick_start(KIND_OUTPUT | KIND_TOPLEVEL | KIND_WORKSPACE | KIND_REGION, picked, shot))) {
+	} else if (!(shot->pick = pick_start(KIND_OUTPUT | KIND_TOPLEVEL | KIND_WORKSPACE | KIND_REGION, false, picked, shot))) {
 		finish(shot, FAILED, NULL);
 	} else {
 		request_export(&shot->request, handle, abandon, shot);

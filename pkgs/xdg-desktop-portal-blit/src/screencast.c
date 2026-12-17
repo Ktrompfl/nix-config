@@ -12,6 +12,7 @@ struct session {
 	struct wl_list link;
 	char *path;
 	sd_bus_slot *slot;
+	sd_bus_track *frontend;
 	uint32_t types, cursor_mode, persist_mode;
 	struct target target, restore;
 	char *restore_app_id;
@@ -76,6 +77,7 @@ static void session_free(struct session *session) {
 		stream_free(session->stream);
 	}
 	sd_bus_slot_unref(session->slot);
+	sd_bus_track_unref(session->frontend);
 	wl_list_remove(&session->link);
 	target_clear(&session->target);
 	target_clear(&session->restore);
@@ -95,6 +97,13 @@ static const sd_bus_vtable session_vtable[] = {
 	SD_BUS_VTABLE_END,
 };
 
+static int frontend_gone(sd_bus_track *track, void *data) {
+	struct session *session = data;
+	say(LOG_INFO, "the portal frontend disconnected, closing its session %s", session->path);
+	session_free(session);
+	return 0;
+}
+
 static int create_session(sd_bus_message *message, void *data, sd_bus_error *error) {
 	const char *handle, *path;
 	int r = sd_bus_message_read(message, "oo", &handle, &path);
@@ -106,13 +115,18 @@ static int create_session(sd_bus_message *message, void *data, sd_bus_error *err
 		free(session);
 		return -ENOMEM;
 	}
+	wl_list_insert(&sessions, &session->link);
 	r = sd_bus_add_object_vtable(portal.bus, &session->slot, path, "org.freedesktop.impl.portal.Session", session_vtable, session);
+	if (r >= 0) {
+		r = sd_bus_track_new(portal.bus, &session->frontend, frontend_gone, session);
+	}
+	if (r >= 0) {
+		r = sd_bus_track_add_sender(session->frontend, message);
+	}
 	if (r < 0) {
-		free(session->path);
-		free(session);
+		session_free(session);
 		return r;
 	}
-	wl_list_insert(&sessions, &session->link);
 	return sd_bus_reply_method_return(message, "ua{sv}", SUCCESS, 0);
 }
 
@@ -250,6 +264,11 @@ static int select_sources(sd_bus_message *message, void *data, sd_bus_error *err
 		return sd_bus_error_set(error, SD_BUS_ERROR_INVALID_ARGS, "the session cannot select sources");
 	}
 	session->types = MONITOR;
+	session->cursor_mode = 0;
+	session->persist_mode = 0;
+	target_clear(&session->restore);
+	free(session->restore_app_id);
+	session->restore_app_id = NULL;
 	if ((r = read_options(message, select_option, session)) < 0) {
 		return r;
 	}
@@ -258,7 +277,7 @@ static int select_sources(sd_bus_message *message, void *data, sd_bus_error *err
 		target_move(&session->target, &session->restore);
 		return sd_bus_reply_method_return(message, "ua{sv}", SUCCESS, 0);
 	}
-	if (!(session->pick = pick_start(kinds_of(session->types), picked, session))) {
+	if (!(session->pick = pick_start(kinds_of(session->types), true, picked, session))) {
 		return sd_bus_reply_method_return(message, "ua{sv}", FAILED, 0);
 	}
 	session->call = sd_bus_message_ref(message);

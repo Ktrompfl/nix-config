@@ -40,12 +40,21 @@
       cpu_power = true;
       gpu_stats = true;
       gpu_temp = true;
-      gpu_mhz = true;
+      gpu_core_clock = true;
       gpu_power = true;
       ram = true;
       vram = true;
       hud_compact = true;
       gamemode = true;
+
+      # loaded into every game, hidden until toggled
+      no_display = true;
+      toggle_hud = "Control_L+Alt_L+m";
+
+      # just below the VG270U P's 144 Hz to stay in its VRR range; a lower
+      # in-game cap still wins
+      fps_limit = 140;
+      fps_limit_method = "late";
     };
   };
 }

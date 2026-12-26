@@ -20,19 +20,7 @@ pkgs.mkShell {
     mold
     shaderc
     pkg-config
-
-    meson
-    ninja
     wayland
-    wayland-scanner
-    wayland-protocols
-    pipewire
-    wireplumber
-    systemdMinimal
-    systemdLibs
-    dbus
-    zlib
-    jq
 
     grim
     foot

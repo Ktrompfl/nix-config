@@ -1,53 +1,36 @@
 # xdg-desktop-portal-blit
 
-An xdg-desktop-portal backend for `ScreenCast` and `Screenshot` on top of
-`ext-image-copy-capture-v1`, with an optional workspace source protocol
-(`protocol/blit-workspace-capture-v1.xml`).
+A small [xdg-desktop-portal](https://flatpak.github.io/xdg-desktop-portal/)
+backend for screen casts and screenshots on Wayland compositors with
+`ext-image-copy-capture-v1`, such as sway.
 
-## Configuration
+- Screen casts of outputs and windows over PipeWire, zero-copy with dmabuf,
+  with damage and cursor metadata
+- Screenshots of the desktop, a window or a region
+- Any program can pick the source: fuzzel, slurp, a script, …
 
-`xdg-desktop-portal-blit/config` is read from `$XDG_CONFIG_HOME`, then from each
-entry of `$XDG_CONFIG_DIRS`. Each key is looked up in the section named after
-an entry of `$XDG_CURRENT_DESKTOP`, then in `[default]`:
+Workspaces can be shared too, with compositors that implement
+[blit-workspace-capture-v1](protocol/blit-workspace-capture-v1.xml).
 
-```ini
-[default]
-log=info
-max-fps=1000
-screenshots=~/Pictures/Screenshots
+## Building
 
-[getaway]
-chooser=getaway --pick
-
-[sway]
-chooser=slurp -f 'region:%x,%y,%w,%h'
+```sh
+meson setup build
+meson install -C build
 ```
 
-| key           | meaning                                                                 |
-|---------------|-------------------------------------------------------------------------|
-| `chooser`     | shell command that picks a source; without it, interactive requests fail |
-| `log`         | `error`, `warning`, `info` (default) or `debug`, on standard error       |
-| `max-fps`     | highest frame rate offered to consumers, 1 to 1000                       |
-| `screenshots` | absolute or `~/` directory; by default `$XDG_RUNTIME_DIR/xdg-desktop-portal-blit`, where screenshots older than five minutes are removed |
+It needs wayland, PipeWire, libsystemd, gbm, libdrm and zlib, plus scdoc for
+the man page. `meson test -C build` runs the tests against headless sway.
 
-## Chooser protocol
+## Usage
 
-The chooser gets one candidate per line on standard input,
-`<target><TAB><label>`, and `BLIT_TYPES` lists the kinds it may
-answer with (`output toplevel workspace region`). It prints one target and
-exits with status 0; anything after a tab is ignored, so dmenu-like tools can
-echo a candidate line. Targets:
+Choose blit in `portals.conf`:
 
-- `output:<name>`, `toplevel:<foreign toplevel identifier>`, `workspace:<ext-workspace id>`
-- `region:<x>,<y>,<w>,<h>` or slurp's `<x>,<y> <w>x<h>`, in logical compositor coordinates
-- `Monitor: <name>` and `Window: <identifier>` as written by xdg-desktop-portal-wlr choosers
+```ini
+[preferred]
+org.freedesktop.impl.portal.ScreenCast=blit
+org.freedesktop.impl.portal.Screenshot=blit
+```
 
-Screenshots accept every kind, but only shown workspaces, since a hidden one
-has no image. Screen casts accept a region only when it covers exactly one
-output.
-
-## Tests
-
-`tests/e2e.sh` runs the portal under AddressSanitizer against a headless
-getaway, a private session bus and PipeWire, from the `pkgs/` devshell
-(`nix develop .#rust`). `E2E_DIR=<dir>` keeps its logs.
+Then set a chooser in `~/.config/xdg-desktop-portal-blit/config`, as described
+in `xdg-desktop-portal-blit(5)`.

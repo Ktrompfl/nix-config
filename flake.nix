@@ -163,6 +163,16 @@
 
               # all rust projects under pkgs/, loaded by pkgs/.envrc
               rust = import ./pkgs/shell.nix { inherit inputs pkgs; };
+
+              blit = pkgs.mkShell {
+                inputsFrom = [ pkgs.xdg-desktop-portal-blit ];
+                packages = with pkgs; [
+                  sway-unwrapped
+                  pipewire
+                  dbus
+                  systemdMinimal
+                ];
+              };
             };
           };
 

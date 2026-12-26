@@ -149,7 +149,6 @@ extern struct portal {
 extern const struct format formats[];
 extern const size_t format_count;
 
-int wayland_init(void);
 const struct format *format_drm(uint32_t drm);
 const struct format *format_spa(uint32_t spa);
 const struct format *format_shm(const struct constraints *constraints, bool alpha);
@@ -159,6 +158,15 @@ bool rect_empty(struct rect rect);
 bool rect_overlaps(struct rect a, struct rect b);
 void damage_add(struct damage *damage, struct rect rect);
 void damage_merge(struct damage *damage, const struct damage *other);
+bool gbm_open(dev_t device);
+bool modifier_usable(uint32_t format, uint64_t modifier);
+bool modifier_pick(uint32_t format, uint32_t width, uint32_t height, const uint64_t *modifiers, size_t count, uint64_t *picked);
+uint32_t modifier_planes(uint32_t format, uint64_t modifier);
+struct buffer *buffer_shm(uint32_t format, uint32_t width, uint32_t height);
+struct buffer *buffer_dmabuf(uint32_t format, uint32_t width, uint32_t height, uint64_t modifier);
+void buffer_free(struct buffer *buffer);
+
+int wayland_init(void);
 unsigned kinds_available(void);
 const char *toplevel_app_id(const char *id);
 const char *toplevel_with_app_id(const char *app_id);
@@ -167,13 +175,6 @@ void candidates_write(FILE *file, unsigned kinds, bool hidden);
 bool workspace_shown(const char *id);
 struct ext_image_capture_source_v1 *source_create(const struct target *target);
 bool target_exists(const struct target *target);
-bool gbm_open(dev_t device);
-bool modifier_usable(uint32_t format, uint64_t modifier);
-bool modifier_pick(uint32_t format, uint32_t width, uint32_t height, const uint64_t *modifiers, size_t count, uint64_t *picked);
-uint32_t modifier_planes(uint32_t format, uint64_t modifier);
-struct buffer *buffer_shm(uint32_t format, uint32_t width, uint32_t height);
-struct buffer *buffer_dmabuf(uint32_t format, uint32_t width, uint32_t height, uint64_t modifier);
-void buffer_free(struct buffer *buffer);
 
 struct capture *capture_new(const struct target *target, bool cursors, const struct capture_events *events, void *data);
 struct capture *capture_wrap(struct ext_image_copy_capture_session_v1 *session, const struct capture_events *events, void *data);

@@ -116,54 +116,28 @@ static int create_session(sd_bus_message *message, void *data, sd_bus_error *err
 		return -ENOMEM;
 	}
 	wl_list_insert(&sessions, &session->link);
-	r = sd_bus_add_object_vtable(portal.bus, &session->slot, path, "org.freedesktop.impl.portal.Session", session_vtable, session);
-	if (r >= 0) {
-		r = sd_bus_track_new(portal.bus, &session->frontend, frontend_gone, session);
-	}
-	if (r >= 0) {
-		r = sd_bus_track_add_sender(session->frontend, message);
-	}
-	if (r < 0) {
+	if ((r = sd_bus_add_object_vtable(portal.bus, &session->slot, path, "org.freedesktop.impl.portal.Session", session_vtable, session)) < 0
+			|| (r = sd_bus_track_new(portal.bus, &session->frontend, frontend_gone, session)) < 0
+			|| (r = sd_bus_track_add_sender(session->frontend, message)) < 0) {
 		session_free(session);
 		return r;
 	}
 	return sd_bus_reply_method_return(message, "ua{sv}", SUCCESS, 0);
 }
 
-static int read_restore_fields(sd_bus_message *message, uint32_t version, struct session *session) {
-	const char *key, *value;
-	if (version == 1) {
-		int r = sd_bus_message_read(message, "v", "s", &value);
-		if (r >= 0) {
-			target_parse(value, &session->restore);
-		}
-		return r;
+static int restore_field(sd_bus_message *message, const char *key, void *data) {
+	struct session *session = data;
+	bool target = !strcmp(key, "target");
+	const char *value;
+	if (!target && strcmp(key, "app_id")) {
+		return 0;
 	}
-	int r = sd_bus_message_enter_container(message, 'v', "a{sv}");
-	if (r >= 0) {
-		r = sd_bus_message_enter_container(message, 'a', "{sv}");
-	}
-	while (r >= 0 && (r = sd_bus_message_enter_container(message, 'e', "sv")) > 0) {
-		r = sd_bus_message_read(message, "s", &key);
-		bool known = r >= 0 && (!strcmp(key, "target") || !strcmp(key, "app_id"));
-		if (r >= 0) {
-			r = known ? sd_bus_message_read(message, "v", "s", &value) : sd_bus_message_skip(message, "v");
-		}
-		if (r >= 0 && known && !strcmp(key, "target")) {
-			target_parse(value, &session->restore);
-		} else if (r >= 0 && known) {
-			free(session->restore_app_id);
-			session->restore_app_id = strdup(value);
-		}
-		if (r >= 0) {
-			r = sd_bus_message_exit_container(message);
-		}
-	}
-	if (r >= 0) {
-		r = sd_bus_message_exit_container(message);
-	}
-	if (r >= 0) {
-		r = sd_bus_message_exit_container(message);
+	int r = sd_bus_message_read(message, "v", "s", &value);
+	if (r >= 0 && target) {
+		target_parse(value, &session->restore);
+	} else if (r >= 0 && *value) {
+		free(session->restore_app_id);
+		session->restore_app_id = strdup(value);
 	}
 	return r < 0 ? r : 1;
 }
@@ -171,21 +145,16 @@ static int read_restore_fields(sd_bus_message *message, uint32_t version, struct
 static int read_restore(sd_bus_message *message, struct session *session) {
 	const char *vendor;
 	uint32_t version;
-	if (sd_bus_message_enter_container(message, 'v', "(suv)") <= 0) {
-		return 0;
+	int r = sd_bus_message_enter_container(message, 'v', "(suv)");
+	if (r < 0 || (r = sd_bus_message_enter_container(message, 'r', "suv")) < 0 || (r = sd_bus_message_read(message, "su", &vendor, &version)) < 0) {
+		return r;
 	}
-	int r = sd_bus_message_enter_container(message, 'r', "suv");
-	if (r >= 0) {
-		r = sd_bus_message_read(message, "su", &vendor, &version);
-	}
-	bool ours = r >= 0 && !strcmp(vendor, "blit") && version >= 1 && version <= RESTORE_VERSION;
-	if (r >= 0) {
-		r = ours ? read_restore_fields(message, version, session) : sd_bus_message_skip(message, "v");
-	}
-	if (r >= 0) {
+	if (strcmp(vendor, "blit") || version != RESTORE_VERSION) {
+		r = sd_bus_message_skip(message, "v");
+	} else if ((r = sd_bus_message_enter_container(message, 'v', "a{sv}")) >= 0 && (r = read_options(message, restore_field, session)) >= 0) {
 		r = sd_bus_message_exit_container(message);
 	}
-	if (r >= 0) {
+	if (r >= 0 && (r = sd_bus_message_exit_container(message)) >= 0) {
 		r = sd_bus_message_exit_container(message);
 	}
 	return r < 0 ? r : 1;
@@ -285,43 +254,24 @@ static int select_sources(sd_bus_message *message, void *data, sd_bus_error *err
 	return 1;
 }
 
-static uint32_t source_type(const struct target *target) {
-	return target->kind == TOPLEVEL ? WINDOW : MONITOR;
-}
-
 static void started(void *data, uint32_t node) {
 	struct session *session = data;
-	sd_bus_message *reply = NULL;
-	char *token = target_string(&session->target);
-	int r = token ? sd_bus_message_new_method_return(session->call, &reply) : -ENOMEM;
+	const struct target *target = &session->target;
+	char *token = target_string(target);
+	const char *app_id = target->kind == TOPLEVEL ? toplevel_app_id(target->id) : NULL;
+	uint32_t type = target->kind == TOPLEVEL ? WINDOW : MONITOR;
+	int r = !token ? -ENOMEM
+		: session->persist_mode
+		? sd_bus_reply_method_return(session->call, "ua{sv}", SUCCESS, 3,
+			"streams", "a(ua{sv})", 1, node, 1, "source_type", "u", type,
+			"persist_mode", "u", session->persist_mode,
+			"restore_data", "(suv)", "blit", RESTORE_VERSION, "a{sv}", 2, "target", "s", token, "app_id", "s", app_id ? app_id : "")
+		: sd_bus_reply_method_return(session->call, "ua{sv}", SUCCESS, 1,
+			"streams", "a(ua{sv})", 1, node, 1, "source_type", "u", type);
 	if (r >= 0) {
-		r = sd_bus_message_append(reply, "u", SUCCESS);
-	}
-	if (r >= 0) {
-		r = sd_bus_message_open_container(reply, 'a', "{sv}");
-	}
-	if (r >= 0) {
-		r = sd_bus_message_append(reply, "{sv}", "streams", "a(ua{sv})", 1, node, 1, "source_type", "u", source_type(&session->target));
-	}
-	if (r >= 0) {
-		r = sd_bus_message_append(reply, "{sv}", "persist_mode", "u", session->persist_mode);
-	}
-	if (r >= 0 && session->persist_mode) {
-		const char *app_id = session->target.kind == TOPLEVEL ? toplevel_app_id(session->target.id) : NULL;
-		r = app_id
-			? sd_bus_message_append(reply, "{sv}", "restore_data", "(suv)", "blit", RESTORE_VERSION,
-				"a{sv}", 2, "target", "s", token, "app_id", "s", app_id)
-			: sd_bus_message_append(reply, "{sv}", "restore_data", "(suv)", "blit", RESTORE_VERSION,
-				"a{sv}", 1, "target", "s", token);
-	}
-	if (r >= 0) {
-		r = sd_bus_message_close_container(reply);
-	}
-	if (r >= 0 && sd_bus_send(NULL, reply, NULL) >= 0) {
 		say(LOG_INFO, "sharing %s as node %u", token, node);
 		session->call = sd_bus_message_unref(session->call);
 	}
-	sd_bus_message_unref(reply);
 	free(token);
 	answer(session, FAILED);
 }

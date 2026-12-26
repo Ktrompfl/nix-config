@@ -4,14 +4,19 @@
   meson,
   ninja,
   pkg-config,
+  scdoc,
   wayland-scanner,
   wayland,
   wayland-protocols,
+  wlr-protocols,
   pipewire,
   systemdLibs,
   libgbm,
   libdrm,
   zlib,
+  sway-unwrapped,
+  dbus,
+  systemdMinimal,
 }:
 stdenv.mkDerivation {
   pname = "xdg-desktop-portal-blit";
@@ -20,9 +25,11 @@ stdenv.mkDerivation {
     root = ./.;
     fileset = lib.fileset.unions [
       ./meson.build
+      ./xdg-desktop-portal-blit.5.scd
       ./data
       ./protocol
       ./src
+      ./tests
     ];
   };
   strictDeps = true;
@@ -31,19 +38,30 @@ stdenv.mkDerivation {
     meson
     ninja
     pkg-config
+    scdoc
     wayland-scanner
   ];
   buildInputs = [
     wayland
     wayland-protocols
+    wlr-protocols
     pipewire
     systemdLibs
     libgbm
     libdrm
     zlib
   ];
+  postPatch = "patchShebangs tests/run.sh";
+  doCheck = true;
+  nativeCheckInputs = [
+    sway-unwrapped
+    pipewire
+    dbus
+    systemdMinimal
+  ];
   meta = {
-    description = "An xdg-desktop-portal backend for screen sharing and screenshots on ext-image-copy-capture";
+    description = "xdg-desktop-portal backend for screen casts and screenshots on ext-image-copy-capture";
+    license = lib.licenses.mit;
     platforms = lib.platforms.linux;
   };
 }

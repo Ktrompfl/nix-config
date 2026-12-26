@@ -25,7 +25,6 @@ in
         // {
           "org.freedesktop.impl.portal.RemoteDesktop" = [ "jay" ];
           "org.freedesktop.impl.portal.Inhibit" = [ "none" ];
-          "org.freedesktop.impl.portal.FileChooser" = [ "gtk4" ];
         }
       );
     };

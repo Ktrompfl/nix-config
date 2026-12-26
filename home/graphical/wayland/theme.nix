@@ -16,8 +16,5 @@ let
   );
 in
 {
-  xdg.config.files = {
-    "jay/theme.toml".text = theme;
-    "getaway/theme.toml".text = theme;
-  };
+  xdg.config.files."getaway/theme.toml".text = theme;
 }

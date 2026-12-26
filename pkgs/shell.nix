@@ -5,13 +5,6 @@ let
   rustBin = inputs.rust-overlay.lib.mkRustBin { } pkgs;
 in
 pkgs.mkShell {
-  # the same jay source and lockfile the package build uses
-  shellHook = ''
-    lib=$(git rev-parse --show-toplevel)/pkgs/jay-config-lib
-    ln -sfn ${pkgs.jay.src} "$lib/jay"
-    install -m 0644 ${pkgs.jay.src}/Cargo.lock "$lib/Cargo.lock"
-  '';
-
   packages = [
     (rustBin.stable.latest.default.override {
       extensions = [

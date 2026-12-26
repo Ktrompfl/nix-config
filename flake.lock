@@ -205,29 +205,6 @@
         "type": "github"
       }
     },
-    "jay-screenshot": {
-      "inputs": {
-        "jay": [
-          "jay"
-        ],
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1789817779,
-        "narHash": "sha256-jCrTeRkfNSddI+UctVr4K5GbkMoAC9a6GjggvbCrc4I=",
-        "owner": "Ktrompfl",
-        "repo": "jay-screenshot",
-        "rev": "b20fb23d3ac9e5a4ef4ffebe4092196fa51179f2",
-        "type": "github"
-      },
-      "original": {
-        "owner": "Ktrompfl",
-        "repo": "jay-screenshot",
-        "type": "github"
-      }
-    },
     "kbvm": {
       "flake": false,
       "locked": {
@@ -407,7 +384,6 @@
         "hjem": "hjem",
         "jail": "jail",
         "jay": "jay",
-        "jay-screenshot": "jay-screenshot",
         "kbvm": "kbvm",
         "llm-agents": "llm-agents",
         "nix-mineral": "nix-mineral",

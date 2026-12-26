@@ -14,13 +14,6 @@ let
     # remove once https://github.com/NixOS/nixpkgs/issues/568692 is fixed.
     inherit (inputs.nixpkgs-zotero.legacyPackages.${final.stdenv.hostPlatform.system}) zotero;
 
-    # wl-mirror allocates its capture buffer in the first dmabuf format the
-    # compositor offers; jay offers formats in random order, including some
-    # (e.g. RGB888, RGBA4444) that gbm cannot allocate on amdgpu.
-    wl-mirror = prev.wl-mirror.overrideAttrs (oldAttrs: {
-      patches = (oldAttrs.patches or [ ]) ++ [ ./wl-mirror-prefer-rgb8888.patch ];
-    });
-
     # fuzzel truncates the scaled border width, so a 1px border vanishes on
     # outputs with a fractional scale below 1.
     fuzzel = prev.fuzzel.overrideAttrs (oldAttrs: {
@@ -58,7 +51,6 @@ composeManyExtensions [
   lix
 
   inputs.jay.overlays.default
-  inputs.jay-screenshot.overlays.default
   inputs.nix-vscode-extensions.overlays.default
   inputs.nur.overlays.default
 ]

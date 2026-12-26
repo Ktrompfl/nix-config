@@ -31,6 +31,7 @@
       "amd_prefcore=enable"
       # scan out from vram only: scanout buffers in system memory (scatter/gather display) garble the internal and external outputs once vram fills up
       "amdgpu.sg_display=0"
+      "rtc_cmos.use_acpi_alarm=1"
     ];
 
     # sends SIGRTMIN+4 (poweroff) to pid 1 on the firmware's power button
@@ -58,12 +59,6 @@
     # applications
     piper.enable = true;
     via.enable = true;
-
-    # wayland session
-    jay = {
-      enable = true;
-      extraPackages = [ ];
-    };
   };
 
   services = {

@@ -49,14 +49,6 @@
       };
     };
 
-    jay-screenshot = {
-      url = "github:Ktrompfl/jay-screenshot";
-      inputs = {
-        jay.follows = "jay";
-        nixpkgs.follows = "nixpkgs";
-      };
-    };
-
     kbvm = {
       url = "github:mahkoh/kbvm";
       flake = false;

@@ -16,6 +16,7 @@
       generator = (pkgs.formats.json { }).generate "vesktop-settings.json";
       value = {
         hardwareAcceleration = true;
+        hardwareVideoEncoding = true;
         nativeTitleBar = true;
         tray = false;
         minimizeToTray = false;

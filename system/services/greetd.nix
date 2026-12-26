@@ -14,15 +14,10 @@ in
     settings = {
       terminal.vt = 1;
 
-      #       initial_session = {
-      #         command = "/run/wrappers/bin/jay run";
-      #         user = "jacobsen";
-      #       };
-      #
-      #       default_session = {
-      #         command = ''${pkgs.greetd}/bin/agreety --cmd "/run/wrappers/bin/jay run"'';
-      #         user = "greeter";
-      #       };
+      initial_session = {
+        command = "getaway";
+        user = "jacobsen";
+      };
 
       default_session = {
         command = lib.concatStringsSep " " [

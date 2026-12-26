@@ -192,11 +192,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796386544,
-        "narHash": "sha256-UqPZhTCSgOqSc4BF9Bd+fDGZtJL5bw4lON+l6nlkVOI=",
+        "lastModified": 1798303637,
+        "narHash": "sha256-SW2uTFcXMFO/rQ2TIBe4fiR3Ji/kmyzxNIwQ7OjveMI=",
         "owner": "mahkoh",
         "repo": "jay",
-        "rev": "26cca1079b73e7a626d2428d83624eef6a00bb6d",
+        "rev": "de2512d740946d69e7d34718ef1b678d19b5c497",
         "type": "github"
       },
       "original": {

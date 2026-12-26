@@ -70,7 +70,7 @@ in
         (lib.getExe pkgs.swayidle)
         "timeout 600 '${screens} off'"
         "resume '${screens} on'"
-        "timeout 615 'systemctl suspend-then-hibernate'"
+        "timeout 615 'systemctl sleep'"
       ];
       slice = "session";
     };

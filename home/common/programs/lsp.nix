@@ -272,7 +272,6 @@ in
 
   claude = mapAttrs (_: renderClaude) {
     inherit
-      bash-language-server
       clangd
       fish-lsp
       json-language-server
@@ -290,5 +289,13 @@ in
       vscode-html-language-server
       yaml-language-server
       ;
+
+    bash-language-server = bash-language-server // {
+      command = toString (
+        pkgs.writeShellScript "bash-language-server" ''
+          BACKGROUND_ANALYSIS_MAX_FILES=0 exec ${bash-language-server.command} "$@"
+        ''
+      );
+    };
   };
 }

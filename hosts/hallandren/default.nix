@@ -62,6 +62,7 @@
   services.logind.settings.Login = {
     HandlePowerKey = "hibernate";
     HandlePowerKeyLongPress = "poweroff";
+    SleepOperation = "suspend-then-hibernate";
   };
 
   systemd.sleep.settings.Sleep = {

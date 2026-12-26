@@ -1,7 +1,7 @@
 {
   # Without user slices oomd only watches the system, which is the half that is
-  # never under pressure here. With them it kills out of app-graphical.slice
-  # first, leaving the compositor and its daemons alone.
+  # never under pressure here. With them it kills out of app.slice first,
+  # leaving the compositor and its daemons alone.
   systemd.oomd = {
     enable = true;
     enableUserSlices = true;
@@ -9,7 +9,9 @@
 
   systemd.user.slices = {
     # A browser leak should throttle rather than push the session into swap.
-    app-graphical.sliceConfig = {
+    # On app.slice rather than app-graphical.slice: Chromium and Electron apps
+    # move themselves into their own scopes directly below app.slice.
+    app.sliceConfig = {
       MemoryHigh = "70%";
       ManagedOOMMemoryPressure = "kill";
       ManagedOOMMemoryPressureLimit = "50%";

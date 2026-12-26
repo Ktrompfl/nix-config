@@ -32,7 +32,7 @@ let
 
       case $index in
         0) swaylock --daemonize ;;
-        1) systemctl suspend-then-hibernate ;;
+        1) systemctl sleep ;;
         2)
           if [ "$idle" = "Inhibit idle" ]; then
             systemctl --user stop idle.service

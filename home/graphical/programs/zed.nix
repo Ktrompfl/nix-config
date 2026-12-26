@@ -67,48 +67,62 @@ let
       };
     };
 
-    languages = {
-      Lua = {
-        formatter = {
-          external = {
-            command = lib.getExe pkgs.stylua;
-            arguments = [
-              "--search-parent-directories"
-              "--stdin-filepath"
-              "{buffer_path}"
-              "-"
-            ];
+    language_servers = [
+      "!harper-ls"
+      "..."
+    ];
+
+    languages =
+      lib.genAttrs [ "Git Commit" "LaTeX" "Markdown" "Plain Text" "Typst" ] (_: {
+        language_servers = [
+          "harper-ls"
+          "..."
+        ];
+      })
+      // {
+        Lua = {
+          formatter = {
+            external = {
+              command = lib.getExe pkgs.stylua;
+              arguments = [
+                "--search-parent-directories"
+                "--stdin-filepath"
+                "{buffer_path}"
+                "-"
+              ];
+            };
           };
         };
-      };
-      Nix = {
-        formatter.external = {
-          command = lib.getExe pkgs.nixfmt;
+        Nix = {
+          formatter.external = {
+            command = lib.getExe pkgs.nixfmt;
+          };
+          language_servers = [
+            "!nil"
+            "!harper-ls"
+            "nixd"
+            "..."
+          ];
+          tab_size = 2;
         };
-        language_servers = [
-          "!nil"
-          "nixd"
-          "..."
-        ];
-        tab_size = 2;
-      };
-      Python = {
-        code_actions_on_format = {
-          "source.organizeImports.ruff" = true;
+        Python = {
+          code_actions_on_format = {
+            "source.organizeImports.ruff" = true;
+          };
+          formatter = {
+            language_server.name = "ruff";
+          };
+          language_servers = [
+            "ruff"
+            "ty"
+            "!harper-ls"
+            "!basedpyright"
+            "!pylsp"
+            "!pyright"
+            "..."
+          ];
         };
-        formatter = {
-          language_server.name = "ruff";
-        };
-        language_servers = [
-          "ruff"
-          "ty"
-          "!basedpyright"
-          "!pylsp"
-          "!pyright"
-          "..."
-        ];
       };
-    };
 
     load_direnv = "shell_hook";
     lsp = (import ../../common/programs/lsp.nix { inherit config lib pkgs; }).zed;

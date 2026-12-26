@@ -32,6 +32,10 @@
       # scan out from vram only: scanout buffers in system memory (scatter/gather display) garble the internal and external outputs once vram fills up
       "amdgpu.sg_display=0"
       "rtc_cmos.use_acpi_alarm=1"
+      "zswap.enabled=1"
+      "zswap.compressor=zstd"
+      "zswap.max_pool_percent=20"
+      "zswap.shrinker_enabled=1"
     ];
 
     # sends SIGRTMIN+4 (poweroff) to pid 1 on the firmware's power button
@@ -69,6 +73,8 @@
     tlp = {
       enable = true;
       settings = {
+        START_CHARGE_THRESH_BAT0 = 0;
+        STOP_CHARGE_THRESH_BAT0 = 1;
         USB_AUTOSUSPEND = 1;
         USB_DENYLIST = lib.concatStringsSep " " [
           "046d:c539" # Logitech, Inc. Lightspeed Receiver
@@ -102,11 +108,17 @@
   };
 
   services.logind.settings.Login = {
-    HandleLidSwitch = "suspend-then-hibernate";
+    # TODO: lid switch and SleepOperation back to suspend-then-hibernate once the RTC alarm wakes the system
+    # from s2idle. Until then the alarm expires unseen and systemd only notices on the next wake, so opening the
+    # lid hibernates the system (or suspends it again on AC). Try a BIOS update (G5CN20WW v1.08 as of 2026-12)
+    # and debug with `rtcwake -m freeze -s 90`, /sys/power/pm_debug_messages and amd_pmc's debugfs (needs
+    # debugfs=on).
+    HandleLidSwitch = "suspend";
     HandleLidSwitchDocked = "lock";
-    HandleLidSwitchExternalPower = "suspend-then-hibernate";
+    HandleLidSwitchExternalPower = "suspend";
     HandlePowerKey = "ignore";
     HandlePowerKeyLongPress = "poweroff";
+    SleepOperation = "suspend";
   };
 
   systemd.sleep.settings.Sleep = {

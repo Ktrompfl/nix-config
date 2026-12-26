@@ -5,9 +5,6 @@
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     systems.url = "github:nix-systems/default-linux";
 
-    # last nixpkgs where zotero builds, see ./overlays
-    nixpkgs-zotero.url = "github:nixos/nixpkgs/6774f7bc253789b113a4f39285dc0fa100abeacc";
-
     crane.url = "github:ipetkov/crane";
 
     disko = {
@@ -143,7 +140,11 @@
           {
             _module.args.pkgs = import nixpkgs {
               inherit system;
-              config.allowUnfree = true;
+              config = {
+                allowUnfree = true;
+                # zotero needs eol firefox esr 140 until zotero 11, see nixpkgs#572466
+                permittedInsecurePackages = [ "firefox-esr-140-bin-unwrapped-140.17.0esr" ];
+              };
               overlays = [ overlay ];
             };
 

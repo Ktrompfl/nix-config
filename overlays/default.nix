@@ -10,10 +10,6 @@ let
     };
 
   modifications = final: prev: {
-    # zotero no longer builds on firefox-esr-153, and firefox-esr-140 is gone;
-    # remove once https://github.com/NixOS/nixpkgs/issues/568692 is fixed.
-    inherit (inputs.nixpkgs-zotero.legacyPackages.${final.stdenv.hostPlatform.system}) zotero;
-
     # fuzzel truncates the scaled border width, so a 1px border vanishes on
     # outputs with a fractional scale below 1.
     fuzzel = prev.fuzzel.overrideAttrs (oldAttrs: {

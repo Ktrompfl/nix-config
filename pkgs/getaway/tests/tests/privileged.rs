@@ -594,6 +594,40 @@ fn toplevel_capture_copies_the_window() {
 }
 
 #[test]
+fn toplevel_capture_into_memory_follows_a_resized_window() {
+    let comp = Compositor::new();
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let list = c.bind("ext_foreign_toplevel_list_v1", 1);
+    let mut w = Window::new(&mut c, &g, 0xff00ff00);
+    let handle = ext_handles(&mut c, list, 1)[0];
+    let cap = Capture::new(&mut c);
+    let toplevels = c.bind("ext_foreign_toplevel_image_capture_source_manager_v1", 1);
+    let source = c.send(toplevels, "create_source", args![handle]);
+    let mark = c.mark();
+    let session = cap.session(&mut c, source, 0);
+    let size = buffer_size(&c, mark, session);
+    let target = Target::new(&mut c, &cap.shm, size);
+    let first = cap.frame(&mut c, session, &target, size);
+    assert_eq!(outcome(&mut c, first), Ok(()));
+    c.send(first.id, "destroy", args![]);
+    let mark = c.mark();
+    let _other = Window::new(&mut c, &g, 0xffff0000);
+    settle(&mut c, &g, &mut w, mark, 0xff0000ff);
+    assert_ne!(w.size, size);
+    let stale = cap.frame(&mut c, session, &target, size);
+    assert_eq!(outcome(&mut c, stale), Err(reason(&c, "buffer_constraints")));
+    c.send(stale.id, "destroy", args![]);
+    let resized = buffer_size(&c, mark, session);
+    assert_eq!(resized, w.size);
+    let target = Target::new(&mut c, &cap.shm, resized);
+    let frame = cap.frame(&mut c, session, &target, resized);
+    assert_eq!(outcome(&mut c, frame), Ok(()));
+    assert_eq!(target.pixel((0, 0)), 0x0000ff);
+    assert_eq!(target.pixel((resized.0 - 1, resized.1 - 1)), 0x0000ff);
+}
+
+#[test]
 fn toplevel_capture_session_stops_when_the_window_closes() {
     let comp = Compositor::with(Options::default());
     let mut c = comp.connect();

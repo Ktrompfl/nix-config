@@ -6,8 +6,9 @@ use crate::{
     render,
 };
 use backend::OutputId;
-use gfx::Op;
-use std::rc::Rc;
+use gfx::{Destination, Op, ReadbackId};
+use rustix::event::epoll::{self, EventData, EventFlags};
+use std::{os::fd::OwnedFd, rc::Rc};
 use wire::*;
 use wm::WindowId;
 
@@ -30,6 +31,7 @@ pub struct Session {
     damage: Vec<wm::Rect>,
     tracker: output::Damage,
     frame: Option<u32>,
+    readback: Option<(ReadbackId, (i32, i32))>,
 }
 
 pub struct Frame {
@@ -37,6 +39,13 @@ pub struct Frame {
     obj: Obj,
     buffer: Option<Rc<Buffer>>,
     captured: bool,
+    reading: Option<Reading>,
+}
+
+struct Reading {
+    id: ReadbackId,
+    damage: Vec<wm::Rect>,
+    fence: Option<(u64, OwnedFd)>,
 }
 
 impl ext_output_image_capture_source_manager_v1::Handler for State {
@@ -180,7 +189,7 @@ pub fn cursor_scale(st: &State, key: Key) -> Option<f64> {
 
 fn create_session(st: &mut State, cx: Cx, obj: Obj, source: Source, cursors: bool) {
     let (damage, tracker) = Default::default();
-    let session = Session { obj, source, cursors, size: (0, 0), damage, tracker, frame: None };
+    let session = Session { obj, source, cursors, size: (0, 0), damage, tracker, frame: None, readback: None };
     st.set((cx.client, obj.id), session);
     constrain(st, (cx.client, obj.id));
 }
@@ -251,7 +260,7 @@ impl ext_image_copy_capture_session_v1::Handler for State {
             let code = ext_image_copy_capture_session_v1::error::DUPLICATE_FRAME;
             return Err(cx.error(code, "a frame is already pending"));
         }
-        let frame_state = Frame { session: cx.obj.id, obj: frame, buffer: None, captured: false };
+        let frame_state = Frame { session: cx.obj.id, obj: frame, buffer: None, captured: false, reading: None };
         self.set((cx.client, frame.id), frame_state);
         Ok(())
     }
@@ -260,6 +269,9 @@ impl ext_image_copy_capture_session_v1::Handler for State {
 pub fn session_gone(st: &mut State, c: ClientId, session: Session) {
     if let Some(frame) = session.frame {
         fail_frame(st, (c, frame), ext_image_copy_capture_frame_v1::failure_reason::STOPPED);
+    }
+    if let Some((id, _)) = session.readback {
+        st.renderer.free_readback(id);
     }
 }
 
@@ -332,7 +344,7 @@ fn fits(st: &State, buffer: &Buffer, size: (i32, i32)) -> bool {
 
 fn pending(st: &State, session: Key) -> Option<(Key, Rc<Buffer>)> {
     let key = (session.0, st.get::<Session>(session)?.frame?);
-    let frame = st.get::<Frame>(key).filter(|f| f.captured)?;
+    let frame = st.get::<Frame>(key).filter(|f| f.captured && f.reading.is_none())?;
     Some((key, frame.buffer.clone()?))
 }
 
@@ -340,6 +352,7 @@ fn finish(st: &mut State, key: Key, result: Result<Vec<wm::Rect>, u32>) {
     let Some(frame) = st.get_mut::<Frame>(key) else { return };
     let obj = frame.obj;
     frame.buffer = None;
+    frame.reading = None;
     let (sec, nsec) = crate::monotonic();
     st.send(key.0, |out| match result {
         Ok(d) => {
@@ -364,10 +377,77 @@ fn deliver(st: &mut State, session: Key, ops: &[Op], size: (i32, i32)) {
         constrain(st, session);
         return finish(st, frame, Err(ext_image_copy_capture_frame_v1::failure_reason::BUFFER_CONSTRAINTS));
     }
+    if buffer.shm().is_some() {
+        return read_back(st, session, frame, ops, size);
+    }
     let drawn = render::draw_into(st, ops, size, &buffer);
     let damage = st.get_mut::<Session>(session).map_or_else(Default::default, |s| std::mem::take(&mut s.damage));
     let failed = ext_image_copy_capture_frame_v1::failure_reason::UNKNOWN;
     finish(st, frame, if drawn { Ok(damage) } else { Err(failed) });
+}
+
+fn readback_target(st: &mut State, session: Key, size: (i32, i32)) -> Option<ReadbackId> {
+    let current = st.get::<Session>(session)?.readback;
+    if let Some((id, at)) = current {
+        if at == size {
+            return Some(id);
+        }
+        st.renderer.free_readback(id);
+    }
+    let id = st.renderer.readback(size).inspect_err(|e| log::warn!("cannot capture into memory: {e}")).ok();
+    st.get_mut::<Session>(session)?.readback = id.map(|id| (id, size));
+    id
+}
+
+fn read_back(st: &mut State, session: Key, frame: Key, ops: &[Op], size: (i32, i32)) {
+    let failed = ext_image_copy_capture_frame_v1::failure_reason::UNKNOWN;
+    let Some(id) = readback_target(st, session, size) else { return finish(st, frame, Err(failed)) };
+    let target = gfx::Frame { size, transform: 0 };
+    let rendered = st.renderer.render(ops, target, Destination::Readback(id), None);
+    let Ok(fence) = rendered.inspect_err(|e| log::warn!("cannot capture into memory: {e}")) else {
+        return finish(st, frame, Err(failed));
+    };
+    let damage = st.get_mut::<Session>(session).map_or_else(Default::default, |s| std::mem::take(&mut s.damage));
+    let fence = fence.and_then(|fence| {
+        let token = st.next_id();
+        let flags = EventFlags::IN | EventFlags::ONESHOT;
+        epoll::add(&st.epoll, &fence, EventData::new_u64(token), flags)
+            .inspect_err(|e| log::warn!("cannot watch capture fence: {e}"))
+            .ok()
+            .map(|()| (token, fence))
+    });
+    let watched = fence.is_some();
+    if let Some(f) = st.get_mut::<Frame>(frame) {
+        f.reading = Some(Reading { id, damage, fence });
+    }
+    if !watched {
+        readbacks(st);
+    }
+}
+
+pub fn is_fence(st: &State, token: u64) -> bool {
+    st.states::<Frame>()
+        .any(|(_, _, f)| f.reading.as_ref().and_then(|r| r.fence.as_ref()).is_some_and(|f| f.0 == token))
+}
+
+pub fn readbacks(st: &mut State) {
+    st.renderer.poll();
+    let renderer = &st.renderer;
+    let done: Vec<Key> = st
+        .states::<Frame>()
+        .filter(|(_, _, f)| f.reading.as_ref().is_some_and(|r| renderer.read(r.id).is_some()))
+        .map(|(c, obj, _)| (c, obj.id))
+        .collect();
+    for key in done {
+        let Some(frame) = st.get_mut::<Frame>(key) else { continue };
+        let (Some(reading), Some(buffer)) = (frame.reading.take(), frame.buffer.clone()) else { continue };
+        let written = buffer
+            .shm()
+            .zip(st.renderer.read(reading.id))
+            .is_some_and(|(shm, pixels)| shm.write_from(pixels, buffer.size().0 as usize, 0, 0));
+        let failed = ext_image_copy_capture_frame_v1::failure_reason::UNKNOWN;
+        finish(st, key, if written { Ok(reading.damage) } else { Err(failed) });
+    }
 }
 
 fn due(st: &State, key: Key) -> bool {
@@ -388,17 +468,28 @@ pub fn pending_on(st: &State, output: OutputId) -> bool {
 }
 
 pub fn frames(st: &mut State, source: Source, ops: &render::Ops) {
+    track(st, source, ops);
+    deliver_due(st, source, ops);
+}
+
+pub fn track(st: &mut State, source: Source, ops: &render::Ops) {
     for key in sessions(st, |s| s.source == source) {
         let Some(s) = st.get_mut::<Session>(key) else { continue };
-        let (shown, contents) = ops.shown(s.cursors);
+        let (_, contents) = ops.shown(s.cursors);
         let mut tracker = std::mem::take(&mut s.tracker);
         let changed = tracker.update(contents, |i, version| render::partial(st, ops, i, version));
         let Some(s) = st.get_mut::<Session>(key) else { continue };
         s.tracker = tracker;
         s.damage.extend(changed);
         s.damage = output::disjoint(std::mem::take(&mut s.damage));
+    }
+}
+
+pub fn deliver_due(st: &mut State, source: Source, ops: &render::Ops) {
+    for key in sessions(st, |s| s.source == source) {
+        let Some(&Session { cursors, .. }) = st.get(key) else { continue };
         if due(st, key) {
-            deliver(st, key, shown, ops.size());
+            deliver(st, key, ops.shown(cursors).0, ops.size());
         }
     }
 }

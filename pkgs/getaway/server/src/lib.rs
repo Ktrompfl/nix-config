@@ -379,6 +379,7 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 f if commit::is_fence(st, f) => commit::signaled(st, f),
+                f if privileged::capture::is_fence(st, f) => privileged::capture::readbacks(st),
                 l if security::owns(st, l) => security::ready(st, l, flags),
                 c => client::ready(st, c, flags),
             }

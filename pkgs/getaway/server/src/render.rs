@@ -44,6 +44,7 @@ fn free_garbage(st: &mut State) {
 fn render_outputs(st: &mut State) {
     free_garbage(st);
     gpu_done(st);
+    capture::readbacks(st);
     capture::window_frames(st);
     capture::cursors(st);
     if std::mem::take(&mut st.render_dirty) {
@@ -145,11 +146,12 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item], floating: &Floati
     if let Some(o) = output::find_mut(st, id) {
         o.damage = damage;
     }
-    capture::frames(st, Source::Output(id), &ops);
-    if let Some(workspace) = capture::shown_workspace(st, id).filter(|&w| capture::watched(st, w))
-        && let Some(cropped) = workspace_ops(st, id, &ops)
-    {
-        capture::frames(st, workspace, &cropped);
+    let workspace = capture::shown_workspace(st, id)
+        .filter(|&w| capture::watched(st, w))
+        .and_then(|w| Some((w, workspace_ops(st, id, &ops)?)));
+    capture::track(st, Source::Output(id), &ops);
+    if let Some((w, cropped)) = &workspace {
+        capture::track(st, *w, cropped);
     }
     let unchanged = changed.is_empty() && !overlay_changed;
     let cursor_refresh = output::find(st, id).is_some_and(|o| o.cursor_refresh);
@@ -162,7 +164,7 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item], floating: &Floati
         true => vec!["cursor".into()],
         false => idle_reasons(st, id, floating),
     });
-    let ops = &composed.ops[..shown];
+    let drawn = &composed.ops[..shown];
     let cursor = framed_cursor.map(|(key, pixels, position)| Cursor {
         key: *key,
         pixels: &pixels.data,
@@ -177,10 +179,11 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item], floating: &Floati
     let o = st.outputs.iter_mut().find(|o| o.id == id).expect("rendered output exists");
     let (renderer, targets, damage) = (&mut st.renderer, &mut st.scanout_targets, &mut o.damage);
     let mut compose = |target: Target| match target {
-        Target::Memory(pixels) => renderer.render(ops, frame, Destination::Memory(pixels), None).map(|_| None),
+        Target::Memory(pixels) => renderer.render(drawn, frame, Destination::Memory(pixels), None).map(|_| None),
         Target::Dmabuf(serial, dmabuf) => {
             let target = self::target(renderer, targets, serial, dmabuf)?;
-            let fence = renderer.render(ops, frame, Destination::Texture(target), damage.region(serial).as_deref())?;
+            let fence =
+                renderer.render(drawn, frame, Destination::Texture(target), damage.region(serial).as_deref())?;
             damage.drawn(serial);
             Ok(fence)
         }
@@ -188,7 +191,7 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item], floating: &Floati
     let presented = st.backend.show(id, frame_info, &mut compose);
     let rendered = Some(st.renderer.submitted()).filter(|&s| s > submitted);
     o.retry = None;
-    match presented {
+    let result = match presented {
         Ok(Shown::Nothing) => false,
         Err(e)
             if overlay
@@ -226,7 +229,12 @@ fn render_output(st: &mut State, id: OutputId, scene: &[Item], floating: &Floati
             o.retry = Some(Instant::now() + o.period());
             false
         }
+    };
+    capture::deliver_due(st, Source::Output(id), &ops);
+    if let Some((w, cropped)) = &workspace {
+        capture::deliver_due(st, *w, cropped);
     }
+    result
 }
 
 fn push_items(st: &mut State, items: &[Item], (origin, scale): (Rect, f64), ops: &mut Ops) {
@@ -380,11 +388,6 @@ pub fn freeze_mirrors(st: &mut State, freeze: bool) {
 
 pub fn draw_into(st: &mut State, ops: &[Op], (w, h): (i32, i32), buffer: &crate::buffer::Buffer) -> bool {
     let frame = gfx::Frame { size: (w, h), transform: 0 };
-    if let Some(shm) = buffer.shm() {
-        let mut pixels = vec![0; (w * h) as usize];
-        let rendered = st.renderer.render(ops, frame, Destination::Memory(&mut pixels), None);
-        return rendered.is_ok() && shm.write_from(&pixels, w as usize, 0, 0);
-    }
     let Some(dmabuf) = buffer.dmabuf() else { return false };
     let target = target(&mut st.renderer, &mut st.capture_targets, buffer.serial, dmabuf);
     let Ok(target) = target.inspect_err(|e| log::warn!("cannot capture into dmabuf: {e}")) else { return false };

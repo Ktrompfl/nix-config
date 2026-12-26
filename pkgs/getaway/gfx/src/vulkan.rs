@@ -57,7 +57,11 @@ pub struct Plane {
 pub enum Destination<'a> {
     Memory(&'a mut [u32]),
     Texture(TexId),
+    Readback(ReadbackId),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReadbackId(u64);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
@@ -108,6 +112,11 @@ struct Mapped {
 struct Target {
     texture: Texture,
     readback: Mapped,
+}
+
+struct Readback {
+    target: Target,
+    seq: u64,
 }
 
 struct Slot {
@@ -184,6 +193,9 @@ pub struct Renderer {
     free_stages: Vec<Mapped>,
     next_stage: u64,
     target: Option<Target>,
+    readbacks: HashMap<ReadbackId, Readback>,
+    retired: Vec<(u64, Target)>,
+    next_readback: u64,
     dummy: TexId,
     render_node: u64,
     formats: Vec<(u32, u64)>,
@@ -299,6 +311,9 @@ impl Renderer {
                 free_stages: vec![],
                 next_stage: 0,
                 target: None,
+                readbacks: HashMap::new(),
+                retired: Vec::new(),
+                next_readback: 0,
                 dummy: TexId(0),
                 render_node,
             };
@@ -501,6 +516,28 @@ impl Renderer {
         }
     }
 
+    pub fn readback(&mut self, size: (i32, i32)) -> Result<ReadbackId> {
+        let target = self.create_target(size)?;
+        self.next_readback += 1;
+        let id = ReadbackId(self.next_readback);
+        self.readbacks.insert(id, Readback { target, seq: 0 });
+        Ok(id)
+    }
+
+    pub fn read(&self, id: ReadbackId) -> Option<&[u32]> {
+        let r = self.readbacks.get(&id).filter(|r| r.seq != 0 && r.seq <= self.completed())?;
+        let (w, h) = r.target.texture.size;
+        Some(unsafe { slice::from_raw_parts(r.target.readback.ptr.cast::<u32>(), (w * h) as usize) })
+    }
+
+    pub fn free_readback(&mut self, id: ReadbackId) {
+        let Some(r) = self.readbacks.remove(&id) else { return };
+        match r.seq > self.completed() {
+            true => self.retired.push((r.seq, r.target)),
+            false => self.destroy_target(r.target),
+        }
+    }
+
     pub fn poll(&mut self) {
         for i in 0..SLOTS {
             let slot = &self.slots[i];
@@ -543,6 +580,8 @@ impl Renderer {
         let oldest = self.slots.iter().filter(|s| s.seq != 0).map(|s| s.seq).min().unwrap_or(u64::MAX);
         let done: Vec<_> = self.deferred.extract_if(.., |d| d.0 < oldest).collect();
         done.iter().for_each(|(_, t)| self.destroy(t));
+        let retired: Vec<_> = self.retired.extract_if(.., |r| r.0 < oldest).collect();
+        retired.into_iter().for_each(|(_, t)| self.destroy_target(t));
     }
 
     pub fn render(
@@ -560,15 +599,24 @@ impl Renderer {
         }
         let i = self.current;
         self.wait(i)?;
-        let target = match destination {
+        let (target, readback) = match destination {
             Destination::Texture(id) => {
-                self.textures.get(&id).map(|t| (t.image, t.view)).ok_or("unknown render target")?
+                (self.textures.get(&id).map(|t| (t.image, t.view)).ok_or("unknown render target")?, None)
             }
             Destination::Memory(_) => {
                 if self.target.as_ref().is_none_or(|t| t.texture.size != (w, h)) {
                     self.replace_target((w, h))?;
                 }
-                self.target.as_ref().map(|t| (t.texture.image, t.texture.view)).ok_or("no render target")?
+                let t = self.target.as_ref().ok_or("no render target")?;
+                ((t.texture.image, t.texture.view), Some((t.texture.image, t.readback.buffer)))
+            }
+            Destination::Readback(id) => {
+                let r = self.readbacks.get(&id).ok_or("unknown readback")?;
+                if r.target.texture.size != (w, h) {
+                    return Err("readback size does not match the frame".into());
+                }
+                let t = &r.target;
+                ((t.texture.image, t.texture.view), Some((t.texture.image, t.readback.buffer)))
             }
         };
         let foreign: BTreeSet<vk::Image> = ops
@@ -578,7 +626,7 @@ impl Renderer {
             .map(|t| t.image)
             .collect();
         let (cmd, queries) = (self.slots[i].cmd, self.slots[i].queries);
-        let export = self.exportable && scanout;
+        let export = self.exportable && !matches!(destination, Destination::Memory(_));
         unsafe {
             let d = &self.device;
             d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
@@ -612,17 +660,17 @@ impl Renderer {
                     false => layout_barrier(target.0, attachment, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
                 },
             );
-            if let (false, Some(t)) = (scanout, &self.target) {
+            if let Some((image, buffer)) = readback {
                 let extent = vk::Extent3D { width: w as u32, height: h as u32, depth: 1 };
                 let region = vk::BufferImageCopy::default().image_subresource(color_layers()).image_extent(extent);
                 let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-                d.cmd_copy_image_to_buffer(cmd, t.texture.image, layout, t.readback.buffer, &[region]);
+                d.cmd_copy_image_to_buffer(cmd, image, layout, buffer, &[region]);
                 let host = vk::BufferMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
                     .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                     .dst_stage_mask(vk::PipelineStageFlags2::HOST)
                     .dst_access_mask(vk::AccessFlags2::HOST_READ)
-                    .buffer(t.readback.buffer)
+                    .buffer(buffer)
                     .size(vk::WHOLE_SIZE);
                 d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().buffer_memory_barriers(&[host]));
             }
@@ -644,6 +692,12 @@ impl Renderer {
                     out[..len].copy_from_slice(unsafe { slice::from_raw_parts(t.readback.ptr.cast::<u32>(), len) });
                 }
                 Ok(None)
+            }
+            Destination::Readback(id) => {
+                if let Some(r) = self.readbacks.get_mut(&id) {
+                    r.seq = self.submitted;
+                }
+                if export { self.export(i) } else { self.wait(i).map(|()| None) }
             }
             Destination::Texture(_) if export => self.export(i),
             Destination::Texture(_) => self.wait(i).map(|()| None),
@@ -826,15 +880,23 @@ impl Renderer {
 
     fn replace_target(&mut self, size: (i32, i32)) -> Result<()> {
         if let Some(old) = self.target.take() {
-            self.destroy(&old.texture);
-            self.destroy_mapped(old.readback);
+            self.destroy_target(old);
         }
+        self.target = Some(self.create_target(size)?);
+        Ok(())
+    }
+
+    fn create_target(&self, size: (i32, i32)) -> Result<Target> {
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
         let info = image_info(size, TARGET_FORMAT, usage);
         let texture = unsafe { self.create_image(&info, false, None)? };
         let readback = self.mapped((size.0 * size.1 * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST, true);
-        self.target = Some(Target { readback: readback.inspect_err(|_| self.destroy(&texture))?, texture });
-        Ok(())
+        Ok(Target { readback: readback.inspect_err(|_| self.destroy(&texture))?, texture })
+    }
+
+    fn destroy_target(&self, target: Target) {
+        self.destroy(&target.texture);
+        self.destroy_mapped(target.readback);
     }
 
     fn mapped(&self, size: u64, usage: vk::BufferUsageFlags, cached: bool) -> Result<Mapped> {
@@ -913,9 +975,10 @@ impl Drop for Renderer {
         for t in std::mem::take(&mut self.textures).into_values().chain(deferred) {
             self.destroy(&t);
         }
-        if let Some(t) = self.target.take() {
-            self.destroy(&t.texture);
-            self.destroy_mapped(t.readback);
+        let readbacks = std::mem::take(&mut self.readbacks).into_values().map(|r| r.target);
+        let retired = std::mem::take(&mut self.retired).into_iter().map(|r| r.1);
+        for t in self.target.take().into_iter().chain(readbacks).chain(retired) {
+            self.destroy_target(t);
         }
         for slot in std::mem::take(&mut self.slots) {
             slot.staging.into_iter().for_each(|s| self.destroy_mapped(s));

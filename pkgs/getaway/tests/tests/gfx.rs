@@ -109,3 +109,29 @@ fn textures_marked_opaque_replace_what_is_below_instead_of_blending() {
         assert_eq!(out[0], expected, "opaque {opaque}: {:x}", out[0]);
     }
 }
+
+#[test]
+fn readbacks_queued_beyond_the_submission_ring_all_arrive_intact() {
+    let Ok(mut renderer) = Renderer::new() else { return };
+    let (size, full) = ((1024, 1024), Rect::new(0, 0, 1024, 1024));
+    let frame = Frame { size, transform: 0 };
+    let colors: Vec<u32> = (0..40).map(|i| 0xff000000 | (i * 6) << 16 | (255 - i * 6) << 8 | 0x40).collect();
+    let mut queued = vec![];
+    for &color in &colors {
+        let id = renderer.readback(size).unwrap();
+        let mut ops = vec![Op::Fill(full, 0x20ffffff); 200];
+        ops.push(Op::Fill(full, color));
+        renderer.render(&ops, frame, Destination::Readback(id), None).unwrap();
+        queued.push((id, color));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while queued.iter().any(|&(id, _)| renderer.read(id).is_none()) {
+        assert!(std::time::Instant::now() < deadline, "readbacks did not complete");
+        renderer.poll();
+    }
+    for (id, color) in queued {
+        let pixels = renderer.read(id).unwrap();
+        assert_eq!((pixels[0], pixels[pixels.len() - 1]), (color, color));
+        renderer.free_readback(id);
+    }
+}

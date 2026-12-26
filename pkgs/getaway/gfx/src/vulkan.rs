@@ -15,7 +15,7 @@ use std::{
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
     path::Path,
     ptr, slice,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -24,6 +24,8 @@ const TARGET_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 const SYNC_FD: vk::ExternalSemaphoreHandleTypeFlags = vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
 const SLOTS: usize = 4;
+const MAX_SLOTS: usize = 32;
+const SLOW_WAIT: Duration = Duration::from_millis(2);
 const STAGING_MIN: u64 = 1 << 20;
 const STAGING_TRIM_FRAMES: u32 = 120;
 const TIMEOUT: u64 = 1_000_000_000;
@@ -239,21 +241,9 @@ impl Renderer {
                 .queue_family_index(family)
                 .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
             let pool = device.create_command_pool(&pool_info, None)?;
-            let buffers =
-                vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(SLOTS as u32);
             let mut slots = vec![];
-            for cmd in device.allocate_command_buffers(&buffers)? {
-                let query_info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2);
-                slots.push(Slot {
-                    cmd,
-                    fence: device.create_fence(&vk::FenceCreateInfo::default(), None)?,
-                    semaphore: create_semaphore(&device, exportable)?,
-                    queries: device.create_query_pool(&query_info, None)?,
-                    staging: None,
-                    used: 0,
-                    oversized: 0,
-                    seq: 0,
-                });
+            for _ in 0..SLOTS {
+                slots.push(create_slot(&device, pool, exportable)?);
             }
             let limits = instance.get_physical_device_properties(physical).limits;
             let sampler_info = vk::SamplerCreateInfo::default()
@@ -468,7 +458,7 @@ impl Renderer {
     }
 
     fn reserve(&mut self, len: u64) -> Result<u64> {
-        self.wait(self.current)?;
+        self.acquire()?;
         let slot = &self.slots[self.current];
         let (used, capacity) = (slot.used, slot.staging.as_ref().map_or(0, |s| s.size));
         if used + len > capacity {
@@ -539,7 +529,7 @@ impl Renderer {
     }
 
     pub fn poll(&mut self) {
-        for i in 0..SLOTS {
+        for i in 0..self.slots.len() {
             let slot = &self.slots[i];
             if slot.seq != 0 && unsafe { self.device.get_fence_status(slot.fence) }.unwrap_or(false) {
                 self.finish(i);
@@ -547,10 +537,45 @@ impl Renderer {
         }
     }
 
-    fn wait(&mut self, i: usize) -> Result<()> {
+    fn acquire(&mut self) -> Result<()> {
+        let i = self.current;
         if self.slots[i].seq == 0 {
             return Ok(());
         }
+        self.poll();
+        if self.slots[i].seq == 0 {
+            return Ok(());
+        }
+        if self.slots.len() < MAX_SLOTS {
+            match create_slot(&self.device, self.pool, self.exportable) {
+                Ok(slot) => {
+                    self.slots.insert(i, slot);
+                    log::debug!("gpu busy, {} submissions in flight", self.slots.len() - 1);
+                    return Ok(());
+                }
+                Err(e) => log::warn!("cannot add a gpu submission slot: {e}"),
+            }
+        }
+        let took = self.timed_wait(i)?;
+        if took > SLOW_WAIT {
+            log::warn!("blocked {took:?} on the gpu with {} submissions in flight", self.slots.len());
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, i: usize) -> Result<()> {
+        let took = self.timed_wait(i)?;
+        if took > SLOW_WAIT {
+            log::debug!("waited {took:?} for the gpu");
+        }
+        Ok(())
+    }
+
+    fn timed_wait(&mut self, i: usize) -> Result<Duration> {
+        if self.slots[i].seq == 0 {
+            return Ok(Duration::ZERO);
+        }
+        let start = Instant::now();
         match unsafe { self.device.wait_for_fences(&[self.slots[i].fence], true, TIMEOUT) } {
             Err(vk::Result::TIMEOUT) => {
                 return Err("the GPU did not finish within a second, treating it as lost".into());
@@ -558,7 +583,7 @@ impl Renderer {
             result => result?,
         }
         self.finish(i);
-        Ok(())
+        Ok(start.elapsed())
     }
 
     fn finish(&mut self, i: usize) {
@@ -597,8 +622,8 @@ impl Renderer {
         if partial.is_some_and(|d| d.is_empty()) && self.uploads.is_empty() {
             return Ok(None);
         }
+        self.acquire()?;
         let i = self.current;
-        self.wait(i)?;
         let (target, readback) = match destination {
             Destination::Texture(id) => {
                 (self.textures.get(&id).map(|t| (t.image, t.view)).ok_or("unknown render target")?, None)
@@ -683,7 +708,7 @@ impl Renderer {
         self.uploads.clear();
         self.submitted += 1;
         self.slots[i].seq = self.submitted;
-        self.current = (i + 1) % SLOTS;
+        self.current = (i + 1) % self.slots.len();
         match destination {
             Destination::Memory(out) => {
                 self.wait(i)?;
@@ -1018,7 +1043,25 @@ pub fn attach_fence(dmabuf: &Dmabuf, fence: BorrowedFd) {
     }
 }
 
-unsafe fn create_semaphore(device: &Device, exportable: bool) -> Result<vk::Semaphore> {
+fn create_slot(device: &Device, pool: vk::CommandPool, exportable: bool) -> Result<Slot> {
+    unsafe {
+        let buffers = vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1);
+        let cmd = device.allocate_command_buffers(&buffers)?[0];
+        let query_info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2);
+        Ok(Slot {
+            cmd,
+            fence: device.create_fence(&vk::FenceCreateInfo::default(), None)?,
+            semaphore: create_semaphore(device, exportable)?,
+            queries: device.create_query_pool(&query_info, None)?,
+            staging: None,
+            used: 0,
+            oversized: 0,
+            seq: 0,
+        })
+    }
+}
+
+fn create_semaphore(device: &Device, exportable: bool) -> Result<vk::Semaphore> {
     let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC_FD);
     let mut info = vk::SemaphoreCreateInfo::default();
     if exportable {

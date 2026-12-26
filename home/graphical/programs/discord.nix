@@ -16,8 +16,12 @@
       generator = (pkgs.formats.json { }).generate "vesktop-settings.json";
       value = {
         hardwareAcceleration = true;
+        hardwareVideoAcceleration = true;
         hardwareVideoEncoding = true;
         nativeTitleBar = true;
+        staticTitle = true;
+        enableSplashScreen = false;
+        disableMinSize = true;
         tray = false;
         minimizeToTray = false;
       };
@@ -31,7 +35,6 @@
       value = {
         autoUpdate = false;
         autoUpdateNotification = false;
-        disableMinSize = true;
         enableReactDevtools = false;
         notifyAboutUpdates = false;
         useQuickCSS = false;

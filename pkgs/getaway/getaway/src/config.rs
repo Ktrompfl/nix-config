@@ -161,6 +161,7 @@ pub fn bindings(b: &mut Bindings<Wm>) {
     b.bind(m, key::a, |_, cx| cx.spawn(&["swaync-client", "-t"]));
     b.bind(m | SHIFT, key::v, |_, cx| cx.spawn(&sh(CLIPBOARD_HISTORY)));
     b.bind(m | SHIFT, key::m, |_, cx| cx.spawn(&sh(MIC_MONITOR)));
+    b.bind(0, key::Delete, |_, cx| cx.spawn(&["vesktop", "--run-shortcut", "toggleMute"]));
 
     let shoot = |area: fn(&Wm) -> Option<Rect>| {
         move |wm: &mut Wm, cx: &mut wm::Cx| {

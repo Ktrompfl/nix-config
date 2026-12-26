@@ -225,6 +225,11 @@ let
 
       XF86AudioMute = sh "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle";
       XF86AudioMicMute = sh "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle";
+      Delete = exec [
+        "vesktop"
+        "--run-shortcut"
+        "toggleMute"
+      ];
       XF86AudioPlay = exec [
         "playerctl"
         "play-pause"

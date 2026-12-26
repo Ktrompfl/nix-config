@@ -60,11 +60,6 @@ let
       ]);
   };
 
-  cmake-language-server = {
-    command = getExe pkgs.cmake-language-server;
-    languages = toLang "cmake" [ ".cmake" ];
-  };
-
   fish-lsp = {
     command = getExe pkgs.fish-lsp;
     languages = toLang "fish" [ ".fish" ];
@@ -279,7 +274,6 @@ in
     inherit
       bash-language-server
       clangd
-      cmake-language-server
       fish-lsp
       json-language-server
       julia-lsp

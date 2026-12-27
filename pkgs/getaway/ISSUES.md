@@ -66,14 +66,6 @@ decorations from it.
   renaming a binary. Such a process is not confined anyway; sandboxed
   clients connect through security-context-v1 and get no privileges.
 
-### TODO
-
-- Picker: `getaway --pick` answers whole windows, workspaces and outputs,
-  and a point (`point:<x>,<y>`) when `BLIT_TYPES` asks for one alone
-  (PickColor). Add a region mode (drag a rectangle, answer
-  `region:<x>,<y>,<w>,<h>` in logical layout coordinates), offered only
-  when `BLIT_TYPES` lists `region`.
-
 ### Missing protocols in scope
 
 - drm-lease (only if VR is ever needed)
@@ -140,7 +132,10 @@ picker: `getaway --pick` (the chooser of xdg-desktop-portal-blit)
 connects to `<wayland socket>.pick`; the WM enters pick mode (arrows move,
 Tab switches window/output, Enter or a click picks, Escape cancels) and the
 answer is `toplevel:<foreign toplevel identifier>`, `workspace:<name>` or
-`output:<name>`. Workspaces are captured through
+`output:<name>`; when `BLIT_TYPES` lists `region`, a drag answers
+`region:<x>,<y>,<w>,<h>` in logical layout coordinates instead (a click
+still picks), and `point:<x>,<y>` when it asks for a point alone
+(PickColor). Pick mode holds the pointer (crosshair cursor). Workspaces are captured through
 `blit_workspace_image_capture_source_manager_v1` (from an
 ext-workspace handle): the source streams the workspace area of the output
 showing it, freezes without rendering while the workspace is hidden (also
@@ -150,6 +145,15 @@ pick mode cycles window, workspace, output (Shift+Tab backwards); Enter and
 Escape work with or without Mod, as do digits, arrows and Mod+Tab for moving
 between workspaces. The WM overlay (picker and focus frame, edge selection)
 is drawn above top-layer surfaces such as bars.
+Mouse: with Mod held the WM has the pointer; within 8 px of a separator it
+selects that edge piece (resize cursor) as Mod+Ctrl+arrow would, and Mod
+release ends such a hover selection. Dragging a selected edge previews it
+and moves it on release (Mod+Shift+drag moves the whole straight line);
+dragging a window swaps it with the window it is dropped on or moves it to
+another output's workspace. A drag keeps the pointer until the button is
+released. Edges snap within 12 px to halves between the neighbouring tiles,
+thirds of the area and other tiles' lines; keyboard resizing stops at the
+same positions when a step passes one.
 Rendering: per-surface damage reaches output damage (only the changed part
 of a surface is redrawn and reported to capture clients), up to four
 disjoint damage rectangles per frame, opaque content drawn without

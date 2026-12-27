@@ -1495,3 +1495,33 @@ fn picking_a_workspace_answers_with_its_window_list_entry() {
     logo(&comp, k::ENTER);
     assert_eq!(picker.join().unwrap(), "workspace:3\n");
 }
+
+#[test]
+fn dragging_in_the_picker_answers_with_the_region() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, _, _) = two_windows(&comp);
+    let picker = start_pick(&comp, (600, 1));
+    comp.inputs(vec![
+        motion(1, 100.0, 100.0),
+        button(BTN_LEFT, true),
+        motion(1, 200.0, 180.0),
+        motion(1, 300.0, 250.0),
+        button(BTN_LEFT, false),
+    ]);
+    assert_eq!(picker.join().unwrap(), "region:100,100,200,150\n");
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(a.c.find(a.seat.pointer, "button").len(), 0, "the drag went to the picker, not the window");
+}
+
+#[test]
+fn dragging_an_edge_with_the_modifier_held_resizes_both_windows() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, left, right) = two_windows(&comp);
+    comp.inputs(vec![key(k::META, true), motion(1, 397.0, 300.0), button(BTN_LEFT, true), motion(1, 497.0, 300.0)]);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(a.cfg(left).size, (400, 600), "nothing is resized during the drag");
+    comp.inputs(vec![button(BTN_LEFT, false), key(k::META, false)]);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!((a.cfg(left).size, a.cfg(right).size), ((500, 600), (300, 600)));
+    assert_eq!(a.c.find(a.seat.pointer, "button").len(), 0);
+}

@@ -3,12 +3,16 @@
 use geom::Rect;
 use std::collections::HashMap;
 use wm::{
-    Arrangement, Cause, Cx, Deco, Dir, Hit, Mods, Output, OutputId, Pick, Picked, Placed, Theme, WindowId, WindowInfo,
-    WindowManager, WorkspaceInfo,
+    Arrangement, Cause, Cx, Deco, Dir, Hit, Mods, Output, OutputId, Pick, Picked, Placed, SHIFT, Theme, WindowId,
+    WindowInfo, WindowManager, WorkspaceInfo,
 };
 
 const SIZE: i32 = 1 << 20;
 const MIN: i32 = SIZE / 20;
+const GRAB: i32 = 8;
+const SNAP: i32 = 12;
+const CLICK: i32 = 4;
+const BTN_LEFT: u32 = 0x110;
 const WORKSPACES: usize = 10;
 const DIRS: [Dir; 4] = [Dir::Left, Dir::Right, Dir::Up, Dir::Down];
 
@@ -46,6 +50,15 @@ impl Area {
 
 fn scale(v: i32, origin: i32, len: i32) -> i32 {
     origin + ((i64::from(v) * i64::from(len) + i64::from(SIZE / 2)) / i64::from(SIZE)) as i32
+}
+
+fn unscale(px: i32, origin: i32, len: i32) -> i32 {
+    let len = i64::from(len.max(1));
+    ((i64::from(px - origin) * i64::from(SIZE) + len / 2) / len) as i32
+}
+
+fn span((ax, ay): (i32, i32), (bx, by): (i32, i32)) -> Rect {
+    Rect::new(ax.min(bx), ay.min(by), (ax - bx).abs(), (ay - by).abs())
 }
 
 fn lerp(v: i32, (a, b): (i32, i32), (c, d): (i32, i32)) -> i32 {
@@ -122,6 +135,10 @@ impl Edge {
             true => (scale(self.at, r.x, r.w), scale(along, r.y, r.h)),
             false => (scale(along, r.x, r.w), scale(self.at, r.y, r.h)),
         }
+    }
+
+    fn contains(self, o: Edge) -> bool {
+        self.vertical == o.vertical && self.at == o.at && self.from <= o.from && o.to <= self.to
     }
 
     fn mid(self) -> Rect {
@@ -457,12 +474,45 @@ impl Space {
         pieces
     }
 
-    fn push(&mut self, e: Edge, delta: i32) -> Edge {
+    fn whole(&self, e: Edge) -> Edge {
+        let mut line = e;
+        loop {
+            let longer = self.extend(self.extend(line, false), true);
+            if longer == line {
+                break;
+            }
+            line = longer;
+        }
+        if self.selectable(line) { line } else { e }
+    }
+
+    fn range(&self, e: Edge) -> (i32, i32) {
         let (before, after) = self.touching(e);
         let ax = |i: usize| self.tiles[i].area.axes(e.vertical);
-        let lo = before.iter().map(|&i| ax(i)[0] + MIN - e.at).max().unwrap_or(0);
-        let hi = after.iter().map(|&i| ax(i)[1] - MIN - e.at).min().unwrap_or(0);
-        let d = if delta > 0 { delta.min(hi).max(0) } else { delta.max(lo).min(0) };
+        let lo = before.iter().map(|&i| ax(i)[0] + MIN).max().unwrap_or(e.at);
+        let hi = after.iter().map(|&i| ax(i)[1] - MIN).min().unwrap_or(e.at);
+        (lo.min(e.at), hi.max(e.at))
+    }
+
+    fn snaps(&self, e: Edge) -> Vec<i32> {
+        let (before, after) = self.touching(e);
+        let ax = |i: usize| self.tiles[i].area.axes(e.vertical);
+        let ends: Vec<i32> = after.iter().map(|&i| ax(i)[1]).chain([SIZE]).collect();
+        let starts = before.iter().map(|&i| ax(i)[0]).chain([0]);
+        let mut snaps: Vec<i32> = starts.flat_map(|s| ends.iter().map(move |&t| s + (t - s) / 2)).collect();
+        snaps.extend([SIZE / 3, SIZE - SIZE / 3]);
+        snaps.extend(self.axes(e.vertical).flat_map(|a| [a[0], a[1]]));
+        let (lo, hi) = self.range(e);
+        snaps.retain(|&v| lo <= v && v <= hi);
+        snaps.sort_unstable();
+        snaps.dedup();
+        snaps
+    }
+
+    fn push(&mut self, e: Edge, delta: i32) -> Edge {
+        let (lo, hi) = self.range(e);
+        let d = (e.at + delta).clamp(lo, hi) - e.at;
+        let (before, after) = self.touching(e);
         for (side, end) in [(before, 1), (after, 0)] {
             for i in side {
                 let mut a = self.tiles[i].area.axes(e.vertical);
@@ -523,6 +573,13 @@ fn recency(history: &[WindowId], w: Option<WindowId>) -> usize {
 type Selected = (usize, Edge);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drag {
+    Edge { workspace: usize, edge: Edge, grab: i32, at: i32 },
+    Tile { window: WindowId, over: Hit },
+    Region { from: (i32, i32), to: (i32, i32) },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Picking {
     Window,
     Workspace,
@@ -541,6 +598,11 @@ pub struct TileWm {
     urgent: Vec<WindowId>,
     dialogs: HashMap<WindowId, (WindowId, bool)>,
     picking: Option<Picking>,
+    pick_region: bool,
+    drag: Option<Drag>,
+    at: (i32, i32),
+    mods: Mods,
+    hovered: bool,
     active: usize,
     warps: u64,
     modifier: Mods,
@@ -561,6 +623,11 @@ impl TileWm {
             urgent: vec![],
             dialogs: HashMap::new(),
             picking: None,
+            pick_region: false,
+            drag: None,
+            at: (0, 0),
+            mods: 0,
+            hovered: false,
             active: 1,
             warps: 0,
             back: None,
@@ -665,6 +732,7 @@ impl TileWm {
         self.set_active(workspace);
         let space = &mut self.spaces[workspace];
         (space.sel, space.anchor) = (Some(e), (e.from, e.to));
+        self.hovered = false;
         self.warp_pointer();
     }
 
@@ -689,7 +757,14 @@ impl TileWm {
         let e = match vertical == e.vertical {
             true if length > 0 && space.smooth(e) => {
                 let step = (i64::from(step) * i64::from(SIZE) / i64::from(length)) as i32;
-                space.push(e, if forward { step } else { -step })
+                let target = if forward { e.at + step } else { e.at - step };
+                let px = |v: i32| scale(v, 0, length);
+                let ahead = |&v: &i32| {
+                    px(v) != px(e.at) && if forward { e.at < v && v <= target } else { target <= v && v < e.at }
+                };
+                let snaps = space.snaps(e).into_iter().filter(ahead);
+                let stop = if forward { snaps.min() } else { snaps.max() };
+                space.push(e, stop.unwrap_or(target) - e.at)
             }
             true => match space.push_through(e, forward) {
                 Some(moved) => {
@@ -1009,6 +1084,7 @@ impl TileWm {
             Some(Picking::Point) => None,
             _ => rect,
         };
+        let rect = rect.filter(|_| !matches!(self.drag, Some(Drag::Region { .. })));
         if let Some(r) = rect.filter(|_| self.held || self.picking.is_some()) {
             let color = self.theme.border_focused;
             out.overlay.extend(edges(r, self.highlight()).map(|edge| Deco::Fill(edge, color)));
@@ -1024,7 +1100,11 @@ impl TileWm {
             let rect = Rect { w: r.w.max(1), h: r.h.max(1), ..r };
             out.windows.push(Placed { window, rect, activated, fullscreen: false });
         }
-        if let Some(e) = space.selection().filter(|_| active) {
+        let line = match self.drag {
+            Some(Drag::Edge { workspace: w, edge, at, .. }) if w == workspace => Some(Edge { at, ..edge }),
+            _ => space.selection().filter(|_| active),
+        };
+        if let Some(e) = line {
             let rect = Self::separator(e.line(usable), e.vertical, self.highlight());
             out.overlay.push(Deco::Fill(rect, t.selection));
         }
@@ -1040,6 +1120,188 @@ impl TileWm {
             return Some(e.line(output.usable));
         }
         Some(space.tiles.get(space.focus).map_or(output.usable, |t| t.area.pixels(output.usable)))
+    }
+
+    fn follow(&mut self, at: Hit) -> bool {
+        match at {
+            Hit::Window(w) if self.focused() != Some(w) => self.focus_window(w),
+            Hit::Output(o)
+                if self.focused_output() != Some(o) && self.shown.get(&o).is_some_and(|&w| self.empty(w)) =>
+            {
+                self.activate_output(o)
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn edge_at(&self, (x, y): (i32, i32)) -> Option<(usize, Edge)> {
+        let output = self.outputs.iter().find(|o| o.full.contains(f64::from(x), f64::from(y)))?;
+        let workspace = *self.shown.get(&output.id)?;
+        if self.fullscreen[workspace].is_some() {
+            return None;
+        }
+        let space = &self.spaces[workspace];
+        let near = |e: &Edge| distance_to((x, y), e.line(output.usable));
+        let piece = space.pieces().into_iter().filter(|e| near(e) <= i64::from(GRAB * GRAB)).min_by_key(near)?;
+        let kept = space.selection().filter(|s| workspace == self.active && s.contains(piece));
+        Some((workspace, kept.unwrap_or(piece)))
+    }
+
+    fn hover(&mut self, (workspace, e): (usize, Edge)) -> bool {
+        if workspace == self.active && self.spaces[workspace].sel == Some(e) {
+            return false;
+        }
+        self.set_active(workspace);
+        let space = &mut self.spaces[workspace];
+        (space.sel, space.anchor, self.hovered) = (Some(e), (e.from, e.to), true);
+        true
+    }
+
+    fn unhover(&mut self) -> bool {
+        std::mem::take(&mut self.hovered) && self.spaces[self.active].sel.take().is_some()
+    }
+
+    fn grab(&mut self, at: Hit) -> Option<Drag> {
+        if let Some((workspace, e)) = self.edge_at(self.at) {
+            let e = if self.mods & SHIFT != 0 { self.spaces[workspace].whole(e) } else { e };
+            self.hover((workspace, e));
+            let line = e.line(self.usable(workspace));
+            let grab = if e.vertical { self.at.0 - line.x } else { self.at.1 - line.y };
+            return Some(Drag::Edge { workspace, edge: e, grab, at: e.at });
+        }
+        let Hit::Window(window) = at else { return None };
+        let workspace = self.workspace_of(window)?;
+        if self.fullscreen[workspace].is_some() {
+            return None;
+        }
+        self.focus_window(window);
+        Some(Drag::Tile { window, over: at })
+    }
+
+    fn edge_target(&self, workspace: usize, e: Edge, grab: i32) -> i32 {
+        let usable = self.usable(workspace);
+        let (p, origin, len) =
+            if e.vertical { (self.at.0, usable.x, usable.w) } else { (self.at.1, usable.y, usable.h) };
+        let space = &self.spaces[workspace];
+        let px = p - grab;
+        if !space.smooth(e) {
+            return unscale(px, origin, len).clamp(0, SIZE);
+        }
+        let near = |v: &i32| (scale(*v, origin, len) - px).abs();
+        let snapped = space.snaps(e).into_iter().filter(|v| near(v) <= SNAP).min_by_key(near);
+        let (lo, hi) = space.range(e);
+        snapped.unwrap_or_else(|| unscale(px, origin, len)).clamp(lo, hi)
+    }
+
+    fn dragged(&self, drag: Drag, over: Hit) -> Drag {
+        match drag {
+            Drag::Edge { workspace, edge, grab, .. } => {
+                Drag::Edge { workspace, edge, grab, at: self.edge_target(workspace, edge, grab) }
+            }
+            Drag::Tile { window, .. } => Drag::Tile { window, over },
+            Drag::Region { from, .. } => Drag::Region { from, to: self.at },
+        }
+    }
+
+    fn drop(&mut self, drag: Drag) {
+        match drag {
+            Drag::Edge { workspace, edge, at, .. } => {
+                let usable = self.usable(workspace);
+                let len = if edge.vertical { usable.w } else { usable.h };
+                let space = &mut self.spaces[workspace];
+                if !space.selectable(edge) {
+                    return;
+                }
+                let moved = match space.smooth(edge) {
+                    true => space.push(edge, at - edge.at),
+                    false if (scale(at, 0, len) - scale(edge.at, 0, len)).abs() > GRAB => {
+                        space.push_through(edge, at > edge.at).unwrap_or(edge)
+                    }
+                    false => edge,
+                };
+                space.sel = Some(moved).filter(|&m| space.selectable(m));
+                space.anchor = (moved.from, moved.to);
+            }
+            Drag::Tile { window, over } => self.drop_tile(window, over),
+            Drag::Region { .. } => {}
+        }
+    }
+
+    fn drop_tile(&mut self, window: WindowId, over: Hit) {
+        let Some(from) = self.workspace_of(window) else { return };
+        match over {
+            Hit::Window(target) if target != window => {
+                let Some(to) = self.workspace_of(target).filter(|&to| self.fullscreen[to].is_none()) else { return };
+                let (Some(i), Some(j)) = (self.spaces[from].find(window), self.spaces[to].find(target)) else { return };
+                self.spaces[from].tiles[i].window = Some(target);
+                self.spaces[to].tiles[j].window = Some(window);
+            }
+            Hit::Output(o) => match self.shown.get(&o).copied() {
+                Some(to) if to != from && self.fullscreen[to].is_none() => {
+                    self.remove(window);
+                    self.insert(to, window);
+                }
+                _ => return,
+            },
+            _ => return,
+        }
+        self.focus_window(window);
+    }
+
+    fn pick_button(&mut self, at: Hit, pressed: bool, cx: &mut Cx) -> bool {
+        if pressed {
+            self.follow(at);
+            let source = matches!(self.picking, Some(Picking::Window | Picking::Workspace | Picking::Output));
+            match self.pick_target() {
+                _ if source && self.pick_region => self.drag = Some(Drag::Region { from: self.at, to: self.at }),
+                Some(target) => cx.pick(Some(target)),
+                None => {}
+            }
+            return true;
+        }
+        if let Some(Drag::Region { from, to }) = self.drag.take() {
+            let r = span(from, to);
+            match r.w.max(r.h) >= CLICK {
+                true => cx.pick(Some(Picked::Region(Rect { w: r.w.max(1), h: r.h.max(1), ..r }))),
+                false => cx.pick(self.pick_target()),
+            }
+        }
+        true
+    }
+
+    fn drag_frame(&self, out: &mut Arrangement) {
+        let rect = match self.drag {
+            Some(Drag::Tile { window, over: Hit::Window(target) }) if target != window => {
+                out.windows.iter().find(|p| p.window == target).map(|p| p.rect)
+            }
+            Some(Drag::Tile { window, over: Hit::Output(o) }) => {
+                let to = self.shown.get(&o).copied();
+                self.output(o).filter(|_| to.is_some() && to != self.workspace_of(window)).map(|o| o.usable)
+            }
+            Some(Drag::Region { from, to }) => {
+                let r = span(from, to);
+                let width = (self.highlight() / 2).max(1);
+                let r = Rect { w: r.w.max(width), h: r.h.max(width), ..r };
+                return out.overlay.extend(edges(r, width).map(|edge| Deco::Fill(edge, self.theme.selection)));
+            }
+            _ => None,
+        };
+        if let Some(r) = rect {
+            out.overlay.extend(edges(r, self.highlight()).map(|edge| Deco::Fill(edge, self.theme.selection)));
+        }
+    }
+
+    fn cursor(&self) -> Option<&'static str> {
+        let resize = |e: Edge| if e.vertical { "col-resize" } else { "row-resize" };
+        match self.drag {
+            Some(Drag::Edge { edge, .. }) => Some(resize(edge)),
+            Some(Drag::Tile { .. }) => Some("grabbing"),
+            Some(Drag::Region { .. }) => Some("crosshair"),
+            None if self.picking.is_some() => Some("crosshair"),
+            None if self.held => self.edge_at(self.at).map(|(_, e)| resize(e)),
+            None => None,
+        }
     }
 }
 
@@ -1127,36 +1389,56 @@ impl WindowManager for TileWm {
         }
     }
 
-    fn pointer(&mut self, at: Hit, _: &mut Cx) -> bool {
-        match at {
-            Hit::Window(w) if self.focused() != Some(w) => self.focus_window(w),
-            Hit::Output(o)
-                if self.focused_output() != Some(o) && self.shown.get(&o).is_some_and(|&w| self.empty(w)) =>
-            {
-                self.activate_output(o)
-            }
-            _ => return false,
+    fn pointer(&mut self, at: Hit, (x, y): (f64, f64), _: &mut Cx) -> bool {
+        self.at = (x.floor() as i32, y.floor() as i32);
+        if let Some(drag) = self.drag {
+            let next = self.dragged(drag, at);
+            return self.drag.replace(next) != Some(drag);
         }
-        true
+        let mut changed = false;
+        if self.held && self.picking.is_none() {
+            match self.edge_at(self.at) {
+                Some(target) => return self.hover(target),
+                None => changed = self.unhover(),
+            }
+        }
+        self.follow(at) || changed
     }
 
-    fn button(&mut self, at: Hit, _: u32, pressed: bool, cx: &mut Cx) -> bool {
-        if pressed && let Hit::Window(_) = at {
-            self.pointer(at, cx);
+    fn button(&mut self, at: Hit, (x, y): (f64, f64), button: u32, pressed: bool, cx: &mut Cx) -> bool {
+        self.at = (x.floor() as i32, y.floor() as i32);
+        if self.picking.is_some() {
+            return self.pick_button(at, pressed, cx);
         }
-        if self.picking.is_none() {
-            return false;
+        if !pressed {
+            let Some(drag) = self.drag.take_if(|_| button == BTN_LEFT) else { return false };
+            self.drop(drag);
+            if !self.held {
+                self.unhover();
+            }
+            return true;
         }
-        if pressed && let Some(target) = self.pick_target() {
-            cx.pick(Some(target));
+        if self.drag.is_some() {
+            return true;
         }
-        true
+        if self.held && button == BTN_LEFT {
+            self.drag = self.grab(at);
+            if self.drag.is_some() {
+                return true;
+            }
+        }
+        if let Hit::Window(_) = at {
+            self.follow(at);
+        }
+        false
     }
 
     fn pick(&mut self, pick: Option<Pick>) {
         self.spaces[self.active].sel = None;
+        self.drag = None;
+        self.pick_region = matches!(pick, Some(Pick::Source { region: true }));
         self.picking = pick.map(|p| match p {
-            Pick::Source => Picking::Window,
+            Pick::Source { .. } => Picking::Window,
             Pick::Point => Picking::Point,
         });
     }
@@ -1177,8 +1459,10 @@ impl WindowManager for TileWm {
     }
 
     fn modifiers(&mut self, mods: Mods) -> bool {
+        self.mods = mods;
         let held = mods & self.modifier == self.modifier;
-        std::mem::replace(&mut self.held, held) != held
+        let changed = std::mem::replace(&mut self.held, held) != held;
+        changed | (!held && self.drag.is_none() && self.unhover())
     }
 
     fn arrange(&self, out: &mut Arrangement) {
@@ -1195,9 +1479,11 @@ impl WindowManager for TileWm {
             }
         }
         self.focus_frame(out);
+        self.drag_frame(out);
         out.pointer = self.pointer_rect();
         out.warps = self.warps;
-        out.pointer_held = self.held;
+        out.pointer_held = self.held || self.picking.is_some() || self.drag.is_some();
+        out.cursor = self.cursor();
     }
 }
 

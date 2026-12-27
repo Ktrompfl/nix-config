@@ -68,12 +68,16 @@ pub fn readable(st: &mut State) {
             _ => return finish(st, None),
         }
     }
-    let point = String::from_utf8_lossy(types).split_whitespace().eq(["point"]);
+    let text = String::from_utf8_lossy(types);
+    let pick = match text.split_whitespace().eq(["point"]) {
+        true => Pick::Point,
+        false => Pick::Source { region: text.split_whitespace().any(|t| t == "region") },
+    };
     picker.types = None;
     if epoll::modify(&st.epoll, &*stream, EventData::new_u64(REQUEST), EventFlags::empty()).is_err() {
         return finish(st, None);
     }
-    st.policy.pick(Some(if point { Pick::Point } else { Pick::Source }));
+    st.policy.pick(Some(pick));
     st.shell.dirty = true;
 }
 
@@ -83,6 +87,7 @@ pub fn finish(st: &mut State, picked: Option<Picked>) {
         Some(Picked::Workspace(name)) => Some(format!("workspace:{name}\n")),
         Some(Picked::Output(o)) => output::find(st, o).map(|o| format!("output:{}\n", o.info.name)),
         Some(Picked::Point) => st.seat.pointer().map(|(x, y)| format!("point:{},{}\n", x.floor(), y.floor())),
+        Some(Picked::Region(r)) => Some(format!("region:{},{},{},{}\n", r.x, r.y, r.w, r.h)),
         None => None,
     };
     if let Some(picker) = &mut st.picker {

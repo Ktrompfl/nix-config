@@ -67,10 +67,12 @@ fn grid() -> TileWm {
 const GRID: [(u64, Rect); 4] =
     [(1, r(0, 0, 50, 50)), (2, r(50, 0, 50, 50)), (3, r(50, 50, 50, 50)), (4, r(0, 50, 50, 50))];
 
-fn drag(wm: &mut TileWm, window: u64, side: Dir, to: Dir, px: i32) {
+fn drag(wm: &mut TileWm, window: u64, side: Dir, to: Dir, steps: &[i32]) {
     focus(wm, window);
     wm.switch(side);
-    wm.rearrange(to, px);
+    for &px in steps {
+        wm.rearrange(to, px);
+    }
 }
 
 fn pinwheel() -> TileWm {
@@ -78,11 +80,11 @@ fn pinwheel() -> TileWm {
     add(&mut wm, &[1, 2]);
     focus(&mut wm, 1);
     add(&mut wm, &[3, 4, 5]);
-    drag(&mut wm, 2, Dir::Left, Dir::Right, 17);
-    drag(&mut wm, 1, Dir::Down, Dir::Up, 17);
-    drag(&mut wm, 3, Dir::Right, Dir::Right, 8);
-    drag(&mut wm, 5, Dir::Up, Dir::Up, 8);
-    drag(&mut wm, 5, Dir::Right, Dir::Right, 1);
+    drag(&mut wm, 2, Dir::Left, Dir::Right, &[17, 17]);
+    drag(&mut wm, 1, Dir::Down, Dir::Up, &[17, 17]);
+    drag(&mut wm, 3, Dir::Right, Dir::Right, &[9]);
+    drag(&mut wm, 5, Dir::Up, Dir::Up, &[9]);
+    drag(&mut wm, 5, Dir::Right, Dir::Right, &[1]);
     focus(&mut wm, 5);
     wm
 }
@@ -260,11 +262,13 @@ fn edge(wm: &mut TileWm, window: u64, dir: Dir) {
     wm.switch(dir);
 }
 
-fn line(wm: &mut TileWm, window: u64, side: Dir, along: Dir, to: Dir, px: i32) {
+fn line(wm: &mut TileWm, window: u64, side: Dir, along: Dir, to: Dir, steps: &[i32]) {
     edge(wm, window, side);
     wm.rearrange(along, 0);
     wm.rearrange(along, 0);
-    wm.rearrange(to, px);
+    for &px in steps {
+        wm.rearrange(to, px);
+    }
 }
 
 fn nine() -> TileWm {
@@ -277,10 +281,10 @@ fn nine() -> TileWm {
         add(&mut wm, &[column + 3, column + 6]);
     }
     output(&mut wm, 100, 100);
-    line(&mut wm, 1, Dir::Right, Dir::Down, Dir::Left, 17);
-    line(&mut wm, 2, Dir::Right, Dir::Down, Dir::Left, 8);
-    line(&mut wm, 1, Dir::Down, Dir::Right, Dir::Up, 17);
-    line(&mut wm, 4, Dir::Down, Dir::Right, Dir::Up, 8);
+    line(&mut wm, 1, Dir::Right, Dir::Down, Dir::Left, &[17, 17]);
+    line(&mut wm, 2, Dir::Right, Dir::Down, Dir::Left, &[9]);
+    line(&mut wm, 1, Dir::Down, Dir::Right, Dir::Up, &[17, 17]);
+    line(&mut wm, 4, Dir::Down, Dir::Right, Dir::Up, &[9]);
     focus(&mut wm, 9);
     wm
 }
@@ -307,8 +311,8 @@ fn switching_selects_the_edge_on_that_side_and_moving_it_resizes_both_windows() 
     wm.rearrange(Dir::Right, 10);
     assert_eq!(placed(&wm), [(1, r(0, 0, 60, 100)), (2, r(60, 0, 40, 100))]);
     assert_eq!(wm.selection(), Some(r(60, 0, 0, 100)));
-    wm.rearrange(Dir::Left, 30);
-    assert_eq!(placed(&wm), [(1, r(0, 0, 30, 100)), (2, r(30, 0, 70, 100))]);
+    wm.rearrange(Dir::Left, 5);
+    assert_eq!(placed(&wm), [(1, r(0, 0, 55, 100)), (2, r(55, 0, 45, 100))]);
     assert_eq!(wm.focused(), None, "the edge has the focus");
 }
 
@@ -484,9 +488,13 @@ fn rotating_an_edge_that_does_not_cut_a_rectangle_changes_nothing() {
 fn edges_stop_at_the_minimum_tile_size() {
     let mut wm = two();
     edge(&mut wm, 1, Dir::Right);
-    wm.rearrange(Dir::Right, 1000);
+    for _ in 0..3 {
+        wm.rearrange(Dir::Right, 1000);
+    }
     assert_eq!(placed(&wm), [(1, r(0, 0, 95, 100)), (2, r(95, 0, 5, 100))]);
-    wm.rearrange(Dir::Left, 1000);
+    for _ in 0..5 {
+        wm.rearrange(Dir::Left, 1000);
+    }
     assert_eq!(placed(&wm), [(1, r(0, 0, 5, 100)), (2, r(5, 0, 95, 100))]);
 }
 
@@ -511,7 +519,7 @@ fn the_selected_edge_is_drawn_until_editing_ends() {
 fn focusing_another_window_or_opening_one_ends_editing() {
     let mut wm = two();
     edge(&mut wm, 1, Dir::Right);
-    assert!(wm.pointer(Hit::Window(WindowId(2)), &mut Cx::default()));
+    assert!(wm.pointer(Hit::Window(WindowId(2)), (75.0, 50.0), &mut Cx::default()));
     assert!(!wm.editing());
     edge(&mut wm, 2, Dir::Left);
     add(&mut wm, &[3]);
@@ -592,8 +600,8 @@ fn activation_elsewhere_marks_urgent_until_focused() {
 fn hovering_focuses_windows() {
     let mut wm = two();
     let mut cx = Cx::default();
-    assert!(!wm.pointer(Hit::Window(WindowId(2)), &mut cx));
-    assert!(wm.pointer(Hit::Window(WindowId(1)), &mut cx));
+    assert!(!wm.pointer(Hit::Window(WindowId(2)), (75.0, 50.0), &mut cx));
+    assert!(wm.pointer(Hit::Window(WindowId(1)), (25.0, 50.0), &mut cx));
     assert_eq!(wm.focused(), Some(WindowId(1)));
 }
 
@@ -676,8 +684,8 @@ fn only_explicit_commands_warp_the_pointer() {
         &|wm| wm.toggle_fullscreen(),
         &|wm| wm.activate_workspace("3"),
         &|wm| {
-            wm.pointer(Hit::Window(WindowId(2)), &mut Cx::default());
-            wm.pointer(Hit::Output(2), &mut Cx::default());
+            wm.pointer(Hit::Window(WindowId(2)), (75.0, 50.0), &mut Cx::default());
+            wm.pointer(Hit::Output(2), (125.0, 50.0), &mut Cx::default());
         },
     ];
     for f in quiet {
@@ -906,7 +914,10 @@ fn an_edge_takes_the_focus_and_the_pointer() {
         assert!(warps(&wm) > before, "the pointer follows the edge");
         assert_eq!(arrangement(&wm).pointer, wm.selection());
     }
-    assert!(wm.pointer(Hit::Window(WindowId(1)), &mut Cx::default()), "hovering a window takes the focus back");
+    assert!(
+        wm.pointer(Hit::Window(WindowId(1)), (25.0, 50.0), &mut Cx::default()),
+        "hovering a window takes the focus back"
+    );
     assert!(!wm.editing());
     assert_eq!(wm.focused(), Some(WindowId(1)));
 }
@@ -1046,4 +1057,191 @@ fn the_bell_marks_an_unfocused_window_urgent() {
     wm.move_to(3);
     wm.bell(WindowId(2));
     assert!(wm.workspaces().iter().any(|w| w.name == "3" && w.urgent));
+}
+
+const BTN: u32 = 0x110;
+
+fn wide(ids: &[u64]) -> TileWm {
+    let mut wm = TileWm::new(theme(), LOGO);
+    output(&mut wm, 1000, 600);
+    add(&mut wm, ids);
+    wm
+}
+
+fn wide_grid() -> TileWm {
+    let mut wm = wide(&[1, 2, 3]);
+    focus(&mut wm, 1);
+    add(&mut wm, &[4]);
+    wm
+}
+
+fn hit_at(wm: &TileWm, (x, y): (f64, f64)) -> Hit {
+    let window = arrangement(wm).windows.iter().find(|p| p.rect.contains(x, y)).map(|p| p.window);
+    window.map_or(Hit::Output(if x >= 1000.0 { 2 } else { 1 }), Hit::Window)
+}
+
+fn hover(wm: &mut TileWm, at: (f64, f64)) -> bool {
+    wm.pointer(hit_at(wm, at), at, &mut Cx::default())
+}
+
+fn mouse(wm: &mut TileWm, at: (f64, f64), pressed: bool) -> Vec<Request> {
+    let mut cx = Cx::default();
+    wm.button(hit_at(wm, at), at, BTN, pressed, &mut cx);
+    cx.requests
+}
+
+fn drag_mouse(wm: &mut TileWm, from: (f64, f64), to: (f64, f64)) {
+    hover(wm, from);
+    mouse(wm, from, true);
+    hover(wm, to);
+    mouse(wm, to, false);
+}
+
+fn picked(requests: Vec<Request>) -> Vec<Option<Picked>> {
+    requests.into_iter().filter_map(|r| if let Request::Pick(p) = r { Some(p) } else { None }).collect()
+}
+
+#[test]
+fn holding_the_modifier_near_a_separator_selects_that_edge() {
+    let mut wm = wide(&[1, 2]);
+    assert!(!hover(&mut wm, (503.0, 300.0)));
+    assert!(!wm.editing(), "without the modifier the pointer only focuses windows");
+    wm.modifiers(LOGO);
+    assert!(hover(&mut wm, (495.0, 300.0)));
+    assert_eq!(wm.selection(), Some(r(500, 0, 0, 600)));
+    assert_eq!(wm.focused(), None);
+    assert_eq!(arrangement(&wm).cursor, Some("col-resize"));
+    assert!(!hover(&mut wm, (505.0, 310.0)), "moving along the edge keeps it");
+    assert!(hover(&mut wm, (300.0, 300.0)));
+    assert_eq!((wm.editing(), wm.focused()), (false, Some(WindowId(1))), "away from it the window under the pointer");
+    assert_eq!(arrangement(&wm).cursor, None);
+    hover(&mut wm, (503.0, 300.0));
+    assert!(wm.editing());
+    assert!(wm.modifiers(0));
+    assert_eq!((wm.editing(), wm.focused()), (false, Some(WindowId(1))), "releasing the modifier ends the hover");
+}
+
+#[test]
+fn a_hovered_edge_can_be_moved_with_the_keyboard() {
+    let mut wm = wide(&[1, 2]);
+    wm.modifiers(LOGO);
+    hover(&mut wm, (498.0, 300.0));
+    wm.rearrange(Dir::Right, 100);
+    assert_eq!(placed(&wm), [(1, r(0, 0, 600, 600)), (2, r(600, 0, 400, 600))]);
+    assert!(!hover(&mut wm, (600.0, 300.0)), "the pointer on the moved edge keeps it");
+}
+
+#[test]
+fn dragging_an_edge_previews_it_and_moves_it_on_release() {
+    let mut wm = wide(&[1, 2]);
+    wm.modifiers(LOGO);
+    hover(&mut wm, (502.0, 300.0));
+    assert_eq!(mouse(&mut wm, (502.0, 300.0), true).len(), 0);
+    hover(&mut wm, (702.0, 300.0));
+    let a = arrangement(&wm);
+    assert_eq!(placed(&wm), [(1, r(0, 0, 500, 600)), (2, r(500, 0, 500, 600))], "nothing moves before the release");
+    assert_eq!(fills(&a.overlay), [(r(698, 0, 4, 600), SELECTION)], "the edge is drawn where it will go");
+    assert_eq!(a.cursor, Some("col-resize"));
+    wm.modifiers(0);
+    assert!(arrangement(&wm).pointer_held, "the drag keeps the pointer after the modifier is released");
+    mouse(&mut wm, (702.0, 300.0), false);
+    assert_eq!(placed(&wm), [(1, r(0, 0, 700, 600)), (2, r(700, 0, 300, 600))]);
+    let a = arrangement(&wm);
+    assert!(!a.pointer_held);
+    assert!(!wm.editing());
+}
+
+#[test]
+fn a_dragged_edge_snaps_to_halves_thirds_and_aligned_lines() {
+    let mut wm = wide(&[1, 2]);
+    wm.modifiers(LOGO);
+    drag_mouse(&mut wm, (500.0, 300.0), (656.0, 300.0));
+    assert_eq!(placed(&wm)[0].1.w, 667, "two thirds");
+    drag_mouse(&mut wm, (667.0, 300.0), (510.0, 300.0));
+    assert_eq!(placed(&wm)[0].1.w, 500, "a half");
+    drag_mouse(&mut wm, (500.0, 300.0), (580.0, 300.0));
+    assert_eq!(placed(&wm)[0].1.w, 580, "free between the snaps");
+    let mut wm = wide_grid();
+    wm.modifiers(LOGO);
+    drag_mouse(&mut wm, (500.0, 150.0), (620.0, 150.0));
+    drag_mouse(&mut wm, (500.0, 450.0), (610.0, 450.0));
+    let p = placed(&wm);
+    assert_eq!((p[0].1.w, p[3].1.w), (620, 620), "the lower edge lines up with the upper one");
+}
+
+#[test]
+fn modifier_shift_drag_moves_the_whole_line() {
+    let mut wm = wide_grid();
+    wm.modifiers(LOGO | SHIFT);
+    drag_mouse(&mut wm, (500.0, 150.0), (700.0, 150.0));
+    let p = placed(&wm);
+    assert_eq!((p[0].1, p[3].1), (r(0, 0, 700, 300), r(0, 300, 700, 300)));
+}
+
+#[test]
+fn keyboard_resizing_stops_at_halves_and_thirds() {
+    let mut wm = two();
+    focus(&mut wm, 1);
+    wm.switch(Dir::Right);
+    let mut widths = vec![];
+    for dir in [Dir::Right, Dir::Right, Dir::Right, Dir::Left, Dir::Left, Dir::Left] {
+        wm.rearrange(dir, 10);
+        widths.push(placed(&wm)[0].1.w);
+    }
+    assert_eq!(widths, [60, 67, 77, 67, 57, 50]);
+}
+
+#[test]
+fn dragging_a_window_onto_another_swaps_them() {
+    let mut wm = wide(&[1, 2]);
+    wm.modifiers(LOGO);
+    hover(&mut wm, (250.0, 300.0));
+    mouse(&mut wm, (250.0, 300.0), true);
+    hover(&mut wm, (750.0, 300.0));
+    let a = arrangement(&wm);
+    assert_eq!(a.cursor, Some("grabbing"));
+    assert!(fills(&a.overlay).contains(&(r(500, 0, 500, 4), SELECTION)), "the target is framed");
+    assert_eq!(wm.focused(), Some(WindowId(1)), "the dragged window keeps the focus");
+    mouse(&mut wm, (750.0, 300.0), false);
+    assert_eq!(placed(&wm), [(1, r(500, 0, 500, 600)), (2, r(0, 0, 500, 600))]);
+    assert_eq!(wm.focused(), Some(WindowId(1)));
+}
+
+#[test]
+fn dropping_a_window_on_another_output_moves_it_there() {
+    let mut wm = wide(&[]);
+    let a = Output { id: 1, full: r(0, 0, 1000, 600), usable: r(0, 0, 1000, 600), workspaces: vec![1] };
+    let b = Output { id: 2, full: r(1000, 0, 500, 600), usable: r(1000, 0, 500, 600), workspaces: vec![6] };
+    wm.outputs_changed(&[a, b]);
+    add(&mut wm, &[1, 2]);
+    wm.modifiers(LOGO);
+    drag_mouse(&mut wm, (250.0, 300.0), (1250.0, 300.0));
+    assert_eq!(placed(&wm), [(1, r(1000, 0, 500, 600)), (2, r(0, 0, 1000, 600))]);
+    assert_eq!(wm.focused(), Some(WindowId(1)));
+}
+
+#[test]
+fn dragging_in_the_picker_picks_a_region() {
+    let mut wm = wide(&[1, 2]);
+    wm.pick(Some(Pick::Source { region: true }));
+    assert!(arrangement(&wm).pointer_held, "the picker has the pointer");
+    assert_eq!(arrangement(&wm).cursor, Some("crosshair"));
+    hover(&mut wm, (100.0, 100.0));
+    assert_eq!(picked(mouse(&mut wm, (100.0, 100.0), true)), []);
+    hover(&mut wm, (300.0, 250.0));
+    let frame = edges(r(100, 100, 200, 150), 2).map(|r| (r, SELECTION)).to_vec();
+    assert_eq!(fills(&arrangement(&wm).overlay), frame, "only the region is framed");
+    assert_eq!(picked(mouse(&mut wm, (300.0, 250.0), false)), [Some(Picked::Region(r(100, 100, 200, 150)))]);
+}
+
+#[test]
+fn a_click_in_the_picker_still_picks_the_window() {
+    let mut wm = wide(&[1, 2]);
+    wm.pick(Some(Pick::Source { region: true }));
+    hover(&mut wm, (750.0, 300.0));
+    assert_eq!(picked(mouse(&mut wm, (750.0, 300.0), true)), []);
+    hover(&mut wm, (752.0, 301.0));
+    assert_eq!(picked(mouse(&mut wm, (752.0, 301.0), false)), [Some(Picked::Window(WindowId(2)))]);
+    wm.pick(Some(Pick::Source { region: false }));
+    assert_eq!(picked(mouse(&mut wm, (250.0, 300.0), true)), [Some(Picked::Window(WindowId(1)))], "on press");
 }

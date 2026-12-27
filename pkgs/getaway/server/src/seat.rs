@@ -565,9 +565,14 @@ fn hover(st: &mut State, x: f64, y: f64, moved: bool) {
         },
     };
     st.seat.hit = at;
+    if hit.is_none() {
+        let held = st.shell.target.pointer_held && !session_lock::locked(st);
+        let cursor = Cursor::Named(st.shell.target.cursor.filter(|_| held).unwrap_or("default"));
+        st.render_dirty |= std::mem::replace(&mut st.cursor, cursor) != cursor;
+    }
     if moved && !session_lock::locked(st) {
         let mut cx = wm::Cx::default();
-        st.shell.dirty |= st.policy.wm().pointer(at, &mut cx);
+        st.shell.dirty |= st.policy.wm().pointer(at, (x, y), &mut cx);
         st.run(cx);
     }
     let Some((focus, sx, sy)) = hit else { return };
@@ -666,7 +671,8 @@ pub fn button(st: &mut State, button: u32, pressed: bool) {
             click(st);
         }
         let mut cx = wm::Cx::default();
-        let consumed = st.policy.wm().button(st.seat.hit, button, pressed, &mut cx);
+        let at = st.seat.pointer.unwrap_or_default();
+        let consumed = st.policy.wm().button(st.seat.hit, at, button, pressed, &mut cx);
         st.shell.dirty = true;
         st.run(cx);
         if consumed && pressed {

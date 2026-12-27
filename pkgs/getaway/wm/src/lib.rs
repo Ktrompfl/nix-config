@@ -62,6 +62,7 @@ pub struct Arrangement {
     pub pointer: Option<Rect>,
     pub warps: u64,
     pub pointer_held: bool,
+    pub cursor: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,10 +101,10 @@ pub trait WindowManager {
     fn bell(&mut self, _w: WindowId) {}
     fn pick(&mut self, _pick: Option<Pick>) {}
     fn fullscreen(&mut self, _w: WindowId, _on: bool, _output: Option<OutputId>) {}
-    fn pointer(&mut self, _at: Hit, _cx: &mut Cx) -> bool {
+    fn pointer(&mut self, _at: Hit, _pos: (f64, f64), _cx: &mut Cx) -> bool {
         false
     }
-    fn button(&mut self, _at: Hit, _button: u32, _pressed: bool, _cx: &mut Cx) -> bool {
+    fn button(&mut self, _at: Hit, _pos: (f64, f64), _button: u32, _pressed: bool, _cx: &mut Cx) -> bool {
         false
     }
     fn workspaces(&self) -> Vec<WorkspaceInfo> {
@@ -130,7 +131,7 @@ pub enum Request {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
-    Source,
+    Source { region: bool },
     Point,
 }
 
@@ -140,6 +141,7 @@ pub enum Picked {
     Workspace(String),
     Output(OutputId),
     Point,
+    Region(Rect),
 }
 
 pub const PICK_MODE: &str = "pick";

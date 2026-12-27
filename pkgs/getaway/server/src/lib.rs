@@ -367,7 +367,7 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
                 CHILD => xwayland::reap(st),
                 BACKEND => backend_readable = true,
                 picker::LISTENER => picker::accept(st),
-                picker::REQUEST => picker::finish(st, None),
+                picker::REQUEST => picker::readable(st),
                 SIGNALS => {
                     let (terminate, child) = st.signals.as_ref().map_or((false, false), sys::signals);
                     if child {

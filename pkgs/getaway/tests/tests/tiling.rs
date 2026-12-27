@@ -1349,7 +1349,7 @@ fn client_fullscreen_on_another_output_moves_the_window_there() {
 
 fn start_pick(comp: &Compositor, frame_at: (i32, i32)) -> std::thread::JoinHandle<String> {
     let socket = comp.socket.clone();
-    let picker = std::thread::spawn(move || server::pick(&socket).unwrap());
+    let picker = std::thread::spawn(move || server::pick(&socket, "output toplevel workspace region ").unwrap());
     let frame = headless::theme().border_focused & 0xffffff;
     let deadline = Instant::now() + Duration::from_secs(5);
     while rgb(comp, 1, frame_at) != frame {
@@ -1430,6 +1430,7 @@ fn a_picker_that_goes_away_ends_pick_mode() {
     let comp = Compositor::with(headless::user_config());
     let (mut a, _, right) = two_windows(&comp);
     let stream = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("pick")).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
     let frame = headless::theme().border_focused & 0xffffff;
     let deadline = Instant::now() + Duration::from_secs(5);
     while rgb(&comp, 1, (600, 1)) != frame {
@@ -1442,6 +1443,45 @@ fn a_picker_that_goes_away_ends_pick_mode() {
     press(&comp, k::LEFT);
     settle(&comp, &mut [&mut a]);
     assert_focus(&mut a, right);
+}
+
+fn start_point_pick(comp: &Compositor, a: &mut App) -> std::os::unix::net::UnixStream {
+    use std::io::Write;
+    let mut stream = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("pick")).unwrap();
+    stream.write_all(b"point ").unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    settle(comp, &mut [&mut *a]);
+    settle(comp, &mut [&mut *a]);
+    stream
+}
+
+fn reply(mut stream: std::os::unix::net::UnixStream) -> String {
+    let mut reply = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn picking_a_point_answers_where_the_pointer_clicked() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, _, _) = two_windows(&comp);
+    let stream = start_point_pick(&comp, &mut a);
+    comp.inputs(vec![motion(1, 100.5, 300.0), button(BTN_LEFT, true), button(BTN_LEFT, false)]);
+    assert_eq!(reply(stream), "point:100,300\n");
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(a.c.find(a.seat.pointer, "button").len(), 0, "the click went to the picker, not the window");
+}
+
+#[test]
+fn picking_a_point_shows_no_frame_and_enter_takes_the_pointer_position() {
+    let comp = Compositor::with(headless::user_config());
+    let (mut a, _, _) = two_windows(&comp);
+    comp.inputs(vec![motion(1, 700.0, 200.0)]);
+    let stream = start_point_pick(&comp, &mut a);
+    assert_ne!(rgb(&comp, 1, (600, 1)), headless::theme().border_focused & 0xffffff);
+    press(&comp, k::TAB);
+    press(&comp, k::ENTER);
+    assert_eq!(reply(stream), "point:700,200\n");
 }
 
 #[test]

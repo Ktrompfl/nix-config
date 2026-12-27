@@ -42,19 +42,6 @@ let
     '';
   };
 
-  getawayChooser = pkgs.writeShellApplication {
-    name = "blit-getaway-chooser";
-    runtimeInputs = [
-      pkgs.getaway
-      pkgs.slurp
-    ];
-    text = ''
-      case " ''${BLIT_TYPES:-} " in
-        *" point "*) slurp -p ;;
-        *) getaway --pick ;;
-      esac
-    '';
-  };
 in
 {
   # upstream's unit without Requisite=graphical-session.target: a portal still
@@ -75,7 +62,7 @@ in
 
   xdg.config.files."xdg-desktop-portal-blit/config".text = ''
     [getaway]
-    chooser=${lib.getExe getawayChooser}
+    chooser=${lib.getExe pkgs.getaway} --pick
 
     [jay]
     chooser=${lib.getExe jayChooser}

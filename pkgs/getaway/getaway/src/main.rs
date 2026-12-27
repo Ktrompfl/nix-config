@@ -23,7 +23,8 @@ fn main() {
 fn pick() -> Result<(), Box<dyn std::error::Error>> {
     let env = |name| std::env::var_os(name).ok_or(format!("{name} is not set"));
     let display = std::path::PathBuf::from(env("WAYLAND_DISPLAY")?);
-    let reply = server::pick(&std::path::PathBuf::from(env("XDG_RUNTIME_DIR")?).join(display))?;
+    let types = std::env::var("BLIT_TYPES").unwrap_or_default();
+    let reply = server::pick(&std::path::PathBuf::from(env("XDG_RUNTIME_DIR")?).join(display), &types)?;
     print!("{reply}");
     if reply.is_empty() {
         std::process::exit(1);

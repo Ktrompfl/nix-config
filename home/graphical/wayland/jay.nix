@@ -295,6 +295,7 @@ let
       "layer-shell"
     ];
     shikane = "head-manager";
+    slurp = "layer-shell";
     swayidle = "idle-notifier";
     swaylock = [
       "layer-shell"

@@ -68,15 +68,11 @@ decorations from it.
 
 ### TODO
 
-- Picker: `getaway --pick` only answers whole windows, workspaces and
-  outputs. Add a region mode (drag a rectangle, answer
-  `region:<x>,<y>,<w>,<h>` in logical layout coordinates) and a point mode
-  (answer `point:<x>,<y>`). xdg-desktop-portal-blit already crops screenshots
-  to regions and offers `region` in `BLIT_TYPES` for screenshots
-  only, so the picker should allow regions only when that variable lists
-  them. PickColor asks for `point` alone; until the picker has a point
-  mode, the chooser in home/graphical/wayland/portal.nix runs `slurp -p`
-  for it.
+- Picker: `getaway --pick` answers whole windows, workspaces and outputs,
+  and a point (`point:<x>,<y>`) when `BLIT_TYPES` asks for one alone
+  (PickColor). Add a region mode (drag a rectangle, answer
+  `region:<x>,<y>,<w>,<h>` in logical layout coordinates), offered only
+  when `BLIT_TYPES` lists `region`.
 
 ### Missing protocols in scope
 

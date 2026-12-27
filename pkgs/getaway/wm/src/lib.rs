@@ -98,7 +98,7 @@ pub trait WindowManager {
     }
     fn focus(&mut self, w: WindowId, cause: Cause);
     fn bell(&mut self, _w: WindowId) {}
-    fn pick(&mut self, _on: bool) {}
+    fn pick(&mut self, _pick: Option<Pick>) {}
     fn fullscreen(&mut self, _w: WindowId, _on: bool, _output: Option<OutputId>) {}
     fn pointer(&mut self, _at: Hit, _cx: &mut Cx) -> bool {
         false
@@ -128,11 +128,18 @@ pub enum Request {
     Pick(Option<Picked>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Source,
+    Point,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Picked {
     Window(WindowId),
     Workspace(String),
     Output(OutputId),
+    Point,
 }
 
 pub const PICK_MODE: &str = "pick";
@@ -274,7 +281,7 @@ impl<W> Bindings<W> {
 pub trait Policy {
     fn wm(&mut self) -> &mut dyn WindowManager;
     fn key(&mut self, mods: Mods, keysym: Keysym, restrict: Restrict, cx: &mut Cx) -> Option<bool>;
-    fn pick(&mut self, on: bool);
+    fn pick(&mut self, pick: Option<Pick>);
 }
 
 pub struct Shell<W> {
@@ -294,9 +301,9 @@ impl<W: WindowManager> Policy for Shell<W> {
         &mut self.wm
     }
 
-    fn pick(&mut self, on: bool) {
-        self.mode = on.then_some(PICK_MODE);
-        self.wm.pick(on);
+    fn pick(&mut self, pick: Option<Pick>) {
+        self.mode = pick.map(|_| PICK_MODE);
+        self.wm.pick(pick);
     }
 
     fn key(&mut self, mods: Mods, keysym: Keysym, restrict: Restrict, cx: &mut Cx) -> Option<bool> {

@@ -3,7 +3,7 @@
 use geom::Rect;
 use std::collections::HashMap;
 use wm::{
-    Arrangement, Cause, Cx, Deco, Dir, Hit, Mods, Output, OutputId, Picked, Placed, Theme, WindowId, WindowInfo,
+    Arrangement, Cause, Cx, Deco, Dir, Hit, Mods, Output, OutputId, Pick, Picked, Placed, Theme, WindowId, WindowInfo,
     WindowManager, WorkspaceInfo,
 };
 
@@ -527,6 +527,7 @@ enum Picking {
     Window,
     Workspace,
     Output,
+    Point,
 }
 
 pub struct TileWm {
@@ -593,7 +594,10 @@ impl TileWm {
     pub fn pick_toggle(&mut self, forward: bool) {
         const ORDER: [Picking; 3] = [Picking::Window, Picking::Workspace, Picking::Output];
         let step = if forward { 1 } else { ORDER.len() - 1 };
-        let next = |p| ORDER[(ORDER.iter().position(|&o| o == p).unwrap_or(0) + step) % ORDER.len()];
+        let next = |p| match ORDER.iter().position(|&o| o == p) {
+            Some(i) => ORDER[(i + step) % ORDER.len()],
+            None => p,
+        };
         self.picking = self.picking.map(next);
     }
 
@@ -602,6 +606,7 @@ impl TileWm {
             Picking::Window => self.focused().map(Picked::Window),
             Picking::Workspace => Some(Picked::Workspace(self.active.to_string())),
             Picking::Output => self.focused_output().map(Picked::Output),
+            Picking::Point => Some(Picked::Point),
         }
     }
 
@@ -1001,6 +1006,7 @@ impl TileWm {
         let rect = match self.picking {
             Some(Picking::Workspace) => Some(output.usable),
             Some(Picking::Output) => Some(output.full),
+            Some(Picking::Point) => None,
             _ => rect,
         };
         if let Some(r) = rect.filter(|_| self.held || self.picking.is_some()) {
@@ -1147,9 +1153,12 @@ impl WindowManager for TileWm {
         true
     }
 
-    fn pick(&mut self, on: bool) {
+    fn pick(&mut self, pick: Option<Pick>) {
         self.spaces[self.active].sel = None;
-        self.picking = on.then_some(Picking::Window);
+        self.picking = pick.map(|p| match p {
+            Pick::Source => Picking::Window,
+            Pick::Point => Picking::Point,
+        });
     }
 
     fn workspaces(&self) -> Vec<WorkspaceInfo> {

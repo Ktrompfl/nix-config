@@ -645,6 +645,7 @@ fn the_picker_frame_is_drawn_above_a_bar() {
     settle(&comp, &mut [&mut a]);
     assert_eq!(rgb(&comp, 1, (400, 1)), YELLOW & 0xffffff);
     let _picker = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("pick")).unwrap();
+    _picker.shutdown(std::net::Shutdown::Write).unwrap();
     let frame = headless::theme().border_focused & 0xffffff;
     let deadline = Instant::now() + Duration::from_secs(5);
     while rgb(&comp, 1, (1, 300)) != frame {

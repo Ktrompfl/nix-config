@@ -140,6 +140,7 @@ let
       max_columns = 128;
       max_lines = 64;
     };
+    restore_on_startup = "launchpad";
     semantic_tokens = "combined";
     show_signature_help_after_edits = true;
     show_whitespaces = "selection";

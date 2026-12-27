@@ -887,7 +887,7 @@ impl TileWm {
 
     fn output_towards(&self, dir: Dir) -> Option<OutputId> {
         let from = self.output(self.focused_output()?)?.full;
-        wm::neighbor(from, dir, self.outputs.iter().map(|o| (o.id, o.full)))
+        neighbor(from, dir, self.outputs.iter().map(|o| (o.id, o.full)))
     }
 
     fn usable(&self, workspace: usize) -> Rect {
@@ -1011,7 +1011,7 @@ impl TileWm {
         };
         if let Some(r) = rect.filter(|_| self.held || self.picking.is_some()) {
             let color = self.theme.border_focused;
-            out.overlay.extend(wm::edges(r, self.highlight()).map(|edge| Deco::Fill(edge, color)));
+            out.overlay.extend(edges(r, self.highlight()).map(|edge| Deco::Fill(edge, color)));
         }
     }
 
@@ -1199,4 +1199,28 @@ impl WindowManager for TileWm {
         out.warps = self.warps;
         out.pointer_held = self.held;
     }
+}
+
+fn neighbor<T>(from: Rect, dir: Dir, candidates: impl IntoIterator<Item = (T, Rect)>) -> Option<T> {
+    let (fx, fy) = from.center();
+    let distance = |r: Rect| {
+        let (x, y) = r.center();
+        let (along, across) = match dir {
+            Dir::Left => (fx - x, y - fy),
+            Dir::Right => (x - fx, y - fy),
+            Dir::Up => (fy - y, x - fx),
+            Dir::Down => (y - fy, x - fx),
+        };
+        (along > 0).then_some(along + 2 * across.abs())
+    };
+    candidates.into_iter().filter_map(|(w, r)| Some((distance(r)?, w))).min_by_key(|c| c.0).map(|(_, w)| w)
+}
+
+pub fn edges(r: Rect, width: i32) -> [Rect; 4] {
+    [
+        Rect { h: width, ..r },
+        Rect { y: r.bottom() - width, h: width, ..r },
+        Rect { w: width, ..r },
+        Rect { x: r.right() - width, w: width, ..r },
+    ]
 }

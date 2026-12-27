@@ -334,36 +334,3 @@ fn find<W>(b: &Bindings<W>, mods: Mods, keysym: Keysym, restrict: Restrict, alwa
     };
     b.keys.iter().find(|b| (b.mods, b.keysym) == (mods, keysym) && allowed(b))
 }
-
-pub fn split(r: Rect, weights: &[f64], i: usize, horizontal: bool) -> Rect {
-    let total: f64 = weights.iter().sum();
-    let edge = |len: i32, upto: usize| (f64::from(len) * weights[..upto].iter().sum::<f64>() / total).round() as i32;
-    match horizontal {
-        true => Rect::new(r.x + edge(r.w, i), r.y, edge(r.w, i + 1) - edge(r.w, i), r.h),
-        false => Rect::new(r.x, r.y + edge(r.h, i), r.w, edge(r.h, i + 1) - edge(r.h, i)),
-    }
-}
-
-pub fn neighbor<T>(from: Rect, dir: Dir, candidates: impl IntoIterator<Item = (T, Rect)>) -> Option<T> {
-    let (fx, fy) = from.center();
-    let distance = |r: Rect| {
-        let (x, y) = r.center();
-        let (along, across) = match dir {
-            Dir::Left => (fx - x, y - fy),
-            Dir::Right => (x - fx, y - fy),
-            Dir::Up => (fy - y, x - fx),
-            Dir::Down => (y - fy, x - fx),
-        };
-        (along > 0).then_some(along + 2 * across.abs())
-    };
-    candidates.into_iter().filter_map(|(w, r)| Some((distance(r)?, w))).min_by_key(|c| c.0).map(|(_, w)| w)
-}
-
-pub fn edges(r: Rect, width: i32) -> [Rect; 4] {
-    [
-        Rect { h: width, ..r },
-        Rect { y: r.bottom() - width, h: width, ..r },
-        Rect { w: width, ..r },
-        Rect { x: r.right() - width, w: width, ..r },
-    ]
-}

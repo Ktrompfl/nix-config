@@ -654,7 +654,7 @@ fn an_empty_workspace_is_framed_inside_the_bar_while_the_modifier_is_held() {
     wm.outputs_changed(&[Output { id: 1, full: r(0, 0, 100, 100), usable, workspaces: vec![1] }]);
     assert_eq!(arrangement(&wm).overlay, []);
     wm.modifiers(LOGO);
-    let frame = wm::edges(usable, 4).map(|r| (r, FOCUSED)).to_vec();
+    let frame = edges(usable, 4).map(|r| (r, FOCUSED)).to_vec();
     assert_eq!(fills(&arrangement(&wm).overlay), frame, "around the usable area, leaving the bar out");
 }
 

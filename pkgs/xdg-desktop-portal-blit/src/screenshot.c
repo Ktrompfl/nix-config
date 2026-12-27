@@ -32,6 +32,7 @@ struct shot {
 	struct pick *pick;
 	sd_event_source *timeout;
 	struct rect bounds;
+	bool color;
 	size_t count;
 	struct part *parts;
 };
@@ -60,7 +61,9 @@ static void shot_free(struct shot *shot) {
 }
 
 static void finish(struct shot *shot, uint32_t response, const char *uri) {
-	if (uri) {
+	if (shot->color) {
+		sd_bus_reply_method_return(shot->call, "ua{sv}", response, 0);
+	} else if (uri) {
 		sd_bus_reply_method_return(shot->call, "ua{sv}", response, 1, "uri", "s", uri);
 	} else {
 		sd_bus_reply_method_return(shot->call, "ua{sv}", response, 0);
@@ -284,6 +287,21 @@ static void part_constraints(void *data) {
 	capture_frame(part->capture, part->buffer);
 }
 
+static void reply_color(struct shot *shot) {
+	uint32_t width, height;
+	uint8_t *rows = compose(shot, &width, &height);
+	if (!rows) {
+		say(LOG_ERROR, "cannot read the picked color");
+		finish(shot, FAILED, NULL);
+		return;
+	}
+	double r = rows[1] / 255.0, g = rows[2] / 255.0, b = rows[3] / 255.0;
+	free(rows);
+	say(LOG_INFO, "picked the color %.3f %.3f %.3f", r, g, b);
+	sd_bus_reply_method_return(shot->call, "ua{sv}", SUCCESS, 1, "color", "(ddd)", r, g, b);
+	shot_free(shot);
+}
+
 static void part_ready(void *data, const struct frame *frame) {
 	struct part *part = data;
 	struct shot *shot = part->shot;
@@ -293,6 +311,10 @@ static void part_ready(void *data, const struct frame *frame) {
 		if (!shot->parts[i].done) {
 			return;
 		}
+	}
+	if (shot->color) {
+		reply_color(shot);
+		return;
 	}
 	char *uri = save(shot);
 	say(uri ? LOG_INFO : LOG_ERROR, "%s%s", uri ? "saved the screenshot " : "cannot save the screenshot", uri ? uri : "");
@@ -368,10 +390,27 @@ static void picked(void *data, struct target *target) {
 	} else if (target->kind == WORKSPACE && !workspace_shown(target->id)) {
 		say(LOG_WARNING, "workspace %s is hidden, and hidden workspaces have no image to capture", target->id);
 		finish(shot, FAILED, NULL);
-	} else if (target->kind == REGION) {
+	} else if (target->kind == REGION || target->kind == POINT) {
 		shoot_outputs(shot, target->region);
 	} else {
 		shoot(shot, target, &(struct rect){ 0 }, 1);
+	}
+}
+
+static void picked_point(void *data, struct target *target) {
+	struct shot *shot = data;
+	shot->pick = NULL;
+	request_unexport(&shot->request);
+	if (!target) {
+		finish(shot, CANCELLED, NULL);
+	} else if (target->kind != POINT && target->kind != REGION) {
+		say(LOG_WARNING, "the chooser answered %s, but picking a color needs a point", target->id);
+		finish(shot, FAILED, NULL);
+	} else if (!target_exists(target)) {
+		say(LOG_WARNING, "the picked point is on no output");
+		finish(shot, FAILED, NULL);
+	} else {
+		shoot_outputs(shot, (struct rect){ target->region.x, target->region.y, 1, 1 });
 	}
 }
 
@@ -406,9 +445,30 @@ static int screenshot(sd_bus_message *message, void *data, sd_bus_error *error) 
 	return 1;
 }
 
+static int pick_color(sd_bus_message *message, void *data, sd_bus_error *error) {
+	const char *handle, *app, *parent;
+	int r = sd_bus_message_read(message, "oss", &handle, &app, &parent);
+	if (r < 0 || (r = sd_bus_message_skip(message, "a{sv}")) < 0) {
+		return r;
+	}
+	struct shot *shot = calloc(1, sizeof(*shot));
+	if (!shot) {
+		return -ENOMEM;
+	}
+	shot->call = sd_bus_message_ref(message);
+	shot->color = true;
+	if (!(shot->pick = pick_start(KIND_POINT, false, picked_point, shot))) {
+		finish(shot, FAILED, NULL);
+	} else {
+		request_export(&shot->request, handle, abandon, shot);
+	}
+	return 1;
+}
+
 static const sd_bus_vtable screenshot_vtable[] = {
 	SD_BUS_VTABLE_START(0),
 	SD_BUS_METHOD("Screenshot", "ossa{sv}", "ua{sv}", screenshot, SD_BUS_VTABLE_UNPRIVILEGED),
+	SD_BUS_METHOD("PickColor", "ossa{sv}", "ua{sv}", pick_color, SD_BUS_VTABLE_UNPRIVILEGED),
 	SD_BUS_PROPERTY("version", "u", NULL, offsetof(struct properties, version), SD_BUS_VTABLE_PROPERTY_CONST),
 	SD_BUS_VTABLE_END,
 };

@@ -170,10 +170,14 @@ static bool restorable(struct session *session) {
 			restore->id = strdup(id);
 		}
 	}
-	return target_exists(restore);
+	return restore->kind != REGION && restore->kind != POINT && target_exists(restore);
 }
 
 static bool usable(struct target *target) {
+	if (target->kind == POINT) {
+		say(LOG_WARNING, "a point is no source for a screen cast");
+		return false;
+	}
 	if (target->kind == REGION && !region_to_output(target)) {
 		say(LOG_WARNING, "screen casts cannot crop to a region, only share whole outputs");
 		return false;

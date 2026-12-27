@@ -2,7 +2,7 @@ xdg-desktop-portal-blit(5)
 
 # NAME
 
-xdg-desktop-portal-blit - configuration of the blit screen cast and screenshot portal
+xdg-desktop-portal-blit - configuration of the blit screen cast, screenshot and color picker portal
 
 # DESCRIPTION
 
@@ -37,7 +37,8 @@ of _$XDG_CURRENT_DESKTOP_, then in *[default]*.
 
 The chooser reads the candidates on standard input, one per line: a target, a
 tab and a label. *BLIT_TYPES* lists the kinds of target it may answer with,
-out of *output*, *toplevel*, *workspace* and *region*. It prints one target
+out of *output*, *toplevel*, *workspace*, *region* and *point*; picking a
+color asks for a *point*. It prints one target
 and exits with status 0, and any other status cancels the request. Anything
 after a tab is ignored, so dmenu-like programs can print a candidate line as
 it is.
@@ -58,6 +59,10 @@ _x_,_y_ _width_*x*_height_
 	*slurp*(1) prints. A screen cast accepts a region only if it covers
 	exactly one output.
 
+*point:*_x_,_y_
+	A point in logical compositor coordinates, for picking a color. A region
+	answered instead picks its top left corner, so *slurp -p* works as is.
+
 *Monitor:* _name_++
 *Window:* _identifier_
 	The answers of choosers written for xdg-desktop-portal-wlr.
@@ -70,7 +75,7 @@ chooser=fuzzel --dmenu
 screenshots=~/Pictures/Screenshots
 
 [sway]
-chooser=slurp -o
+chooser=case $BLIT_TYPES in point*) slurp -p ;; *) slurp -o ;; esac
 ```
 
 # SEE ALSO

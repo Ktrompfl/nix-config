@@ -21,6 +21,7 @@ static const char *const kinds[] = {
 	[TOPLEVEL] = "toplevel",
 	[WORKSPACE] = "workspace",
 	[REGION] = "region",
+	[POINT] = "point",
 };
 
 static const struct {
@@ -49,8 +50,14 @@ static bool parse_region(const char *text, struct rect *rect) {
 	return rect->w > 0 && rect->h > 0;
 }
 
+static bool parse_point(const char *text, struct rect *rect) {
+	int end = 0;
+	*rect = (struct rect){ .w = 1, .h = 1 };
+	return sscanf(text, "%d,%d%n", &rect->x, &rect->y, &end) == 2 && !text[end];
+}
+
 static const char *payload(const char *text, enum kind *kind) {
-	for (enum kind k = OUTPUT; k <= REGION; k++) {
+	for (enum kind k = OUTPUT; k <= POINT; k++) {
 		size_t length = strlen(kinds[k]);
 		if (!strncmp(text, kinds[k], length) && text[length] == ':') {
 			*kind = k;
@@ -71,7 +78,8 @@ static const char *payload(const char *text, enum kind *kind) {
 bool target_parse(const char *text, struct target *target) {
 	struct target parsed = { 0 };
 	const char *rest = payload(text, &parsed.kind);
-	if (!*rest || (parsed.kind == REGION && !parse_region(rest, &parsed.region)) || !(parsed.id = strdup(rest))) {
+	if (!*rest || (parsed.kind == REGION && !parse_region(rest, &parsed.region))
+			|| (parsed.kind == POINT && !parse_point(rest, &parsed.region)) || !(parsed.id = strdup(rest))) {
 		return false;
 	}
 	target_move(target, &parsed);
@@ -83,6 +91,7 @@ char *target_string(const struct target *target) {
 	char *text;
 	int length = target->kind == REGION
 		? asprintf(&text, "region:%d,%d,%d,%d", r->x, r->y, r->w, r->h)
+		: target->kind == POINT ? asprintf(&text, "point:%d,%d", r->x, r->y)
 		: asprintf(&text, "%s:%s", kinds[target->kind], target->id);
 	return length < 0 ? NULL : text;
 }
@@ -119,11 +128,12 @@ static FILE *candidates(unsigned kinds, bool hidden) {
 static char *types(unsigned kinds) {
 	char *text;
 	kinds &= kinds_available();
-	return asprintf(&text, "%s%s%s%s%s", types_variable,
+	return asprintf(&text, "%s%s%s%s%s%s", types_variable,
 		kinds & KIND_OUTPUT ? "output " : "",
 		kinds & KIND_TOPLEVEL ? "toplevel " : "",
 		kinds & KIND_WORKSPACE ? "workspace " : "",
-		kinds & KIND_REGION ? "region " : "") < 0 ? NULL : text;
+		kinds & KIND_REGION ? "region " : "",
+		kinds & KIND_POINT ? "point " : "") < 0 ? NULL : text;
 }
 
 static char **environment(char *extra) {

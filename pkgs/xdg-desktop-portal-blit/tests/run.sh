@@ -70,6 +70,10 @@ shot() {
 	shot_response=$(awk '{ print $2 }' <<<"$reply")
 	shot_file=$(sed -n 's|.*"uri" s "file://\([^"]*\)".*|\1|p' <<<"$reply")
 }
+pick() {
+	busctl --user call org.freedesktop.impl.portal.desktop.blit /org/freedesktop/portal/desktop \
+		org.freedesktop.impl.portal.Screenshot PickColor 'ossa{sv}' /r/pick$RANDOM app "" 0
+}
 png_size() { od -An -tu1 -j16 -N8 "$1" | awk '{ print $3 * 256 + $4 "x" $7 * 256 + $8 }'; }
 gone() { ! busctl --user introspect org.freedesktop.impl.portal.desktop.blit "$1" >/dev/null 2>&1; }
 
@@ -150,6 +154,8 @@ chooser 'echo region:0,0,800,600'
 [ "$(field target "$("$client")")" = output:HEADLESS-1 ]; check "a region covering an output casts that output"
 chooser 'echo region:0,0,10,10'
 [ "$(field selected "$("$client")")" = 2 ]; check "a partial region is refused"
+chooser 'echo point:10,10'
+[ "$(field selected "$("$client")")" = 2 ]; check "a point is refused"
 configure '[other]' 'chooser=echo output:HEADLESS-1'
 [ "$(field selected "$("$client")")" = 2 ]; check "a desktop without a chooser fails"
 configure '[sway]' 'chooser=exit 1' '[default]' 'chooser=echo output:HEADLESS-1'
@@ -194,6 +200,23 @@ shot true
 [ "$shot_response" = 0 ] && [ "$(dirname "$shot_file")" = "$temporary" ] && [ ! -e "$temporary/screenshot-old123.png" ] \
 	&& [ -e "$temporary/screenshot-new123.png" ] && [ -e "$temporary/notes.png" ]; check "old screenshots are removed from the runtime directory"
 [ -e "$work/shots/screenshot-old123.png" ]; check "a configured directory is never cleaned"
+
+echo "colors"
+chooser "echo point:60,60; echo \"\$BLIT_TYPES\" >$work/types"
+out=$(pick)
+[ "$out" = 'ua{sv} 0 1 "color" (ddd) 1 0 0' ] && [ "$(cat "$work/types")" = "point " ]; check "a point's color is picked"
+chooser "echo '700,550 1x1'"
+out=$(pick)
+[ "$out" = 'ua{sv} 0 1 "color" (ddd) 0 1 0' ]; check "slurp's point format is accepted"
+chooser 'echo output:HEADLESS-1'
+out=$(pick)
+[ "$out" = 'ua{sv} 2 0' ]; check "a source that is no point fails"
+chooser 'echo point:5000,5000'
+out=$(pick)
+[ "$out" = 'ua{sv} 2 0' ]; check "a point on no output fails"
+chooser 'exit 1'
+out=$(pick)
+[ "$out" = 'ua{sv} 1 0' ]; check "a cancelled chooser cancels"
 
 echo "portal"
 kill -0 $portal_pid; check "the portal is still running"

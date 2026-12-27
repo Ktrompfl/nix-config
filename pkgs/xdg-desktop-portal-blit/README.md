@@ -7,6 +7,7 @@ backend for screen casts and screenshots on Wayland compositors with
 - Screen casts of outputs and windows over PipeWire, zero-copy with dmabuf,
   with damage and cursor metadata
 - Screenshots of the desktop, a window or a region
+- Picking the color of a point on the screen
 - Any program can pick the source: fuzzel, slurp, a script, …
 
 Workspaces can be shared too, with compositors that implement

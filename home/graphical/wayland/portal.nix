@@ -6,6 +6,7 @@ let
       jay
       jq
       fuzzel
+      slurp
     ];
     text = ''
       offers() {
@@ -33,9 +34,25 @@ let
         window
       elif offers output; then
         screen
+      elif offers point; then
+        slurp -p
       else
         exit 1
       fi
+    '';
+  };
+
+  getawayChooser = pkgs.writeShellApplication {
+    name = "blit-getaway-chooser";
+    runtimeInputs = [
+      pkgs.getaway
+      pkgs.slurp
+    ];
+    text = ''
+      case " ''${BLIT_TYPES:-} " in
+        *" point "*) slurp -p ;;
+        *) getaway --pick ;;
+      esac
     '';
   };
 in
@@ -58,7 +75,7 @@ in
 
   xdg.config.files."xdg-desktop-portal-blit/config".text = ''
     [getaway]
-    chooser=${lib.getExe pkgs.getaway} --pick
+    chooser=${lib.getExe getawayChooser}
 
     [jay]
     chooser=${lib.getExe jayChooser}

@@ -11,13 +11,14 @@
 
 struct ext_image_copy_capture_session_v1;
 
-enum kind { OUTPUT, TOPLEVEL, WORKSPACE, REGION };
+enum kind { OUTPUT, TOPLEVEL, WORKSPACE, REGION, POINT };
 
 enum {
 	KIND_OUTPUT = 1 << OUTPUT,
 	KIND_TOPLEVEL = 1 << TOPLEVEL,
 	KIND_WORKSPACE = 1 << WORKSPACE,
 	KIND_REGION = 1 << REGION,
+	KIND_POINT = 1 << POINT,
 };
 
 enum cursor_mode { CURSOR_HIDDEN = 1, CURSOR_EMBEDDED = 2, CURSOR_METADATA = 4 };

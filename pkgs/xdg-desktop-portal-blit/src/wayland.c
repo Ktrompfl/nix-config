@@ -343,7 +343,7 @@ unsigned kinds_available(void) {
 		return 0;
 	}
 	return (portal.output_sources ? KIND_OUTPUT : 0)
-		| (portal.output_sources && portal.xdg_outputs ? KIND_REGION : 0)
+		| (portal.output_sources && portal.xdg_outputs ? KIND_REGION | KIND_POINT : 0)
 		| (portal.toplevel_sources && portal.toplevel_list ? KIND_TOPLEVEL : 0)
 		| (portal.workspace_sources && portal.workspace_manager ? KIND_WORKSPACE : 0);
 }
@@ -443,7 +443,8 @@ bool target_exists(const struct target *target) {
 		return handle_find(&portal.toplevels, target->id);
 	case WORKSPACE:
 		return handle_find(&portal.workspaces, target->id);
-	case REGION:;
+	case REGION:
+	case POINT:;
 		struct output *output;
 		wl_list_for_each(output, &portal.outputs, link) {
 			if (rect_overlaps(output->logical, target->region)) {

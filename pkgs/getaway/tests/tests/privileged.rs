@@ -1,5 +1,5 @@
-use backend::Mode;
 use getaway_tests::{headless::output_info, *};
+use kms::Mode;
 use std::{
     os::fd::{AsFd, OwnedFd},
     time::{Duration, Instant},
@@ -290,7 +290,7 @@ fn change(comp: &Compositor, info: OutputInfo) {
 
 #[test]
 fn privileged_globals_are_hidden_from_unprivileged_clients() {
-    let comp = Compositor::with(Options { caps: |_| 0, ..Default::default() });
+    let comp = Compositor::with(Options { caps: &[], ..Default::default() });
     let c = comp.connect();
     for interface in PRIVILEGED {
         assert!(c.global(interface).is_none(), "{interface} is advertised without privileges");
@@ -307,7 +307,7 @@ fn privileged_globals_cannot_be_bound_by_guessing_their_names() {
         let c = comp.connect();
         PRIVILEGED.iter().map(|i| c.globals.iter().find(|g| g.1 == *i).expect("advertised").clone()).collect()
     };
-    let comp = Compositor::with(Options { caps: |_| 0, ..Default::default() });
+    let comp = Compositor::with(Options { caps: &[], ..Default::default() });
     for (name, interface, version) in names {
         let mut c = comp.connect();
         bind_global(&mut c, name, &interface, version);
@@ -319,7 +319,7 @@ fn privileged_globals_cannot_be_bound_by_guessing_their_names() {
 
 #[test]
 fn partial_privileges_expose_only_the_granted_globals() {
-    let comp = Compositor::with(Options { caps: |_| server::caps::SCREENCOPY, ..Default::default() });
+    let comp = Compositor::with(Options { caps: &["screencopy"], ..Default::default() });
     let c = comp.connect();
     let shown: Vec<&str> = PRIVILEGED.into_iter().filter(|i| c.global(i).is_some()).collect();
     assert_eq!(
@@ -335,7 +335,7 @@ fn partial_privileges_expose_only_the_granted_globals() {
 
 #[test]
 fn unprivileged_clients_do_not_learn_about_toplevels_or_workspaces() {
-    let comp = Compositor::with(Options { caps: |_| 0, ..Default::default() });
+    let comp = Compositor::with(Options { caps: &[], ..Default::default() });
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let _w = titled_window(&mut c, &g, "secret", 0xff112233);
@@ -1448,6 +1448,8 @@ fn head_configuration_rejects_invalid_values() {
     head_error("set_custom_mode", args![0, 600, 0], false, "error.invalid_custom_mode");
     head_error("set_transform", args![8], false, "error.invalid_transform");
     head_error("set_scale", args![0.0], false, "error.invalid_scale");
+    head_error("set_scale", args![0.01], false, "error.invalid_scale");
+    head_error("set_scale", args![1000.0], false, "error.invalid_scale");
     head_error("set_adaptive_sync", args![2u32], false, "error.invalid_adaptive_sync_state");
 }
 
@@ -1794,7 +1796,7 @@ fn capture_sessions_survive_a_gpu_reset() {
     for _ in 0..3 {
         let _w = Window::new(&mut c, &g, 0xff0000ff);
         let frame = cap.frame(&mut c, session, &target, (800, 600));
-        comp.inject(backend::Event::GpuLost);
+        comp.inject(kms::Event::GpuLost);
         let _ = outcome(&mut c, frame);
         c.send(frame.id, "destroy", args![]);
         let _w = Window::new(&mut c, &g, 0xffff0000);
@@ -1803,7 +1805,7 @@ fn capture_sessions_survive_a_gpu_reset() {
         c.send(frame.id, "destroy", args![]);
     }
     assert_eq!(target.pixel((790, 590)), 0xff0000);
-    comp.inject(backend::Event::GpuLost);
+    comp.inject(kms::Event::GpuLost);
     let frame = cap.frame(&mut c, session, &target, (800, 600));
     assert_eq!(outcome(&mut c, frame), Ok(()), "a retry does not wait for the content to change");
 }

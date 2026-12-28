@@ -1047,6 +1047,15 @@ fn trusted_activation_focuses_a_visible_window() {
 }
 
 #[test]
+fn activation_tokens_cannot_be_guessed() {
+    let comp = Compositor::new();
+    let mut a = App::new(&comp);
+    let tokens = [activation_token(&mut a, None), activation_token(&mut a, None)];
+    assert!(tokens.iter().all(|t| t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit())), "{tokens:?}");
+    assert_ne!(tokens[0], tokens[1]);
+}
+
+#[test]
 fn untrusted_activation_does_not_steal_focus() {
     let comp = Compositor::new();
     let mut a = App::new(&comp);

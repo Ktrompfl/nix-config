@@ -1,6 +1,4 @@
-use geom::Rect;
 use wm::*;
-use wm_tiles::*;
 
 const SELECTION: Color = 7;
 const FOCUSED: Color = 2;
@@ -519,7 +517,7 @@ fn the_selected_edge_is_drawn_until_editing_ends() {
 fn focusing_another_window_or_opening_one_ends_editing() {
     let mut wm = two();
     edge(&mut wm, 1, Dir::Right);
-    assert!(wm.pointer(Hit::Window(WindowId(2)), (75.0, 50.0), &mut vec![]));
+    assert!(wm.pointer(Hit::Window(WindowId(2)), (75.0, 50.0)));
     assert!(!wm.editing());
     edge(&mut wm, 2, Dir::Left);
     add(&mut wm, &[3]);
@@ -599,9 +597,8 @@ fn activation_elsewhere_marks_urgent_until_focused() {
 #[test]
 fn hovering_focuses_windows() {
     let mut wm = two();
-    let mut requests = vec![];
-    assert!(!wm.pointer(Hit::Window(WindowId(2)), (75.0, 50.0), &mut requests));
-    assert!(wm.pointer(Hit::Window(WindowId(1)), (25.0, 50.0), &mut requests));
+    assert!(!wm.pointer(Hit::Window(WindowId(2)), (75.0, 50.0)));
+    assert!(wm.pointer(Hit::Window(WindowId(1)), (25.0, 50.0)));
     assert_eq!(wm.focused(), Some(WindowId(1)));
 }
 
@@ -684,8 +681,8 @@ fn only_explicit_commands_warp_the_pointer() {
         &|wm| wm.toggle_fullscreen(),
         &|wm| wm.activate_workspace("3"),
         &|wm| {
-            wm.pointer(Hit::Window(WindowId(2)), (75.0, 50.0), &mut vec![]);
-            wm.pointer(Hit::Output(2), (125.0, 50.0), &mut vec![]);
+            wm.pointer(Hit::Window(WindowId(2)), (75.0, 50.0));
+            wm.pointer(Hit::Output(2), (125.0, 50.0));
         },
     ];
     for f in quiet {
@@ -914,7 +911,7 @@ fn an_edge_takes_the_focus_and_the_pointer() {
         assert!(warps(&wm) > before, "the pointer follows the edge");
         assert_eq!(arrangement(&wm).pointer, wm.selection());
     }
-    assert!(wm.pointer(Hit::Window(WindowId(1)), (25.0, 50.0), &mut vec![]), "hovering a window takes the focus back");
+    assert!(wm.pointer(Hit::Window(WindowId(1)), (25.0, 50.0)), "hovering a window takes the focus back");
     assert!(!wm.editing());
     assert_eq!(wm.focused(), Some(WindowId(1)));
 }
@@ -1078,13 +1075,11 @@ fn hit_at(wm: &TileWm, (x, y): (f64, f64)) -> Hit {
 }
 
 fn hover(wm: &mut TileWm, at: (f64, f64)) -> bool {
-    wm.pointer(hit_at(wm, at), at, &mut vec![])
+    wm.pointer(hit_at(wm, at), at)
 }
 
-fn mouse(wm: &mut TileWm, at: (f64, f64), pressed: bool) -> Vec<Request> {
-    let mut requests = vec![];
-    wm.button(hit_at(wm, at), at, BTN, pressed, &mut requests);
-    requests
+fn mouse(wm: &mut TileWm, at: (f64, f64), pressed: bool) -> Response {
+    wm.button(hit_at(wm, at), at, BTN, pressed)
 }
 
 fn drag_mouse(wm: &mut TileWm, from: (f64, f64), to: (f64, f64)) {
@@ -1094,8 +1089,8 @@ fn drag_mouse(wm: &mut TileWm, from: (f64, f64), to: (f64, f64)) {
     mouse(wm, to, false);
 }
 
-fn picked(requests: Vec<Request>) -> Vec<Option<Picked>> {
-    requests.into_iter().filter_map(|r| if let Request::Pick(p) = r { Some(p) } else { None }).collect()
+fn picked(response: Response) -> Vec<Option<Picked>> {
+    if let Response::Picked(p) = response { vec![p] } else { vec![] }
 }
 
 #[test]
@@ -1133,7 +1128,7 @@ fn dragging_an_edge_previews_it_and_moves_it_on_release() {
     let mut wm = wide(&[1, 2]);
     wm.modifiers(LOGO);
     hover(&mut wm, (502.0, 300.0));
-    assert_eq!(mouse(&mut wm, (502.0, 300.0), true).len(), 0);
+    assert_eq!(picked(mouse(&mut wm, (502.0, 300.0), true)).len(), 0);
     hover(&mut wm, (702.0, 300.0));
     let a = arrangement(&wm);
     assert_eq!(placed(&wm), [(1, r(0, 0, 500, 600)), (2, r(500, 0, 500, 600))], "nothing moves before the release");

@@ -9,8 +9,9 @@ mod = "Super"
 # Holding this shows the focused window and lets the mouse move and resize.
 window-management-key = "Mod"
 
-# Start xwayland-satellite for X11 programs.
-xwayland = true
+# The X display that programs are told about. getaway-xwayland.socket starts
+# xwayland-satellite on :0 once something connects to it; "" turns X11 off.
+xwayland = ":0"
 
 # XKB names, see xkeyboard-config(7). Several layouts are separated by commas, like
 # their variants, and switched by an option such as "grp:win_space_toggle". Key

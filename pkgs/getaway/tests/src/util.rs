@@ -2,7 +2,7 @@ use crate::{
     args,
     client::{Client, Id},
 };
-use backend::InputEvent;
+use kms::InputEvent;
 use rustix::{
     fs::{MemfdFlags, ftruncate, memfd_create},
     mm::{MapFlags, ProtFlags, mmap, munmap},

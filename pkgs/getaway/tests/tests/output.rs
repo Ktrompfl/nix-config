@@ -131,7 +131,7 @@ fn geometry_reports_the_make_of_the_output() {
     let mut info = output_info(1, (800, 600));
     info.make = "ACME".into();
     info.model = "Display 3000".into();
-    comp.inject(backend::Event::Output(OutputEvent::Changed(info)));
+    comp.inject(kms::Event::Output(OutputEvent::Changed(info)));
     let mut c = comp.connect();
     let output = c.bind("wl_output", 4);
     c.wait(|e| e.is(output, "done"));

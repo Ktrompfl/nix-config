@@ -7,7 +7,7 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
-geom = { package = "getaway-geom", path = "../geom" }
+wm = { package = "getaway-wm", path = "../wm" }
 ash = "0.38"
 rustix.workspace = true
 log.workspace = true

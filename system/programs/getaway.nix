@@ -2,7 +2,6 @@
 {
   environment.systemPackages = with pkgs; [
     getaway
-    xwayland-satellite
   ];
 
   security = {
@@ -16,6 +15,8 @@
       capabilities = "cap_sys_nice+p";
     };
   };
+
+  systemd.packages = [ pkgs.getaway ];
 
   programs.dconf.enable = true;
 

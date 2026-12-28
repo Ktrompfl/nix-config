@@ -266,32 +266,25 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "env_logger",
- "getaway-server",
+ "getaway-gfx",
+ "getaway-kms",
+ "getaway-wire",
  "getaway-wm",
- "getaway-wm-tiles",
+ "kbvm",
+ "libc",
  "log",
  "rustix 1.1.6",
  "serde",
  "toml",
+ "xcursor",
 ]
-
-[[package]]
-name = "getaway-backend"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "getaway-geom"
-version = "0.1.0"
 
 [[package]]
 name = "getaway-gfx"
 version = "0.1.0"
 dependencies = [
  "ash",
- "getaway-geom",
+ "getaway-wm",
  "log",
  "rustix 1.1.6",
 ]
@@ -303,8 +296,8 @@ dependencies = [
  "drm",
  "drm-ffi",
  "gbm",
- "getaway-backend",
  "getaway-gfx",
+ "getaway-wm",
  "input",
  "libseat",
  "log",
@@ -313,36 +306,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "getaway-server"
-version = "0.1.0"
-dependencies = [
- "getaway-backend",
- "getaway-geom",
- "getaway-gfx",
- "getaway-kms",
- "getaway-wire",
- "getaway-wm",
- "kbvm",
- "libc",
- "log",
- "rustix 1.1.6",
- "serde",
- "xcursor",
-]
-
-[[package]]
 name = "getaway-tests"
 version = "0.1.0"
 dependencies = [
  "getaway",
- "getaway-backend",
- "getaway-geom",
  "getaway-gfx",
  "getaway-kms",
- "getaway-server",
  "getaway-wire",
  "getaway-wm",
- "getaway-wm-tiles",
  "log",
  "quick-xml",
  "rustix 1.1.6",
@@ -361,17 +332,8 @@ dependencies = [
 name = "getaway-wm"
 version = "0.1.0"
 dependencies = [
- "getaway-geom",
  "kbvm",
  "serde",
-]
-
-[[package]]
-name = "getaway-wm-tiles"
-version = "0.1.0"
-dependencies = [
- "getaway-geom",
- "getaway-wm",
 ]
 
 [[package]]

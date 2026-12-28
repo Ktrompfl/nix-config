@@ -4,7 +4,9 @@ use drm::{
     control::{Device as _, FbCmd2Flags, framebuffer, plane},
 };
 use gbm::{BufferObject, BufferObjectFlags, Format, Modifier};
+use gfx::{Op, Paint};
 use std::{collections::HashMap, os::fd::AsFd};
+use wm::Rect;
 
 pub struct ClientFb {
     pub framebuffer: framebuffer::Handle,
@@ -165,4 +167,73 @@ pub fn formats(card: &Card, plane: plane::Handle) -> Vec<(u32, u64)> {
         }
     }
     pairs
+}
+
+#[derive(Clone, Copy)]
+pub struct Client<'a> {
+    pub key: u64,
+    pub dmabuf: &'a gfx::Dmabuf,
+    pub at: (i32, i32),
+}
+
+#[derive(Clone, Copy)]
+pub enum Planes<'a> {
+    Scanout(Client<'a>),
+    Overlay(usize, Client<'a>),
+    Composed(&'static str),
+}
+
+pub type Layer<'a> = (Op, Option<(u64, &'a gfx::Dmabuf)>);
+
+const OVERLAY_MIN: i32 = 256 * 256;
+
+pub fn assign<'a>(layers: &[Layer<'a>], frame: gfx::Frame, can_overlay: impl Fn(Client) -> bool) -> Planes<'a> {
+    if frame.transform != 0 {
+        return Planes::Composed("output transformed");
+    }
+    let full = Rect::new(0, 0, frame.size.0, frame.size.1);
+    if let Some(client) = scanout(layers, full) {
+        return Planes::Scanout(client);
+    }
+    let mut why = "no dmabuf";
+    for (i, layer) in layers.iter().enumerate().rev() {
+        let Some(client) = client(layer) else { continue };
+        let Op { dst, clip, .. } = layer.0;
+        let (w, h) = client.dmabuf.size;
+        let covered = |l: &Layer| !l.0.area().intersect(dst).is_empty();
+        why = match () {
+            () if !whole(layer) => "transformed, cropped or translucent",
+            () if (dst.w, dst.h) != (w, h) => "scaled",
+            () if clip.intersect(dst) != dst => "clipped",
+            () if full.intersect(dst) != dst || dst == full => "off or covering the output",
+            () if layers[i + 1..].iter().any(covered) => "covered",
+            () if w * h < OVERLAY_MIN => "small",
+            () if !can_overlay(client) => "refused by the plane",
+            () => return Planes::Overlay(i, client),
+        };
+    }
+    Planes::Composed(why)
+}
+
+fn client<'a>(&(op, buffer): &Layer<'a>) -> Option<Client<'a>> {
+    buffer.map(|(key, dmabuf)| Client { key, dmabuf, at: (op.dst.x, op.dst.y) })
+}
+
+fn whole((op, buffer): &Layer) -> bool {
+    let Paint::Texture { source, transform: 0, .. } = op.paint else { return false };
+    op.opaque() && buffer.is_some_and(|(_, d)| source == [0.0, 0.0, f64::from(d.size.0), f64::from(d.size.1)])
+}
+
+fn scanout<'a>(layers: &[Layer<'a>], full: Rect) -> Option<Client<'a>> {
+    let (top, below) = layers.split_last()?;
+    let (client, dst) = (client(top)?, top.0.dst);
+    if !whole(top) || top.0.area() != dst || full.intersect(dst) != dst {
+        return None;
+    }
+    let black = |(op, _): &Layer| match op.paint {
+        Paint::Fill(color) if color & 0x00ff_ffff == 0 => true,
+        _ => dst.intersect(op.area()) == op.area(),
+    };
+    let unscaled = (dst.w, dst.h) == client.dmabuf.size;
+    (dst == full || unscaled && below.iter().all(black)).then_some(client)
 }

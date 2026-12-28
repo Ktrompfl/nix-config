@@ -548,7 +548,7 @@ fn deeply_nested_subsurfaces_do_not_crash_the_server() {
     let w = Window::new(&mut c, &g, RED);
     let buffer = g.shm.buffer(&mut c, (4, 4), GREEN);
     let mut parent = w.surface;
-    for i in 0..300 {
+    for i in 0..31 {
         let child = g.surface(&mut c);
         let sub = c.send(g.subcompositor, "get_subsurface", args![child, parent]);
         c.send(sub, "set_position", args![1, 1]);

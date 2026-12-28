@@ -1,16 +1,9 @@
 use log::Level;
-use std::{
-    fmt::Write as _,
-    io::{IsTerminal, Write},
-    os::{fd::AsFd, unix::net::UnixStream},
-};
+use std::{fmt::Write as _, io::Write};
 
-const JOURNAL: &str = "/run/systemd/journal/stdout";
-
-pub fn init(identifier: &str) {
-    let journal = on_journal() || std::io::stderr().is_terminal() && connect(identifier).is_ok();
+pub fn init() {
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    if journal {
+    if on_journal() {
         builder.format(|buf, r| buf.write_all(journal_record(r.level(), r.target(), &r.args().to_string()).as_bytes()));
     }
     builder.init();
@@ -36,13 +29,4 @@ fn on_journal() -> bool {
     let Some(stream) = std::env::var_os("JOURNAL_STREAM") else { return false };
     let Ok(stat) = rustix::fs::fstat(std::io::stderr()) else { return false };
     stream.to_str() == Some(&format!("{}:{}", stat.st_dev, stat.st_ino))
-}
-
-fn connect(identifier: &str) -> std::io::Result<()> {
-    let mut stream = UnixStream::connect(JOURNAL)?;
-    stream.write_all(format!("{identifier}\n\n6\n1\n0\n0\n0\n").as_bytes())?;
-    stream.shutdown(std::net::Shutdown::Read)?;
-    rustix::stdio::dup2_stdout(stream.as_fd())?;
-    rustix::stdio::dup2_stderr(stream.as_fd())?;
-    Ok(())
 }

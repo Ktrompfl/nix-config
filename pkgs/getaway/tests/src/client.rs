@@ -480,6 +480,11 @@ impl Client {
         self.try_wait(|e| e.is(callback, "done")).is_some()
     }
 
+    pub fn forget(&mut self) {
+        self.events.clear();
+        self.seen = 0;
+    }
+
     pub fn try_wait(&mut self, mut f: impl FnMut(&Event) -> bool) -> Option<usize> {
         let deadline = Instant::now() + TIMEOUT;
         let mut from = self.seen;

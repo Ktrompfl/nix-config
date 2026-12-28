@@ -16,7 +16,7 @@ const PRIVILEGED: [&str; 6] = [
 ];
 
 fn trusted() -> Compositor {
-    Compositor::with(Options { caps: |_| !0, ..Default::default() })
+    Compositor::with(Options { caps: headless::ALL, ..Default::default() })
 }
 
 struct Context {

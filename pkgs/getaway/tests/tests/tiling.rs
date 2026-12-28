@@ -549,12 +549,12 @@ fn workspace_on_another_output_is_focused_in_place() {
     assert_eq!(rgb(&comp, 2, (10, 10)), c24(BLUE));
 }
 
-fn split_workspaces(info: &OutputInfo) -> server::OutputConfig {
+fn split_workspaces(info: &OutputInfo) -> getaway::OutputConfig {
     let workspaces = match info.name.as_str() {
         "HEADLESS-1" => vec![1, 3],
         _ => vec![2, 4],
     };
-    server::OutputConfig { workspaces: Some(workspaces), ..Default::default() }
+    getaway::OutputConfig { workspaces: Some(workspaces), ..Default::default() }
 }
 
 #[test]
@@ -601,7 +601,6 @@ fn replugged_output_gets_its_configured_workspace_back() {
 }
 
 const DESK: &str = r##"
-xwayland = false
 theme = { background = "#000000", border-focused = "#8888ff", selection = "#ff8800", border-width = 0 }
 
 [outputs]
@@ -764,7 +763,7 @@ fn output_mode_change_retiles() {
 
 #[test]
 fn scaled_output_tiles_in_logical_pixels() {
-    let config = |_: &OutputInfo| server::OutputConfig { scale: Some(2.0), ..Default::default() };
+    let config = |_: &OutputInfo| getaway::OutputConfig { scale: Some(2.0), ..Default::default() };
     let comp = Compositor::with(Options { config, ..Default::default() });
     let (mut a, left, right) = two_windows(&comp);
     assert_eq!(a.cfg(left).size, (200, 300));
@@ -775,7 +774,7 @@ fn scaled_output_tiles_in_logical_pixels() {
 
 #[test]
 fn rotated_output_tiles_in_its_logical_orientation() {
-    let config = |_: &OutputInfo| server::OutputConfig { transform: Some(1), ..Default::default() };
+    let config = |_: &OutputInfo| getaway::OutputConfig { transform: Some(1), ..Default::default() };
     let comp = Compositor::with(Options { config, ..Default::default() });
     let (mut a, left, right) = two_windows(&comp);
     assert_eq!(a.cfg(left).size, (600, 400), "portrait outputs stack");
@@ -784,7 +783,7 @@ fn rotated_output_tiles_in_its_logical_orientation() {
 
 #[test]
 fn output_positions_decide_binding_directions() {
-    let config = |info: &OutputInfo| server::OutputConfig {
+    let config = |info: &OutputInfo| getaway::OutputConfig {
         position: Some(if info.id == 1 { (640, 0) } else { (0, 0) }),
         ..Default::default()
     };
@@ -1351,7 +1350,7 @@ fn start_pick(comp: &Compositor, frame_at: (i32, i32)) -> std::thread::JoinHandl
     let socket = comp.socket.clone();
     let picker = std::thread::spawn(move || {
         let args = ["pick", "output", "toplevel", "workspace", "region"].map(String::from);
-        server::request(&socket, &args).unwrap().unwrap_or_default()
+        getaway::request(&socket, &args).unwrap().unwrap_or_default()
     });
     let frame = headless::theme().border_focused & 0xffffff;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1579,7 +1578,7 @@ fn a_gpu_reset_restores_every_window_without_their_help() {
     assert_eq!(before, (c24(RED), c24(BLUE)));
     for _ in 0..3 {
         let after = comp.presented();
-        comp.inject(backend::Event::GpuLost);
+        comp.inject(kms::Event::GpuLost);
         comp.wait_presented(after);
         settle(&comp, &mut [&mut a]);
         assert_eq!((colors(&comp, 1), colors(&comp, 2)), (before, before));

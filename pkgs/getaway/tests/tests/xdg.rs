@@ -1117,6 +1117,22 @@ fn popup_is_shown_above_its_parent() {
 }
 
 #[test]
+fn popups_cannot_be_nested_without_limit() {
+    let comp = Compositor::new();
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let mut parent = parent_window(&mut c, &g).xdg_surface;
+    let p = Pos { rect: (0, 0, 10, 10), anchor: BOTTOM_RIGHT, gravity: BOTTOM_RIGHT, ..Default::default() };
+    for _ in 0..32 {
+        parent = Popup::new(&mut c, &g, Some(parent), p).xdg_surface;
+    }
+    c.ok();
+    Popup::new(&mut c, &g, Some(parent), p);
+    c.expect_error(g.wm_base, "xdg_wm_base", "error.invalid_popup_parent");
+    comp.alive_and_serving();
+}
+
+#[test]
 fn nested_popup_is_placed_relative_to_its_parent_popup() {
     let comp = Compositor::new();
     let mut c = comp.connect();
@@ -1537,99 +1553,6 @@ fn second_dialog_for_a_toplevel_is_already_used() {
     c.send(manager, "get_xdg_dialog", args![w.toplevel]);
     c.expect_error(manager, "xdg_wm_dialog_v1", "error.already_used");
     comp.alive_and_serving();
-}
-
-#[test]
-fn icon_manager_announces_done() {
-    let comp = Compositor::new();
-    let mut c = comp.connect();
-    let manager = c.bind_latest("xdg_toplevel_icon_manager_v1");
-    c.wait(|e| e.is(manager, "done"));
-}
-
-#[test]
-fn icons_are_accepted() {
-    let comp = Compositor::new();
-    let mut c = comp.connect();
-    let g = Globals::new(&mut c);
-    let manager = c.bind_latest("xdg_toplevel_icon_manager_v1");
-    let w = Window::new(&mut c, &g, RED);
-    let icon = c.send(manager, "create_icon", args![]);
-    c.send(icon, "set_name", args!["utilities-terminal"]);
-    let buffer = g.shm.buffer(&mut c, (16, 16), GREEN);
-    c.send(icon, "add_buffer", args![buffer, 1]);
-    c.send(manager, "set_icon", args![w.toplevel, icon]);
-    c.send(w.surface, "commit", args![]);
-    c.send(icon, "destroy", args![]);
-    c.send(manager, "set_icon", args![w.toplevel, None::<Id>]);
-    c.send(w.surface, "commit", args![]);
-    c.ok();
-}
-
-#[test]
-fn icon_is_immutable_once_set() {
-    let comp = Compositor::new();
-    let mut c = comp.connect();
-    let g = Globals::new(&mut c);
-    let manager = c.bind_latest("xdg_toplevel_icon_manager_v1");
-    let w = Window::new(&mut c, &g, RED);
-    let icon = c.send(manager, "create_icon", args![]);
-    c.send(icon, "set_name", args!["utilities-terminal"]);
-    c.send(manager, "set_icon", args![w.toplevel, icon]);
-    c.send(icon, "set_name", args!["other"]);
-    c.expect_error(icon, "xdg_toplevel_icon_v1", "error.immutable");
-    comp.alive_and_serving();
-}
-
-#[test]
-fn non_square_icon_buffer_is_invalid_buffer() {
-    let comp = Compositor::new();
-    let mut c = comp.connect();
-    let g = Globals::new(&mut c);
-    let manager = c.bind_latest("xdg_toplevel_icon_manager_v1");
-    let icon = c.send(manager, "create_icon", args![]);
-    let buffer = g.shm.buffer(&mut c, (16, 8), GREEN);
-    c.send(icon, "add_buffer", args![buffer, 1]);
-    c.expect_error(icon, "xdg_toplevel_icon_v1", "error.invalid_buffer");
-    comp.alive_and_serving();
-}
-
-#[test]
-fn icon_buffers_destroyed_before_the_icon_are_tolerated_as_wine_does() {
-    let comp = Compositor::new();
-    let mut c = comp.connect();
-    let g = Globals::new(&mut c);
-    let manager = c.bind_latest("xdg_toplevel_icon_manager_v1");
-    let w = Window::unmapped(&mut c, &g);
-    // wayland_surface_set_icon_buffer drops the old buffer while its icon is still alive, and
-    // wayland_surface_assign_icon replaces the icon only afterwards
-    let icon = c.send(manager, "create_icon", args![]);
-    let old = g.shm.buffer(&mut c, (16, 16), GREEN);
-    c.send(icon, "add_buffer", args![old, 1]);
-    c.send(manager, "set_icon", args![w.toplevel, icon]);
-    c.send(old, "destroy", args![]);
-    let new = g.shm.buffer(&mut c, (32, 32), GREEN);
-    c.send(manager, "set_icon", args![w.toplevel, None::<Id>]);
-    c.send(icon, "destroy", args![]);
-    let icon = c.send(manager, "create_icon", args![]);
-    c.send(icon, "add_buffer", args![new, 1]);
-    c.send(manager, "set_icon", args![w.toplevel, icon]);
-    sync(&mut c);
-    c.ok();
-}
-
-#[test]
-fn toplevel_tag_and_description_are_accepted() {
-    let comp = Compositor::new();
-    let mut c = comp.connect();
-    let g = Globals::new(&mut c);
-    let manager = c.bind_latest("xdg_toplevel_tag_manager_v1");
-    let w = Window::unmapped(&mut c, &g);
-    c.send(manager, "set_toplevel_tag", args![w.toplevel, "main"]);
-    c.send(manager, "set_toplevel_description", args![w.toplevel, "Main window"]);
-    let w = w.map(&mut c, &g, RED);
-    c.send(manager, "set_toplevel_tag", args![w.toplevel, "other"]);
-    c.ok();
 }
 
 #[test]

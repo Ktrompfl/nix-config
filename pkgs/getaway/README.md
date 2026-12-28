@@ -45,4 +45,34 @@ The file is the only configuration: nothing done with a command is saved. Output
 changed by `getaway mirror`, kanshi or shikane keep those changes across a
 reload, until getaway exits.
 
+## Design
+
+    wire      the protocol XML turned into types, senders and checked dispatch
+    wm        tiling: pure geometry and state, no I/O
+    gfx       rendering with Vulkan, dmabufs, fences
+    kms       displays, planes, input devices and the seat, behind `Backend`
+    getaway   the compositor: protocols, surfaces, input, outputs
+    tests     the compositor in-process, on a headless `Backend`
+
+Everything flows one way: **events → state → scene → layers → screen**. `serve`
+waits, runs the handler of each event, then calls `settle`, which brings
+everything derived up to date once.
+
+1. Derive, don't notify. A handler changes state and marks what is stale in
+   `Changed`; only `settle` acts on it.
+2. Every fact has one owner. `State` is made of parts (`shell`, `seat`, `gpu`,
+   `display`, ...) that own theirs; per-object state lives in the client's object.
+3. Declare what is regular, write what is not. Protocols, globals, clipboard
+   protocols, double-buffered state, settings and commands are tables or
+   generated.
+4. Check once, at the edge. Object types, coordinates and strings are checked
+   while decoding, so nothing behind it checks again.
+5. Three kinds of failure. A client's mistake disconnects that client, a
+   device's is logged and recovered from or the device is dropped, one at startup
+   exits. Nothing a client sends may panic.
+6. `unsafe` only in `gfx` and `getaway/src/sys.rs`.
+
+Color management would touch the pipelines in `gfx/src/vulkan.rs`, the plane
+properties in `kms` and one protocol file; other GPUs only `gfx` and `kms`.
+
 Development: `dev.sh`, [tests](tests/README.md) and [known issues](ISSUES.md).

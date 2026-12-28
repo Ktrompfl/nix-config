@@ -666,9 +666,9 @@ fn drag_pauses_pointer_events_and_restores_focus_afterwards() {
 }
 
 fn wheel() -> InputEvent {
-    InputEvent::Scroll(backend::Scroll {
-        source: backend::Scroll::WHEEL,
-        axes: [Some(backend::ScrollAxis { value: 10.0, value120: 120, inverted: false }), None],
+    InputEvent::Scroll(kms::Scroll {
+        source: kms::Scroll::WHEEL,
+        axes: [Some(kms::ScrollAxis { value: 10.0, value120: 120, inverted: false }), None],
     })
 }
 

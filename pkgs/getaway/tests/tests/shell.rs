@@ -335,6 +335,22 @@ fn margins_on_unanchored_edges_are_ignored() {
 }
 
 #[test]
+fn a_layer_of_absurd_size_is_configured_with_a_bounded_one() {
+    let comp = Compositor::new();
+    let mut c = comp.connect();
+    let g = Globals::new(&mut c);
+    let shell = layer_shell(&mut c);
+    let surface = g.surface(&mut c);
+    let layer = c.send(shell, "get_layer_surface", args![surface, None::<Id>, 2, "test"]);
+    c.send(layer, "set_size", args![u32::MAX, u32::MAX]);
+    c.send(layer, "set_margin", args![i32::MAX, i32::MAX, i32::MIN, i32::MIN]);
+    c.send(surface, "commit", args![]);
+    let configure = c.wait(|e| e.is(layer, "configure"));
+    assert_eq!((configure.uint(1), configure.uint(2)), (1 << 20, 1 << 20));
+    comp.alive_and_serving();
+}
+
+#[test]
 fn destroying_or_unmapping_a_layer_releases_its_zone() {
     let comp = Compositor::new();
     let mut c = comp.connect();

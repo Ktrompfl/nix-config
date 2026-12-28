@@ -1,17 +1,17 @@
-use backend::{InputEvent, Mode};
+use getaway::{Capability, config::Restrict};
 use getaway::{
     cli::{Action, Direction},
     config::{Chord, Config, DEFAULT},
-    desktop::Desktop,
 };
 use getaway_tests::{
     args,
     headless::{self, Compositor, Options, SETTINGS},
     util::{Globals, Seat, Window, key},
 };
-use server::{DeviceKind, InputDevice, KeymapNames, caps};
+use kms::Mode;
+use kms::{DeviceKind, InputDevice, KeymapNames};
 use std::time::{Duration, Instant};
-use wm::{ALT, CTRL, LOGO, Policy, Restrict, SHIFT, Trigger, key as sym};
+use wm::{ALT, CTRL, LOGO, SHIFT, Trigger, key as sym};
 
 const META: u32 = 125;
 
@@ -86,8 +86,11 @@ fn user_settings_are_laid_over_the_defaults() {
     assert_eq!(action(&config, LOGO, sym::f), None, "so does Mod written out");
     assert_eq!(action(&config, LOGO, sym::Return), Some(Action::Exec { command: vec!["a  'b  c' | d".into()] }));
     assert!(action(&config, LOGO, sym::q).is_some());
-    let granted = config.server().client_caps;
-    assert_eq!((granted("mine"), granted("swaylock")), (caps::GAMMA, caps::LAYER_SHELL | caps::SESSION_LOCK));
+    let granted = |name| config.permissions(name);
+    assert_eq!(
+        (granted("mine"), granted("swaylock")),
+        (Capability::Gamma.bit(), Capability::LayerShell.bit() | Capability::SessionLock.bit())
+    );
     assert_eq!(granted("other"), 0);
 }
 
@@ -100,48 +103,43 @@ fn mod_moves_every_binding_and_the_window_management_key() {
     assert_eq!(parse("window-management-key = \"Alt\"").window_management_key.mods, ALT);
 }
 
-fn press(desktop: &mut Desktop, mods: u32, key: wm::Keysym, restrict: Restrict) -> bool {
-    desktop.trigger(mods, Trigger::Key(key), restrict, &mut vec![]).is_some()
+fn repeats(config: &Config, mods: u32, key: wm::Keysym, picking: bool, restrict: Restrict) -> Option<bool> {
+    config.bind(mods, Trigger::Key(key), picking, restrict).map(|b| b.repeat)
 }
 
 #[test]
 fn only_locked_bindings_and_vt_switches_fire_while_locked() {
-    let mut desktop = Desktop::new(parse("[binds]\nDelete = \"quit\"\nPrior = \"--locked --repeat flip\""), None);
-    let mut requests = vec![];
-    assert_eq!(desktop.trigger(0, Trigger::Key(sym::Delete), Restrict::Locked, &mut requests), None);
-    assert_eq!(desktop.trigger(0, Trigger::Key(sym::Prior), Restrict::Locked, &mut requests), Some(true));
-    assert_eq!(desktop.trigger(CTRL | ALT, Trigger::Key(sym::F1), Restrict::Locked, &mut requests), Some(false));
-    assert_eq!(desktop.trigger(0, Trigger::Key(sym::Delete), Restrict::None, &mut requests), Some(false));
-    assert!(matches!(requests[..], [wm::Request::SwitchVt(1), wm::Request::Quit]));
+    let config = parse("[binds]\nDelete = \"quit\"\nPrior = \"--locked --repeat flip\"");
+    assert_eq!(repeats(&config, 0, sym::Delete, false, Restrict::Locked), None);
+    assert_eq!(repeats(&config, 0, sym::Prior, false, Restrict::Locked), Some(true));
+    assert_eq!(repeats(&config, CTRL | ALT, sym::F1, false, Restrict::Locked), Some(false));
+    assert_eq!(repeats(&config, 0, sym::Delete, false, Restrict::None), Some(false));
 }
 
 #[test]
 fn picking_leaves_only_its_own_and_locked_bindings() {
-    let mut desktop = Desktop::new(parse("binds.Delete = \"quit\""), None);
-    assert!(!press(&mut desktop, 0, sym::Escape, Restrict::None));
-    desktop.wm().pick(Some(wm::Pick::Point));
-    assert!(!press(&mut desktop, 0, sym::Delete, Restrict::None));
-    assert!(press(&mut desktop, CTRL | ALT, sym::F1, Restrict::Locked));
-    assert!(!press(&mut desktop, 0, sym::Escape, Restrict::Locked));
-    assert!(press(&mut desktop, 0, sym::Escape, Restrict::None));
-    desktop.wm().pick(None);
-    assert!(press(&mut desktop, 0, sym::Delete, Restrict::None));
+    let config = parse("binds.Delete = \"quit\"");
+    assert!(repeats(&config, 0, sym::Escape, false, Restrict::None).is_none());
+    assert!(repeats(&config, 0, sym::Delete, true, Restrict::None).is_none());
+    assert!(repeats(&config, CTRL | ALT, sym::F1, true, Restrict::Locked).is_some());
+    assert!(repeats(&config, 0, sym::Escape, true, Restrict::Locked).is_none());
+    assert!(repeats(&config, 0, sym::Escape, true, Restrict::None).is_some());
+    assert!(repeats(&config, 0, sym::Delete, false, Restrict::None).is_some());
 }
 
 #[test]
 fn inhibited_shortcuts_only_skip_bindings_marked_inhibitable() {
     let config = "binds = { a = \"flip\", b = \"--inhibitable flip\", c = \"--locked --inhibitable flip\", \
                   \"Ctrl+Alt+F1\" = \"--inhibitable switch-vt 1\" }\npick-binds.d = \"--inhibitable flip\"";
-    let mut desktop = Desktop::new(parse(config), None);
-    assert!(press(&mut desktop, 0, sym::a, Restrict::Inhibited));
-    assert!(!press(&mut desktop, 0, sym::b, Restrict::Inhibited));
-    assert!(press(&mut desktop, 0, sym::b, Restrict::None));
-    assert!(!press(&mut desktop, 0, sym::c, Restrict::Inhibited));
-    assert!(press(&mut desktop, 0, sym::c, Restrict::Locked), "locking ignores --inhibitable");
-    assert!(press(&mut desktop, CTRL | ALT, sym::F1, Restrict::Inhibited), "never for switching the vt");
-    desktop.wm().pick(Some(wm::Pick::Point));
-    assert!(!press(&mut desktop, 0, sym::d, Restrict::Inhibited));
-    assert!(!press(&mut desktop, 0, sym::c, Restrict::Inhibited), "nor do fallbacks while picking");
+    let config = parse(config);
+    assert!(repeats(&config, 0, sym::a, false, Restrict::Inhibited).is_some());
+    assert!(repeats(&config, 0, sym::b, false, Restrict::Inhibited).is_none());
+    assert!(repeats(&config, 0, sym::b, false, Restrict::None).is_some());
+    assert!(repeats(&config, 0, sym::c, false, Restrict::Inhibited).is_none());
+    assert!(repeats(&config, 0, sym::c, false, Restrict::Locked).is_some(), "locking ignores --inhibitable");
+    assert!(repeats(&config, CTRL | ALT, sym::F1, false, Restrict::Inhibited).is_some(), "never for switching the vt");
+    assert!(repeats(&config, 0, sym::d, true, Restrict::Inhibited).is_none());
+    assert!(repeats(&config, 0, sym::c, true, Restrict::Inhibited).is_none(), "nor do fallbacks while picking");
 }
 
 #[test]
@@ -178,7 +176,8 @@ fn mistakes_are_explained() {
         ("inputs.a.keymap.layout = \"nonsense\"", "inputs.a.keymap: no such layout"),
         ("theme.background = \"red\"", "#rrggbb"),
         ("outputs.a.mode = \"big\"", "<width>x<height>@<hz>"),
-        ("outputs.a.scale = 0.0", "positive"),
+        ("outputs.a.scale = 0.0", "from 0.1 to 10"),
+        ("outputs.a.scale = 0.001", "from 0.1 to 10"),
         ("outputs.a.workspaces = [10]", "0 to 9"),
         ("outputs.a.transform = \"45\"", "flipped-270"),
         ("\n\ninputs.a.tpa = true", "line 3"),
@@ -198,8 +197,8 @@ fn the_most_specific_rule_wins_per_option() {
     let output = config.output(&headless::output_info(1, (800, 600)));
     assert_eq!((output.scale, output.vrr), (Some(1.5), Some(false)));
     let mouse = InputDevice { name: "Mouse", kind: DeviceKind::Pointer, vendor: 0, product: 0 };
-    let mouse = config.input(&mouse);
-    assert_eq!((mouse.accel_profile, mouse.tap), (Some(server::AccelProfile::Flat), Some(false)));
+    let mouse = config.input_rules()(&mouse);
+    assert_eq!((mouse.accel_profile, mouse.tap), (Some(kms::AccelProfile::Flat), Some(false)));
 }
 
 #[test]
@@ -211,7 +210,7 @@ fn reloading_applies_bindings_theme_outputs_and_keymap() {
     let w = Window::new(&mut c, &g, 0xffff0000);
     c.roundtrip();
     let mark = c.mark();
-    let settings = "xwayland = false\nkeymap.layout = \"de\"\nrepeat.rate = 50\noutputs.\"*\".scale = 2.0\n\
+    let settings = "keymap.layout = \"de\"\nrepeat.rate = 50\noutputs.\"*\".scale = 2.0\n\
                     [theme]\nbackground = \"#00ff00\"\n[binds]\n\"Mod+x\" = \"workspace 3\"\n";
     assert_eq!(comp.configure(settings), Ok(String::new()));
     c.roundtrip();
@@ -324,7 +323,7 @@ fn the_control_socket_serves_others_while_one_client_picks_or_stalls() {
     let path = comp.socket.with_extension("control");
     let stalled = std::os::unix::net::UnixStream::connect(&path).unwrap();
     let socket = comp.socket.clone();
-    let picker = std::thread::spawn(move || server::request(&socket, &["pick".into(), "output".into()]).unwrap());
+    let picker = std::thread::spawn(move || getaway::request(&socket, &["pick".into(), "output".into()]).unwrap());
     while comp.command(&["pick-next"]).is_err() {}
     assert!(comp.command(&["outputs"]).unwrap().starts_with("HEADLESS-1\t"));
     while !picker.is_finished() {
@@ -385,7 +384,7 @@ fn last_workspace_goes_back_and_forth() {
 
 #[test]
 fn bindings_work_by_the_first_layout_while_another_is_active() {
-    let settings = "xwayland = false\nkeymap = { layout = \"us,ru\", options = [\"grp:win_space_toggle\"] }\n\
+    let settings = "keymap = { layout = \"us,ru\", options = [\"grp:win_space_toggle\"] }\n\
                     binds.\"Mod+x\" = \"workspace 5\"";
     let comp = Compositor::with(Options { settings, ..Default::default() });
     let mut c = comp.connect();
@@ -395,23 +394,23 @@ fn bindings_work_by_the_first_layout_while_another_is_active() {
     let file = std::fs::File::from(keymap.fd(1).try_clone_to_owned().unwrap());
     std::os::unix::fs::FileExt::read_exact_at(&file, &mut text, 0).unwrap();
     assert!(String::from_utf8_lossy(&text).contains("Cyrillic_che"));
-    comp.inputs(vec![InputEvent::Modifiers([LOGO, 0, 0, 1]), key(45, true), key(45, false)]);
+    comp.inputs(vec![key(125, true), key(57, true), key(57, false), key(45, true), key(45, false)]);
     assert_eq!(workspace(&comp), "5");
 }
 
 #[test]
-fn the_cursor_theme_is_applied_and_exported() {
+fn the_cursor_theme_and_x_display_are_applied_and_exported() {
     let comp = Compositor::new();
     let out = comp.socket.with_file_name("environment");
     let settings = format!(
-        "{SETTINGS}\ncursor = {{ theme = \"Test\", size = 48 }}\n\
-         binds.a = 'exec echo $XCURSOR_THEME $XCURSOR_SIZE > {}'",
+        "{SETTINGS}\nxwayland = \":7\"\ncursor = {{ theme = \"Test\", size = 48 }}\n\
+         binds.a = 'exec echo $XCURSOR_THEME $XCURSOR_SIZE $DISPLAY > {}'",
         out.display()
     );
     comp.configure(&settings).unwrap();
     comp.tap_key(30);
     let start = Instant::now();
-    while std::fs::read_to_string(&out).unwrap_or_default() != "Test 48\n" {
+    while std::fs::read_to_string(&out).unwrap_or_default() != "Test 48 :7\n" {
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", std::fs::read_to_string(&out));
         std::thread::sleep(Duration::from_millis(5));
     }

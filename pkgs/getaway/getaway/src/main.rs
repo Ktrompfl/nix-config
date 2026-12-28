@@ -2,7 +2,6 @@ use clap::Parser;
 use getaway::{
     cli::{Cli, Command},
     config::{self, Config},
-    desktop::Desktop,
     logging,
 };
 use std::{
@@ -15,7 +14,7 @@ fn main() {
     let command = Cli::parse().command.unwrap_or(Command::Run { config: None, command: vec![] });
     let result = match command {
         Command::Run { config, command } => logged(|| run(config, &command)),
-        Command::ProbeKms => logged(|| server::probe_kms(load(None).server())),
+        Command::ProbeKms => logged(|| getaway::probe_kms(&load(None))),
         Command::Check { file } => check(file.as_deref()),
         Command::DefaultConfig => print(config::DEFAULT),
         Command::Pick { types } => pick(types),
@@ -28,7 +27,7 @@ fn main() {
 }
 
 fn logged(f: impl FnOnce() -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    logging::init("getaway");
+    logging::init();
     if let Err(e) = f() {
         log::error!("{e}");
         std::process::exit(1);
@@ -44,9 +43,7 @@ fn load(path: Option<&Path>) -> Config {
 }
 
 fn run(path: Option<PathBuf>, command: &[String]) -> Result<(), Box<dyn Error>> {
-    let desktop = Desktop::new(load(path.as_deref()), path);
-    let config = desktop.server();
-    server::run(Box::new(desktop), config, command)
+    getaway::run(load(path.as_deref()), path, command)
 }
 
 fn check(path: Option<&Path>) -> Result<(), Box<dyn Error>> {
@@ -69,6 +66,6 @@ fn pick(mut types: Vec<String>) -> Result<(), Box<dyn Error>> {
 fn send(args: &[String]) -> Result<(), Box<dyn Error>> {
     let variable = |name| std::env::var_os(name).map(PathBuf::from).ok_or(format!("{name} is not set"));
     let socket = variable("XDG_RUNTIME_DIR")?.join(variable("WAYLAND_DISPLAY")?);
-    let reply = server::request(&socket, args).map_err(|e| format!("cannot reach getaway: {e}"))?;
+    let reply = getaway::request(&socket, args).map_err(|e| format!("cannot reach getaway: {e}"))?;
     print(&reply?)
 }

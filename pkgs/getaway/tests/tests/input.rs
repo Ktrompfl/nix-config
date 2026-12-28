@@ -1,5 +1,5 @@
-use backend::{Gesture, GestureKind, Leds, Scroll, ScrollAxis};
 use getaway_tests::*;
+use kms::{Gesture, GestureKind, Leds, Scroll, ScrollAxis};
 use std::{fs::File, os::unix::fs::FileExt, time::Duration};
 
 const LEFT: (f64, f64) = (200.0, 300.0);
@@ -163,7 +163,7 @@ fn every_pointer_event_group_ends_with_a_frame() {
     comp.input(wheel(10.0, 120));
     comp.input(InputEvent::RelativeMotion { delta: [1.0, 1.0, 1.0, 1.0], usec: 1 });
     at(&comp, RIGHT);
-    comp.input(InputEvent::PointerLeft);
+    comp.session(false);
     sync(&mut [&mut a.c, &mut b.c]);
     let ea = names(&of(&a.c, a.seat.pointer, ma));
     for name in ["enter", "button", "axis", "leave"] {
@@ -731,9 +731,10 @@ fn oneshot_constraints_die_on_focus_loss_and_persistent_ones_come_back() {
             a.c.send(constraints, "confine_pointer", args![a.w.surface, a.seat.pointer, None::<Id>, lifetime]);
         a.c.ok();
         assert_eq!(names(&of(&a.c, confine, cm)), ["confined"]);
-        comp.input(InputEvent::PointerLeft);
+        comp.session(false);
         a.c.ok();
         assert_eq!(names(&of(&a.c, confine, cm)), ["confined", "unconfined"]);
+        comp.session(true);
         at(&comp, RIGHT);
         at(&comp, LEFT);
         sync(&mut [&mut a.c, &mut b.c]);
@@ -1139,10 +1140,7 @@ fn an_opaque_region_makes_an_argb_surface_occlude_like_an_opaque_format() {
 
 #[test]
 fn key_repeat_comes_from_the_configuration() {
-    let comp = Compositor::with(Options {
-        settings: "xwayland = false\nrepeat = { rate = 40, delay = 250 }",
-        ..Default::default()
-    });
+    let comp = Compositor::with(Options { settings: "repeat = { rate = 40, delay = 250 }", ..Default::default() });
     let mut c = comp.connect();
     let seat = Seat::new(&mut c);
     let ri = c.last(seat.keyboard, "repeat_info").expect("repeat_info");
@@ -1165,7 +1163,7 @@ fn active_keymap_switches_the_clients_keymap_and_clears_modifiers() {
     comp.input(key(KEY_LEFTSHIFT, true));
     a.c.roundtrip();
     let m = a.c.mark();
-    let de = server::KeymapNames { layout: "de".into(), ..Default::default() };
+    let de = kms::KeymapNames { layout: "de".into(), ..Default::default() };
     comp.input(InputEvent::ActiveKeymap(Some(de)));
     a.c.roundtrip();
     let events = of(&a.c, a.seat.keyboard, m);
@@ -1192,7 +1190,7 @@ fn swipe(comp: &Compositor, fingers: u32, (dx, dy): (f64, f64), steps: usize) {
 
 #[test]
 fn bound_swipes_fire_once_and_stay_from_clients() {
-    let settings = "xwayland = false\nbinds.Swipe3Left = \"last-workspace\"";
+    let settings = "binds.Swipe3Left = \"last-workspace\"";
     let comp = Compositor::with(Options { settings, ..Default::default() });
     let mut a = App::new(&comp, 0xff0000ff);
     let (id, ..) = gestures(&mut a.c, a.seat.pointer);
@@ -1217,7 +1215,7 @@ fn bound_swipes_fire_once_and_stay_from_clients() {
 
 #[test]
 fn bound_mouse_buttons_stay_from_clients_and_others_keep_working() {
-    let settings = "xwayland = false\nbinds.MouseSide = \"workspace 3\"\nbinds.\"Mod+MouseLeft\" = \"workspace 4\"";
+    let settings = "binds.MouseSide = \"workspace 3\"\nbinds.\"Mod+MouseLeft\" = \"workspace 4\"";
     let comp = Compositor::with(Options { settings, ..Default::default() });
     let mut a = App::new(&comp, 0xff0000ff);
     at(&comp, LEFT);

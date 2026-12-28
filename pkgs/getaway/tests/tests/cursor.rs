@@ -1,5 +1,5 @@
+use getaway::OutputConfig;
 use getaway_tests::*;
-use server::OutputConfig;
 use std::{
     os::fd::{AsFd, OwnedFd},
     time::{Duration, Instant},

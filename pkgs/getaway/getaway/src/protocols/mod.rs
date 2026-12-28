@@ -1,0 +1,14 @@
+pub mod base;
+pub mod capture;
+pub mod dnd;
+pub mod foreign_toplevel;
+pub mod gamma;
+pub mod idle_notify;
+pub mod layer_shell;
+pub mod output_management;
+pub mod output_power;
+pub mod security;
+pub mod selection;
+pub mod session_lock;
+pub mod workspaces;
+pub mod xdg;

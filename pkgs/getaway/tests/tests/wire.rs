@@ -114,7 +114,7 @@ fn flush_never_sends_descriptors_after_their_messages() {
 #[test]
 fn new_ids_must_be_unused_and_client_allocated() {
     let (stream, _peer) = UnixStream::pair().unwrap();
-    let mut conn = Connection::<()>::new(stream);
+    let mut conn = Connection::new(stream);
     assert!(conn.add(DISPLAY.id, Interface::WlCallback, 1, 0).is_err());
     assert!(conn.add(2, Interface::WlCallback, 1, 0).is_ok());
     assert!(conn.add(2, Interface::WlCallback, 1, 0).is_err());
@@ -144,4 +144,25 @@ fn refuses_descriptor_floods_and_truncation() {
     let (client, server) = pair();
     send(&client, &[0], &[file.as_fd(); MAX_FDS + 4]);
     assert!(Input::default().recv(server.as_fd()).is_err());
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn a_descriptor_that_cannot_be_duplicated_breaks_the_connection() {
+    let (client, _server) = pair();
+    let mut out = Out::default();
+    let at = out.begin(1, 0);
+    out.fd(unsafe { BorrowedFd::borrow_raw(1 << 29) });
+    out.end(at);
+    assert!(out.flush(client.as_fd()).is_err());
+}
+
+#[test]
+fn coordinates_are_bounded() {
+    let read = |v: i32| {
+        parse(&message(1, 0, &[v as u32]), |args| {
+            args.coordinate().map(|c| assert!(c == v.signum() * COORDINATE_LIMIT))
+        })
+    };
+    assert!(read(i32::MAX).is_ok() && read(i32::MIN).is_ok());
 }

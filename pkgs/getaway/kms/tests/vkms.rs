@@ -1,9 +1,10 @@
 // Needs vkms: `sudo modprobe vkms enable_cursor=1 enable_overlay=1`, unload
 // with `sudo modprobe -r vkms`. Without it every test passes without testing.
 
-use backend::{Event, OutputEvent, OutputId};
 use drm::Device as _;
-use getaway_kms::{CursorImage, CursorUpdate, InputConfig, Kms, OverlayImage, Primary};
+use getaway_kms::{
+    Backend, Client, CursorImage, CursorUpdate, Event, InputConfig, Kms, OutputEvent, OutputId, Primary,
+};
 use std::{
     fs,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
@@ -52,7 +53,7 @@ fn vkms() -> Option<Vkms> {
     };
     let mut kms = Kms::open_card(std::rc::Rc::new(|_| InputConfig::default()), &path, &[], false).expect("vkms opens");
     let mut events = vec![];
-    kms.dispatch(false, &mut events).expect("dispatch");
+    kms.dispatch(false, &mut events);
     let info = events
         .iter()
         .find_map(|e| match e {
@@ -83,7 +84,7 @@ impl Vkms {
             let mut poll = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
             let timeout = rustix::event::Timespec { tv_sec: 0, tv_nsec: 50_000_000 };
             let _ = rustix::event::poll(&mut poll, Some(&timeout));
-            self.kms.dispatch(true, &mut self.events).expect("dispatch");
+            self.kms.dispatch(true, &mut self.events);
         }
         false
     }
@@ -93,7 +94,7 @@ impl Vkms {
         self.wait(|e| matches!(e, Event::Frame { output: o, flip: Some(_) } if *o == output))
     }
 
-    fn flip(&mut self, primary: Primary, cursor: Option<CursorImage>, overlay: Option<OverlayImage>) {
+    fn flip(&mut self, primary: Primary, cursor: Option<CursorImage>, overlay: Option<Client>) {
         self.kms.present(self.output, primary, cursor, overlay, false).expect("present");
         assert!(self.flipped(), "the flip completes");
         assert!(self.kms.ready(self.output));
@@ -168,8 +169,8 @@ fn a_full_client_buffer_is_scanned_out_and_held_until_replaced() {
     let _device = DEVICE.lock();
     let Some(mut v) = vkms() else { return };
     let (_bo, dmabuf) = v.buffer(v.size);
-    assert!(v.kms.can_scanout(v.output, 7, &dmabuf, (0, 0)));
-    v.flip(Primary::Client(7, &dmabuf, (0, 0)), None, None);
+    assert!(v.kms.can_scanout(v.output, Client { key: 7, dmabuf: &dmabuf, at: (0, 0) }));
+    v.flip(Primary::Client(Client { key: 7, dmabuf: &dmabuf, at: (0, 0) }), None, None);
     assert!(v.kms.scanned_out().contains(&7));
     v.flip(Primary::Slot(0, None), None, None);
     assert!(!v.kms.scanned_out().contains(&7), "released after the next flip");
@@ -180,13 +181,17 @@ fn an_offset_client_buffer_is_scanned_out_or_refused_for_good() {
     let _device = DEVICE.lock();
     let Some(mut v) = vkms() else { return };
     let (_bo, dmabuf) = v.buffer((v.size.0 / 2, v.size.1 / 2));
-    assert!(v.kms.can_scanout(v.output, 8, &dmabuf, (16, 16)));
-    assert!(!v.kms.can_scanout(v.output, 8, &dmabuf, (v.size.0, 0)), "not past the edge");
-    match v.kms.present(v.output, Primary::Client(8, &dmabuf, (16, 16)), None, None, false) {
+    assert!(v.kms.can_scanout(v.output, Client { key: 8, dmabuf: &dmabuf, at: (16, 16) }));
+    assert!(!v.kms.can_scanout(v.output, Client { key: 8, dmabuf: &dmabuf, at: (v.size.0, 0) }), "not past the edge");
+    match v.kms.present(v.output, Primary::Client(Client { key: 8, dmabuf: &dmabuf, at: (16, 16) }), None, None, false)
+    {
         Ok(()) => assert!(v.flipped()),
         Err(e) => {
             eprintln!("offset scanout refused: {e}");
-            assert!(!v.kms.can_scanout(v.output, 8, &dmabuf, (16, 16)), "and not tried again");
+            assert!(
+                !v.kms.can_scanout(v.output, Client { key: 8, dmabuf: &dmabuf, at: (16, 16) }),
+                "and not tried again"
+            );
         }
     }
 }
@@ -196,19 +201,22 @@ fn the_overlay_plane_shows_a_client_buffer_and_lets_it_go() {
     let _device = DEVICE.lock();
     let Some(mut v) = vkms() else { return };
     let (_bo, dmabuf) = v.buffer((256, 256));
-    if !v.kms.can_overlay(v.output, 9, &dmabuf, (32, 32)) {
+    if !v.kms.can_overlay(v.output, Client { key: 9, dmabuf: &dmabuf, at: (32, 32) }) {
         return eprintln!("no overlay plane (load vkms with enable_overlay=1): skipped");
     }
-    let overlay = OverlayImage { key: 9, dmabuf: &dmabuf, at: (32, 32) };
+    let overlay = Client { key: 9, dmabuf: &dmabuf, at: (32, 32) };
     match v.kms.present(v.output, Primary::Slot(1, None), None, Some(overlay), false) {
         Ok(()) => assert!(v.flipped()),
         Err(e) => {
             eprintln!("overlay refused: {e}");
-            return assert!(!v.kms.can_overlay(v.output, 9, &dmabuf, (32, 32)), "and not tried again");
+            return assert!(
+                !v.kms.can_overlay(v.output, Client { key: 9, dmabuf: &dmabuf, at: (32, 32) }),
+                "and not tried again"
+            );
         }
     }
     assert!(v.kms.scanned_out().contains(&9));
-    v.flip(Primary::Keep, None, Some(OverlayImage { at: (64, 64), ..overlay }));
+    v.flip(Primary::Keep, None, Some(Client { at: (64, 64), ..overlay }));
     assert!(v.kms.scanned_out().contains(&9), "moved, still shown");
     v.flip(Primary::Slot(0, None), None, None);
     assert!(!v.kms.scanned_out().contains(&9), "off the plane after the flip");

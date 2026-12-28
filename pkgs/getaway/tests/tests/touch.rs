@@ -1,5 +1,5 @@
-use backend::Touch;
 use getaway_tests::*;
+use kms::Touch;
 use std::time::Duration;
 
 const PANEL: &str = "eDP-1";

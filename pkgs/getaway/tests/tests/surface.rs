@@ -800,6 +800,35 @@ fn subsurface_of_itself_is_bad_parent() {
 }
 
 #[test]
+fn subsurfaces_cannot_be_nested_without_limit() {
+    let comp = Compositor::new();
+    let mut s = Scene::new(&comp);
+    let surfaces: Vec<_> = (0..60).map(|_| s.g.surface(&mut s.c)).collect();
+    for half in surfaces.chunks(30) {
+        for pair in half.windows(2) {
+            s.c.send(s.g.subcompositor, "get_subsurface", args![pair[1], pair[0]]);
+        }
+    }
+    s.c.ok();
+    s.c.send(s.g.subcompositor, "get_subsurface", args![surfaces[30], surfaces[29]]);
+    s.c.expect_error(s.g.subcompositor, "wl_subcompositor", "error.bad_parent");
+    comp.alive_and_serving();
+}
+
+#[test]
+fn subsurfaces_far_outside_the_coordinate_range_are_harmless() {
+    let comp = Compositor::new();
+    let mut s = Scene::new(&comp);
+    let mut parent = s.w.surface;
+    for _ in 0..30 {
+        parent = s.sub(parent, (i32::MAX, i32::MAX), (10, 10), RED).0;
+    }
+    s.present();
+    s.c.ok();
+    comp.alive_and_serving();
+}
+
+#[test]
 fn subsurface_of_a_descendant_is_bad_parent() {
     let comp = Compositor::new();
     let mut s = Scene::new(&comp);
@@ -1219,20 +1248,13 @@ fn shm_buffer_wider_than_16384_is_accepted() {
 }
 
 #[test]
-fn shm_pool_resize_failure_uses_a_shm_pool_error() {
+fn a_pool_that_cannot_be_read_is_refused() {
     let comp = Compositor::new();
     let mut c = comp.connect();
     let shm = c.bind("wl_shm", 3);
     let dumb = drm::dumb((64, 64), 0).expect("cannot allocate a dumb buffer");
-    let size = dumb.size as i32;
-    let pool = c.send(shm, "create_pool", args![dumb.fd, size]);
-    c.ok();
-    c.send(pool, "resize", args![size * 64]);
-    let _ = c.try_roundtrip();
-    let invalid_fd = c.value("wl_shm", "error.invalid_fd");
-    if let Some((obj, code)) = error_code(&c) {
-        assert!(obj != pool || code != invalid_fd, "wl_shm.invalid_fd was raised on a wl_shm_pool");
-    }
+    c.send(shm, "create_pool", args![dumb.fd, dumb.size as i32]);
+    c.expect_error(shm, "wl_shm", "error.invalid_fd");
     comp.alive_and_serving();
 }
 
@@ -2313,20 +2335,7 @@ fn alpha_multiplier_blends_the_surface() {
     assert_eq!(rgb(&comp, (120, 120)), GREEN & 0xffffff);
 }
 
-// wp_content_type_v1, wp_tearing_control_v1
-
-#[test]
-fn content_type_twice_is_already_constructed() {
-    let comp = Compositor::new();
-    let mut s = Scene::new(&comp);
-    let manager = s.c.bind_latest("wp_content_type_manager_v1");
-    let content = s.c.send(manager, "get_surface_content_type", args![s.w.surface]);
-    s.c.send(content, "set_content_type", args![2u32]);
-    s.present();
-    s.c.send(manager, "get_surface_content_type", args![s.w.surface]);
-    s.c.expect_error(manager, "wp_content_type_manager_v1", "error.already_constructed");
-    comp.alive_and_serving();
-}
+// wp_tearing_control_v1
 
 #[test]
 fn tearing_control_twice_is_tearing_control_exists() {
@@ -2346,7 +2355,6 @@ fn surface_extensions_can_be_recreated_after_destroy() {
     let comp = Compositor::new();
     let mut s = Scene::new(&comp);
     for (global, request, destroy) in [
-        ("wp_content_type_manager_v1", "get_surface_content_type", "destroy"),
         ("wp_tearing_control_manager_v1", "get_tearing_control", "destroy"),
         ("wp_alpha_modifier_v1", "get_surface", "destroy"),
         ("wp_viewporter", "get_viewport", "destroy"),

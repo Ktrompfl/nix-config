@@ -8,12 +8,16 @@ license.workspace = true
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"] }
 log.workspace = true
 serde.workspace = true
-rustix = { workspace = true, features = ["net"] }
+rustix.workspace = true
 env_logger = { version = "0.11", default-features = false }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
-server = { package = "getaway-server", path = "../server" }
+libc.workspace = true
+kbvm = "0.2"
+xcursor = "0.3"
+wire = { package = "getaway-wire", path = "../wire" }
+gfx = { package = "getaway-gfx", path = "../gfx" }
+kms = { package = "getaway-kms", path = "../kms" }
 wm = { package = "getaway-wm", path = "../wm" }
-wm-tiles = { package = "getaway-wm-tiles", path = "../wm-tiles" }
 
 [build-dependencies]
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"] }

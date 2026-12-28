@@ -1,8 +1,8 @@
 use crate::client::Client;
-use backend::{Event, Flip, InputEvent, Leds, Mode, OutputEvent, OutputId, OutputInfo};
-use getaway::desktop::Desktop;
+use getaway::config::Config;
+use kms::{Backend, Compose, Frame, Result, Shown, Target};
+use kms::{Event, Flip, InputEvent, Leds, Mode, OutputEvent, OutputId, OutputInfo};
 use rustix::event::{EventfdFlags, eventfd};
-use server::backend::{Backend, Compose, Frame, Result, Shown, Target};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     os::{
@@ -10,7 +10,6 @@ use std::{
         unix::net::UnixListener,
     },
     path::PathBuf,
-    rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -58,7 +57,7 @@ impl Backend for Headless {
         vec![self.0.wake.as_fd()]
     }
 
-    fn dispatch(&mut self, _: bool, events: &mut Vec<Event>) -> Result<()> {
+    fn dispatch(&mut self, _: bool, events: &mut Vec<Event>) {
         let _ = rustix::io::read(&self.0.wake, &mut [0; 8]);
         let mut c = self.0.control.lock().unwrap_or_else(|e| e.into_inner());
         let flipped: Vec<OutputId> = c.flipped.drain().collect();
@@ -71,7 +70,6 @@ impl Backend for Headless {
         events.extend(c.events.drain(..));
         c.dispatched = c.queued;
         self.0.progress.notify_all();
-        Ok(())
     }
 
     fn ready(&self, output: OutputId) -> bool {
@@ -145,10 +143,6 @@ impl Backend for Headless {
         self.0.control.lock().unwrap_or_else(|e| e.into_inner()).cursor_plane.then_some((64, 64))
     }
 
-    fn computes_modifiers(&self) -> bool {
-        true
-    }
-
     fn gamma_size(&self, _: OutputId) -> Option<u32> {
         Some(256)
     }
@@ -161,10 +155,10 @@ fn monotonic() -> Duration {
 
 pub struct Options {
     pub outputs: Vec<(i32, i32)>,
-    pub caps: fn(&str) -> server::Caps,
+    pub caps: &'static [&'static str],
     pub manual_vblank: bool,
     pub cursor_plane: bool,
-    pub config: fn(&OutputInfo) -> server::OutputConfig,
+    pub config: fn(&OutputInfo) -> getaway::OutputConfig,
     pub settings: &'static str,
 }
 
@@ -172,17 +166,31 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             outputs: vec![(800, 600)],
-            caps: |_| u32::MAX,
+            caps: ALL,
             manual_vblank: false,
             cursor_plane: false,
-            config: |_| server::OutputConfig { ..Default::default() },
+            config: |_| getaway::OutputConfig { ..Default::default() },
             settings: SETTINGS,
         }
     }
 }
 
+pub const ALL: &[&str] = &[
+    "layer-shell",
+    "data-control",
+    "screencopy",
+    "session-lock",
+    "idle-notify",
+    "foreign-toplevel",
+    "workspaces",
+    "output-management",
+    "gamma",
+    "output-power",
+    "shortcuts-inhibit",
+    "security-context",
+];
+
 pub const SETTINGS: &str = r##"
-xwayland = false
 theme = { background = "#000000", border-focused = "#8888ff", selection = "#ff8800", border-width = 0 }
 "##;
 
@@ -190,7 +198,12 @@ pub struct Compositor {
     shared: Arc<Shared>,
     pub socket: PathBuf,
     dir: PathBuf,
+    caps: &'static [&'static str],
     thread: Option<JoinHandle<std::result::Result<(), String>>>,
+}
+
+fn settings(caps: &[&str], text: &str) -> String {
+    format!("{text}\n[permissions]\n\"*\" = {caps:?}\n")
 }
 
 pub fn output_info(id: OutputId, (width, height): (i32, i32)) -> OutputInfo {
@@ -235,21 +248,21 @@ impl Compositor {
             Control { manual_vblank: options.manual_vblank, cursor_plane: options.cursor_plane, ..Default::default() };
         let shared = Arc::new(Shared { control: Mutex::new(control), progress: Condvar::new(), wake });
         let backend = Headless(shared.clone());
-        let (caps, outputs) = (options.caps, options.config);
+        let outputs = options.config;
         let file = dir.join("config.toml");
-        std::fs::write(&file, options.settings).unwrap();
+        std::fs::write(&file, settings(options.caps, options.settings)).unwrap();
         let thread = std::thread::Builder::new()
             .name("compositor".into())
             .spawn(move || {
-                let desktop = Desktop::new(getaway::config::Config::load(Some(&file))?, Some(file));
-                let config = desktop.server();
-                let configured = config.borrow().outputs.clone();
-                config.borrow_mut().client_caps = Rc::new(caps);
-                config.borrow_mut().outputs = Rc::new(move |info| configured(info).merge(outputs(info)));
-                server::embed(Box::new(desktop), config, Box::new(backend), listener).map_err(|e| e.to_string())
+                let mut config = Config::load(Some(&file))?;
+                for info in (1..9).map(|id| output_info(id, (0, 0))) {
+                    let merged = config.output(&info).merge(outputs(&info));
+                    config.outputs.insert(info.name, merged);
+                }
+                getaway::embed(config, Some(file), Box::new(backend), listener).map_err(|e| e.to_string())
             })
             .unwrap();
-        let mut compositor = Compositor { shared, socket, dir, thread: Some(thread) };
+        let mut compositor = Compositor { shared, socket, dir, caps: options.caps, thread: Some(thread) };
         for (i, size) in options.outputs.into_iter().enumerate() {
             compositor.add_output(i as OutputId + 1, size);
         }
@@ -258,11 +271,11 @@ impl Compositor {
 
     pub fn command(&self, args: &[&str]) -> std::result::Result<String, String> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        server::request(&self.socket, &args).unwrap()
+        getaway::request(&self.socket, &args).unwrap()
     }
 
     pub fn configure(&self, settings: &str) -> std::result::Result<String, String> {
-        std::fs::write(self.dir.join("config.toml"), settings).unwrap();
+        std::fs::write(self.dir.join("config.toml"), self::settings(self.caps, settings)).unwrap();
         self.command(&["reload"])
     }
 

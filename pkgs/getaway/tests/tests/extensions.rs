@@ -3,7 +3,6 @@ use getaway_tests::*;
 const KEY_B: u32 = 48;
 
 const BINDS: &str = r#"
-xwayland = false
 binds = { a = "--inhibitable exec true", b = "exec true", c = "--locked exec true" }
 "#;
 
@@ -297,13 +296,13 @@ fn set_parent_of_a_non_toplevel_is_invalid_surface() {
 
 #[test]
 fn shortcuts_inhibit_is_privileged_and_xdg_foreign_is_not() {
-    let comp = Compositor::with(Options { caps: |_| 0, ..Default::default() });
+    let comp = Compositor::with(Options { caps: &[], ..Default::default() });
     let mut c = comp.connect();
     assert!(c.global("zwp_keyboard_shortcuts_inhibit_manager_v1").is_none());
     for global in ["zxdg_exporter_v2", "zxdg_importer_v2"] {
         assert!(c.global(global).is_some(), "{global} must be available to every client");
     }
-    let name = Compositor::with(Options { caps: |_| server::caps::SHORTCUTS_INHIBIT, ..Default::default() })
+    let name = Compositor::with(Options { caps: &["shortcuts-inhibit"], ..Default::default() })
         .connect()
         .global("zwp_keyboard_shortcuts_inhibit_manager_v1")
         .expect("advertised with the capability")
@@ -317,8 +316,7 @@ fn shortcuts_inhibit_is_privileged_and_xdg_foreign_is_not() {
 
 #[test]
 fn bindings_marked_inhibitable_are_the_only_ones_an_inhibitor_receives() {
-    let comp =
-        Compositor::with(Options { settings: BINDS, caps: |_| server::caps::SHORTCUTS_INHIBIT, ..Default::default() });
+    let comp = Compositor::with(Options { settings: BINDS, caps: &["shortcuts-inhibit"], ..Default::default() });
     let mut a = App::new(&comp);
     a.inhibit();
     assert_eq!(tap(&comp, &mut a, KEY_A), [(KEY_A, 1), (KEY_A, 0)]);

@@ -6,6 +6,7 @@ use rustix::{
     },
 };
 use std::{
+    any::Any,
     collections::{HashMap, VecDeque, hash_map::Entry},
     io::{self, IoSlice, IoSliceMut},
     mem::{self, MaybeUninit},
@@ -18,6 +19,7 @@ use std::{
 include!(concat!(env!("OUT_DIR"), "/protocols.rs"));
 
 pub const MAX_FDS: usize = 28;
+pub const COORDINATE_LIMIT: i32 = 1 << 20;
 pub const MAX_QUEUED_FDS: usize = 256;
 pub const MAX_MESSAGE: usize = 4096;
 const MAX_PENDING_OUT: usize = 4 << 20;
@@ -112,9 +114,7 @@ impl Reply for Res {
 }
 
 pub trait Server {
-    type Data: Default;
-
-    fn connection(&mut self, client: u64) -> &mut Connection<Self::Data>;
+    fn connection(&mut self, client: u64) -> &mut Connection;
 }
 
 #[derive(Debug)]
@@ -147,6 +147,10 @@ impl Args<'_> {
 
     pub fn int(&mut self) -> Result<i32, Malformed> {
         Ok(self.uint()? as i32)
+    }
+
+    pub fn coordinate(&mut self) -> Result<i32, Malformed> {
+        Ok(self.int()?.clamp(-COORDINATE_LIMIT, COORDINATE_LIMIT))
     }
 
     pub fn fixed(&mut self) -> Result<Fixed, Malformed> {
@@ -255,6 +259,7 @@ pub struct Out {
     bytes: Vec<u8>,
     fds: VecDeque<(usize, OwnedFd)>,
     message: usize,
+    broken: Option<io::Error>,
 }
 
 impl Out {
@@ -300,7 +305,7 @@ impl Out {
     pub fn fd(&mut self, fd: BorrowedFd) {
         match fd.try_clone_to_owned() {
             Ok(fd) => self.fds.push_back((self.message, fd)),
-            Err(e) => log::error!("cannot duplicate fd: {e}"),
+            Err(e) => self.broken = Some(e),
         }
     }
 
@@ -313,6 +318,9 @@ impl Out {
     }
 
     pub fn flush(&mut self, socket: BorrowedFd) -> io::Result<bool> {
+        if let Some(e) = self.broken.take() {
+            return Err(e);
+        }
         while !self.bytes.is_empty() {
             let n_fds = self.fds.len().min(MAX_FDS);
             let limit = self.fds.get(MAX_FDS).map_or(self.bytes.len(), |f| f.0).max(1);
@@ -342,25 +350,43 @@ impl Out {
     }
 }
 
-pub struct Object<D> {
+pub struct Object {
     pub interface: Interface,
     pub obj: Obj,
     pub data: u32,
-    pub state: D,
+    state: Option<Box<dyn Any>>,
 }
 
-pub struct Connection<D> {
+impl Object {
+    pub fn state<T: 'static>(&self) -> Option<&T> {
+        self.state.as_deref()?.downcast_ref()
+    }
+
+    pub fn state_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.state.as_deref_mut()?.downcast_mut()
+    }
+
+    pub fn set(&mut self, state: impl Any) {
+        self.state = Some(Box::new(state));
+    }
+
+    pub fn take<T: 'static>(&mut self) -> Option<T> {
+        self.state.take_if(|s| s.is::<T>())?.downcast().ok().map(|state| *state)
+    }
+}
+
+pub struct Connection {
     stream: UnixStream,
     input: Input,
     pub out: Out,
-    objects: HashMap<u32, Object<D>>,
+    objects: HashMap<u32, Object>,
     next_server_id: u32,
     writing: bool,
 }
 
-impl<D: Default> Connection<D> {
+impl Connection {
     pub fn new(stream: UnixStream) -> Self {
-        let display = Object { interface: Interface::WlDisplay, obj: DISPLAY, data: 0, state: D::default() };
+        let display = Object { interface: Interface::WlDisplay, obj: DISPLAY, data: 0, state: None };
         Self {
             stream,
             input: Input::default(),
@@ -374,13 +400,14 @@ impl<D: Default> Connection<D> {
     pub fn add(&mut self, id: u32, interface: Interface, version: u32, data: u32) -> Result<Obj, Error> {
         let obj = Obj { id, version };
         match self.objects.entry(id) {
-            Entry::Vacant(e) if id < SERVER_ID_START => e.insert(Object { interface, obj, data, state: D::default() }),
+            Entry::Vacant(e) if id < SERVER_ID_START => e.insert(Object { interface, obj, data, state: None }),
             _ => return Err(Error::new(DISPLAY.id, wl_display::error::INVALID_OBJECT, format!("invalid new id {id}"))),
         };
         Ok(obj)
     }
 
-    pub fn add_server(&mut self, interface: Interface, version: u32, state: D) -> Obj {
+    pub fn add_server(&mut self, interface: Interface, version: u32, state: impl Any) -> Obj {
+        let state: Option<Box<dyn Any>> = Some(Box::new(state));
         loop {
             let obj = Obj { id: self.next_server_id, version };
             self.next_server_id = obj.id.checked_add(1).unwrap_or(SERVER_ID_START);
@@ -390,26 +417,24 @@ impl<D: Default> Connection<D> {
             }
         }
     }
-}
 
-impl<D> Connection<D> {
-    pub fn get(&self, id: u32) -> Option<&Object<D>> {
+    pub fn get(&self, id: u32) -> Option<&Object> {
         self.objects.get(&id)
     }
 
-    pub fn get_mut(&mut self, id: u32) -> Option<&mut Object<D>> {
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut Object> {
         self.objects.get_mut(&id)
     }
 
-    pub fn get_of(&self, id: u32, interface: Interface) -> Option<&Object<D>> {
+    pub fn get_of(&self, id: u32, interface: Interface) -> Option<&Object> {
         self.get(id).filter(|o| o.interface == interface)
     }
 
-    pub fn objects(&self) -> impl Iterator<Item = &Object<D>> {
+    pub fn objects(&self) -> impl Iterator<Item = &Object> {
         self.objects.values()
     }
 
-    pub fn objects_mut(&mut self) -> impl Iterator<Item = &mut Object<D>> {
+    pub fn objects_mut(&mut self) -> impl Iterator<Item = &mut Object> {
         self.objects.values_mut()
     }
 
@@ -423,7 +448,7 @@ impl<D> Connection<D> {
         }
     }
 
-    pub fn each_mut(&mut self, mut f: impl FnMut(&mut Out, &mut Object<D>)) {
+    pub fn each_mut(&mut self, mut f: impl FnMut(&mut Out, &mut Object)) {
         self.objects.values_mut().for_each(|o| f(&mut self.out, o));
     }
 
@@ -433,7 +458,7 @@ impl<D> Connection<D> {
         }
     }
 
-    pub fn take_all(&mut self) -> Vec<Object<D>> {
+    pub fn take_all(&mut self) -> Vec<Object> {
         self.objects.drain().map(|o| o.1).collect()
     }
 
@@ -443,7 +468,7 @@ impl<D> Connection<D> {
         Ok((o.interface, Cx { client, obj: o.obj, data: o.data }))
     }
 
-    pub fn delete(&mut self, id: u32) -> Option<Object<D>> {
+    pub fn delete(&mut self, id: u32) -> Option<Object> {
         let object = self.objects.remove(&id);
         if object.is_some() && id < SERVER_ID_START {
             wl_display::delete_id(&mut self.out, DISPLAY, id);
@@ -485,7 +510,7 @@ impl<D> Connection<D> {
     }
 }
 
-impl<D> AsFd for Connection<D> {
+impl AsFd for Connection {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.stream.as_fd()
     }

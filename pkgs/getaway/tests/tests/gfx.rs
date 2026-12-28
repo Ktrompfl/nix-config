@@ -1,5 +1,5 @@
-use geom::Rect;
 use gfx::*;
+use wm::Rect;
 
 #[test]
 fn renders_fills_and_textures() {
@@ -10,10 +10,14 @@ fn renders_fills_and_textures() {
     let red = Pixels { data: vec![0xffff0000; 16], width: 4, height: 4 };
     let tex = renderer.upload(None, &red).unwrap();
     let (source, dst, clip) = ([0.0, 0.0, 4.0, 4.0], Rect::new(4, 4, 4, 4), Rect::new(0, 0, 8, 8));
-    let ops =
-        [Op::Fill(clip, 0xff00ff00), Op::Texture { tex, source, transform: 0, dst, clip, alpha: 1.0, opaque: false }];
+    let ops = [
+        Op::fill(clip, 0xff00ff00),
+        Op { paint: Paint::Texture { tex, source, transform: 0, alpha: 1.0, opaque: false }, dst, clip },
+    ];
     let mut out = vec![0; 64];
-    renderer.render(&ops, Frame { size: (8, 8), transform: 0 }, Destination::Memory(&mut out), None).unwrap();
+    renderer
+        .render(ops.into_iter(), Frame { size: (8, 8), transform: 0 }, Destination::Memory(&mut out), None)
+        .unwrap();
     assert_eq!((out[0], out[63]), (0xff00ff00, 0xffff0000));
     assert!(!renderer.formats().is_empty());
 }
@@ -24,22 +28,18 @@ fn uploads_regions_and_premultiplies_fills() {
     let red = Pixels { data: vec![0xffff0000; 16], width: 4, height: 4 };
     let tex = renderer.upload(None, &red).unwrap();
     let (frame, full) = (Frame { size: (4, 4), transform: 0 }, Rect::new(0, 0, 4, 4));
-    let draw = [Op::Texture {
-        tex,
-        source: [0.0, 0.0, 4.0, 4.0],
-        transform: 0,
+    let draw = [Op {
+        paint: Paint::Texture { tex, source: [0.0, 0.0, 4.0, 4.0], transform: 0, alpha: 1.0, opaque: false },
         dst: full,
         clip: full,
-        alpha: 1.0,
-        opaque: false,
     }];
     let mut out = vec![0; 16];
-    renderer.render(&draw, frame, Destination::Memory(&mut out), None).unwrap();
+    renderer.render(draw.iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
     let green = Pixels { data: vec![0xff00ff00; 16], width: 4, height: 4 };
     assert_eq!(renderer.upload_region(tex, &green, Rect::new(0, 0, 2, 2)).unwrap(), tex);
-    renderer.render(&draw, frame, Destination::Memory(&mut out), None).unwrap();
+    renderer.render(draw.iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
     assert_eq!((out[0], out[5], out[15]), (0xff00ff00, 0xff00ff00, 0xffff0000));
-    renderer.render(&[Op::Fill(full, 0x80ffffff)], frame, Destination::Memory(&mut out), None).unwrap();
+    renderer.render([Op::fill(full, 0x80ffffff)].iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
     assert!((0x7f..=0x81).contains(&(out[0] & 0xff)) && out[0] >> 24 == 0xff, "{:x}", out[0]);
 }
 
@@ -50,9 +50,12 @@ fn transformed_textures_are_sampled_with_the_inverse_transform() {
     let (frame, dst) = (Frame { size: (1, 2), transform: 0 }, Rect::new(0, 0, 1, 2));
     let mut out = vec![0; 2];
     for (transform, expected) in [(1, [0xffff0000, 0xff00ff00]), (3, [0xff00ff00, 0xffff0000])] {
-        let op =
-            Op::Texture { tex, source: [0.0, 0.0, 2.0, 1.0], transform, dst, clip: dst, alpha: 1.0, opaque: false };
-        renderer.render(&[op], frame, Destination::Memory(&mut out), None).unwrap();
+        let op = Op {
+            paint: Paint::Texture { tex, source: [0.0, 0.0, 2.0, 1.0], transform, alpha: 1.0, opaque: false },
+            dst,
+            clip: dst,
+        };
+        renderer.render([op].iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
         assert_eq!(out, expected);
     }
 }
@@ -62,9 +65,9 @@ fn rotated_frames_map_logical_space_onto_the_framebuffer() {
     let Ok(mut renderer) = Renderer::new() else { return };
     let frame = Frame { size: (4, 8), transform: 1 };
     assert_eq!(frame.logical_size(), (8, 4));
-    let ops = [Op::Fill(Rect::new(0, 0, 8, 4), 0xff00ff00), Op::Fill(Rect::new(0, 0, 4, 4), 0xffff0000)];
+    let ops = [Op::fill(Rect::new(0, 0, 8, 4), 0xff00ff00), Op::fill(Rect::new(0, 0, 4, 4), 0xffff0000)];
     let mut out = vec![0; 32];
-    renderer.render(&ops, frame, Destination::Memory(&mut out), None).unwrap();
+    renderer.render(ops.iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
     assert_eq!((out[0], out[31]), (0xff00ff00, 0xffff0000));
 }
 
@@ -74,14 +77,17 @@ fn staging_memory_is_returned_after_a_large_upload() {
     let large = Pixels { data: vec![0xffff0000; 1024 * 1024], width: 1024, height: 1024 };
     let tex = renderer.upload(None, &large).unwrap();
     let (frame, dst) = (Frame { size: (4, 4), transform: 0 }, Rect::new(0, 0, 4, 4));
-    let draw =
-        [Op::Texture { tex, source: [0.0, 0.0, 4.0, 4.0], transform: 0, dst, clip: dst, alpha: 1.0, opaque: false }];
+    let draw = [Op {
+        paint: Paint::Texture { tex, source: [0.0, 0.0, 4.0, 4.0], transform: 0, alpha: 1.0, opaque: false },
+        dst,
+        clip: dst,
+    }];
     let mut out = vec![0; 16];
-    renderer.render(&draw, frame, Destination::Memory(&mut out), None).unwrap();
+    renderer.render(draw.iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
     let before = renderer.staging_size();
     assert!(before >= 4 << 20);
     for _ in 0..1000 {
-        renderer.render(&draw, frame, Destination::Memory(&mut out), None).unwrap();
+        renderer.render(draw.iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
     }
     assert!(renderer.staging_size() + (4 << 20) <= before, "{before} -> {}", renderer.staging_size());
     assert_eq!(out[0], 0xffff0000);
@@ -103,9 +109,14 @@ fn textures_marked_opaque_replace_what_is_below_instead_of_blending() {
     let (frame, full) = (Frame { size: (2, 2), transform: 0 }, Rect::new(0, 0, 2, 2));
     let mut out = vec![0; 4];
     for (opaque, expected) in [(false, 0xffffff00), (true, 0xffff0000)] {
-        let texture =
-            Op::Texture { tex, source: [0.0, 0.0, 2.0, 2.0], transform: 0, dst: full, clip: full, alpha: 1.0, opaque };
-        renderer.render(&[Op::Fill(full, 0xff00ff00), texture], frame, Destination::Memory(&mut out), None).unwrap();
+        let texture = Op {
+            paint: Paint::Texture { tex, source: [0.0, 0.0, 2.0, 2.0], transform: 0, alpha: 1.0, opaque },
+            dst: full,
+            clip: full,
+        };
+        renderer
+            .render([Op::fill(full, 0xff00ff00), texture].iter().copied(), frame, Destination::Memory(&mut out), None)
+            .unwrap();
         assert_eq!(out[0], expected, "opaque {opaque}: {:x}", out[0]);
     }
 }
@@ -119,9 +130,9 @@ fn readbacks_queued_beyond_the_submission_ring_all_arrive_intact() {
     let mut queued = vec![];
     for &color in &colors {
         let id = renderer.readback(size).unwrap();
-        let mut ops = vec![Op::Fill(full, 0x20ffffff); 200];
-        ops.push(Op::Fill(full, color));
-        renderer.render(&ops, frame, Destination::Readback(id), None).unwrap();
+        let mut ops = vec![Op::fill(full, 0x20ffffff); 200];
+        ops.push(Op::fill(full, color));
+        renderer.render(ops.iter().copied(), frame, Destination::Readback(id), None).unwrap();
         queued.push((id, color));
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -143,7 +154,7 @@ fn a_recovered_renderer_forgets_old_ids_and_never_reuses_them() {
     let old = renderer.upload(None, &red).unwrap();
     let (frame, full) = (Frame { size: (4, 4), transform: 0 }, Rect::new(0, 0, 4, 4));
     let mut out = vec![0; 16];
-    renderer.render(&[Op::Fill(full, 0xff00ff00)], frame, Destination::Memory(&mut out), None).unwrap();
+    renderer.render([Op::fill(full, 0xff00ff00)].iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
     let submitted = renderer.submitted();
     let readback = renderer.readback((4, 4)).unwrap();
     let stage = renderer.stage(64).unwrap().id;
@@ -157,6 +168,6 @@ fn a_recovered_renderer_forgets_old_ids_and_never_reuses_them() {
     assert_ne!(new, old);
     renderer.free(old);
     assert!(renderer.has(new));
-    renderer.render(&[Op::Fill(full, 0xff0000ff)], frame, Destination::Memory(&mut out), None).unwrap();
+    renderer.render([Op::fill(full, 0xff0000ff)].iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
     assert_eq!(out, [0xff0000ff; 16]);
 }

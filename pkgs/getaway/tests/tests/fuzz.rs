@@ -173,16 +173,15 @@ fn input_during_random_sessions_never_breaks_the_server() {
         let _seat = Seat::new(&mut c);
         let _w = Window::unmapped(&mut c, &g).map_nowait(&mut c, &g, 0xff0000ff);
         for _ in 0..20 {
-            let event = match rng.below(6) {
+            let event = match rng.below(5) {
                 0 => motion(1, rng.below(900) as f64 - 50.0, rng.below(700) as f64 - 50.0),
                 1 => button(BTN_LEFT, rng.below(2) == 0),
                 2 => key(KEY_A + rng.below(20) as u32, rng.below(2) == 0),
-                3 => backend::InputEvent::Scroll(backend::Scroll {
+                3 => kms::InputEvent::Scroll(kms::Scroll {
                     source: rng.below(4) as u32,
-                    axes: [Some(backend::ScrollAxis { value: 15.0, value120: 120, inverted: false }), None],
+                    axes: [Some(kms::ScrollAxis { value: 15.0, value120: 120, inverted: false }), None],
                 }),
-                4 => backend::InputEvent::RelativeMotion { delta: [1.0, 2.0, 1.0, 2.0], usec: 1 },
-                _ => backend::InputEvent::PointerLeft,
+                _ => kms::InputEvent::RelativeMotion { delta: [1.0, 2.0, 1.0, 2.0], usec: 1 },
             };
             comp.input(event);
         }

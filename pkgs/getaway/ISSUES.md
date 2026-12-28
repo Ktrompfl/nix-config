@@ -1,7 +1,7 @@
 # getaway: known issues
 
 Spec audit of 2026-12-01 against the protocol XML in `pkgs.getaway.protocols`,
-extended by the test suite in `tests/` (839 tests, all passing). Every fixed
+extended by the test suite in `tests/` (835 tests, all passing). Every fixed
 item below is covered by a test that asserts the spec-correct behaviour.
 
 Scope (decided 2026-12-01, touch added 2026-12-28): desktop tiling only. Out of
@@ -33,11 +33,6 @@ decorations from it.
 
 - The 33rd and later queued commits are merged into the last queued one
   instead of being kept separately: bounded memory, same final state.
-- A `wl_buffer` destroyed while an `xdg_toplevel_icon_v1` still holds it is
-  dropped from the icon instead of raising `no_buffer`: Wine's Wayland driver
-  (11.x, `wayland_surface_set_icon_buffer`) does exactly that whenever a
-  window's icon changes, which disconnected every Proton Wayland game at
-  startup.
 - `wl_data_device.set_selection` with an already used source is ignored
   instead of raising `used_source` (the spec says "may"): Firefox reuses its
   source on copy and was disconnected every time. ext-data-control, whose
@@ -47,11 +42,10 @@ decorations from it.
   modifier lifts every constraint, so oneshot ones die often, and a client
   that asks again before destroying the old object should not be killed.
 - Tiling policy: a toplevel attached with xdg-toplevel-drag follows the
-  pointer but keeps its tile and is not raised; toplevel icons are accepted
-  (with all spec errors) but unused: nothing draws titles or task lists, and
-  ext-foreign-toplevel-list cannot carry icons.
-- `wp_content_type_v1` is stored but unused: tearing already follows the
-  tearing-control hint, and VRR is per output in the configuration.
+  pointer but keeps its tile and is not raised.
+- content-type, toplevel-icon and toplevel-tag are not offered: nothing here
+  would use them, and foot, GTK, Qt, SDL, mpv and Wine work without them (foot
+  and Wine log a warning).
 - xdg_wm_base `ping` is never sent: there is no "not responding" dialog;
   Mod+Shift+Q kills a hung client directly.
 - Windows hidden behind the session lock get no frame callbacks until
@@ -72,6 +66,12 @@ decorations from it.
   renaming a binary. Such a process is not confined anyway; sandboxed
   clients connect through security-context-v1 and get no privileges.
 
+- Shm buffers are read with `pread`, never mapped, so a client that truncates its
+  file cannot crash getaway. The descriptor has to support it, which every memfd
+  or tmpfs file does; a file on a hung network or FUSE mount would still block.
+- On kernels that cannot attach a fence to a dmabuf (before 6.0), presenting
+  waits for the GPU for up to a second instead.
+
 ### Missing protocols in scope
 
 - drm-lease (only if VR is ever needed)
@@ -81,7 +81,7 @@ decorations from it.
 - KMS specifics (gamma blobs, VT switch, `IN_FORMATS` in the scanout tranche,
   `zero_copy` presentation feedback), libinput event coverage (absolute pointer
   motion and keyboard LEDs are handled but only checked through the headless
-  backend), xwayland-satellite supervision. The headless backend renders into
+  backend), the X11 sockets (`getaway-xwayland.socket`). The headless backend renders into
   memory, so these need a real-hardware check.
 - `kms/tests/vkms.rs` covers flips, vblank events, the legacy cursor, tearing
   fallback, direct and offset scanout and the overlay plane on vkms. It needs
@@ -121,7 +121,7 @@ and `target/dev/env` enables debug logs for render and KMS.
 
 - GPU resets: `gfx::Renderer::recover` replaces a lost Vulkan device and keeps
   counting ids, so every old texture id is unknown and buffers upload or import
-  again when next drawn (`render::recover`). getaway quits if that fails for ten
+  again when next drawn (`gpu::recover`). getaway quits if that fails for ten
   seconds. The harness only simulates the loss (`Event::GpuLost`); try it on
   hardware with `cat /sys/kernel/debug/dri/*/amdgpu_gpu_recover`.
 - Several keyboard layouts (`us,ru`); bindings fall back to the first layout.
@@ -131,23 +131,29 @@ and `target/dev/env` enables debug logs for render and KMS.
 - wl_touch, the lid switch, `last-workspace` and `[cursor]`. The libinput side of
   touch and lid is untested by the harness.
 
+- Robustness: coordinates are limited to ±2^20 while decoding, subsurfaces and
+  popups nest at most 32 deep (`bad_parent`, `invalid_popup_parent`), scales are
+  0.1 to 10, activation tokens are random, a descriptor that cannot be sent
+  disconnects the client instead of desynchronizing it, and a failed hotplug scan
+  or input read is logged instead of ending the session (that last one is
+  untested, as it needs a failing device).
+
 ## Resolved (2026-12-27)
 
 Configuration and CLI: `config.toml` is laid over `getaway/src/default.toml`
 and deserialized straight into the structs the compositor uses
-(`backend::settings!`, `Theme`, `KeymapNames`, `Repeat`), and bindings are parsed
+(`kms::settings!`, `Theme`, `KeymapNames`, `Repeat`), and bindings are parsed
 by the same clap definitions as the command line (`getaway/src/cli.rs`), so a new
 option or action is one field or variant; a test fails until `default.toml`
 documents a new option. `getaway reload` applies everything but the permissions
 of connected clients. Untested by the harness: re-applying libinput settings to
-connected devices, and switching xwayland on or off in a real session.
+connected devices, and changing `xwayland` in a real session.
 
 ## Resolved (2026-12-07)
 
-Logging: when stderr is a terminal (greetd connects sessions to the VT),
-getaway connects stdout and stderr to the journal stream socket under the
-identifier `getaway` (children inherit it) and falls back to the terminal if
-that fails; under the journal, by its own connection or `JOURNAL_STREAM`,
+Logging: the session entry starts getaway through `systemd-cat`, so its output
+and that of its children goes to the journal under the identifier `getaway`;
+under the journal (`JOURNAL_STREAM`)
 every line carries its syslog priority. Panics are logged at error priority
 with a backtrace. The level stays `info` unless `RUST_LOG` says otherwise.
 
@@ -256,7 +262,7 @@ overlap, work for toplevel sources, and go silent while locked;
 xwayland-satellite supervised via pidfd (also in the embedded server).
 
 Added 2026-12-02: keyboard-shortcuts-inhibit (privileged:
-`caps::SHORTCUTS_INHIBIT`; active only while its surface has keyboard focus
+`shortcuts-inhibit`; active only while its surface has keyboard focus
 and the session is unlocked; only bindings marked `--inhibitable` are
 passed to the client, everything else, including `--locked` bindings, keeps
 working) and xdg-foreign v2 (unprivileged; random 128-bit handles; imports

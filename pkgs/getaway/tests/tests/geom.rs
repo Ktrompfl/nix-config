@@ -1,4 +1,4 @@
-use geom::{Rect, Region};
+use wm::{Rect, Region};
 
 #[test]
 fn regions_cover_rectangles_made_of_their_parts() {

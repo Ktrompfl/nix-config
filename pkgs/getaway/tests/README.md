@@ -1,7 +1,7 @@
 # getaway-tests
 
 Conformance and robustness tests for the getaway Wayland server. The
-compositor runs in-process on its own thread (`server::embed`) with a
+compositor runs in-process on its own thread (`getaway::embed`) with a
 scripted headless backend; tests talk to it over a real Unix socket using
 a dynamic client that is driven by the protocol XML in `PROTOCOL_DIR`.
 
@@ -15,12 +15,10 @@ Run from the devshell (needs a Vulkan device with a DRM render node):
 
 - `Compositor::new()` / `Compositor::with(Options { .. })` starts a server
   with one 800x600 output by default and the tiling wm without borders or
-  titles. Options: `outputs`, `caps` (privilege by executable name),
+  titles. Options: `outputs`, `caps` (the capabilities every client gets),
   `manual_vblank`, `cursor_plane` (64x64 hardware cursor plane),
   `config` (per-output `OutputConfig`), `settings` (the configuration file:
-  bindings, theme, `xwayland`, which supervises `xwayland-satellite` from
-  `PATH`). Dropping it
-  stops the server and fails the test if the server panicked or returned an
+  bindings, theme). Dropping it stops the server and fails the test if the server panicked or returned an
   error.
 - `comp.input(InputEvent)` / `comp.inputs(..)` / `comp.inject(Event)` feed
   backend events and return once the server has taken them; follow with a

@@ -1,7 +1,10 @@
-use crate::cli::{Action, Bind};
+use crate::{
+    Capability, Caps, CursorConfig, OutputConfig, Repeat, check_keymap,
+    cli::{Action, Bind},
+};
 use clap::Parser;
+use kms::{InputConfig, KeymapNames, OutputInfo};
 use serde::Deserialize;
-use server::{Capability, CursorConfig, InputConfig, InputDevice, KeymapNames, OutputConfig, OutputInfo, Repeat};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -11,6 +14,7 @@ use toml::{Table, Value};
 use wm::{ALT, CTRL, Dir, Keysym, LOGO, Mods, SHIFT, Theme, Trigger};
 
 pub const DEFAULT: &str = include_str!("default.toml");
+pub const SCALES: std::ops::RangeInclusive<f64> = 0.1..=10.0;
 const MOD: Mods = 1 << 31;
 const WORKSPACES: usize = 10;
 
@@ -21,7 +25,7 @@ pub type Binds = BTreeMap<Chord, Bind>;
 pub struct Config {
     pub r#mod: Chord,
     pub window_management_key: Chord,
-    pub xwayland: bool,
+    pub xwayland: Option<String>,
     pub keymap: KeymapNames,
     pub repeat: Repeat,
     pub theme: Theme,
@@ -31,6 +35,13 @@ pub struct Config {
     pub permissions: BTreeMap<String, Vec<Capability>>,
     pub binds: Binds,
     pub pick_binds: Binds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restrict {
+    None,
+    Inhibited,
+    Locked,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -186,6 +197,7 @@ impl Config {
         };
         config.binds = binds("binds", defaults.binds, user.binds)?;
         config.pick_binds = binds("pick-binds", defaults.pick_binds, user.pick_binds)?;
+        config.xwayland.take_if(|display| display.is_empty());
         config.check()?;
         Ok(config)
     }
@@ -197,16 +209,16 @@ impl Config {
                         as in \"Ctrl+Alt+F1\" = \"switch-vt 1\""
                 .into());
         }
-        server::check_keymap(&self.keymap).map_err(|e| format!("keymap: {e}"))?;
+        check_keymap(&self.keymap).map_err(|e| format!("keymap: {e}"))?;
         for (name, keymap) in self.inputs.iter().filter_map(|(name, input)| Some((name, input.keymap.as_ref()?))) {
-            server::check_keymap(keymap).map_err(|e| format!("inputs.{name}.keymap: {e}"))?;
+            check_keymap(keymap).map_err(|e| format!("inputs.{name}.keymap: {e}"))?;
         }
         for (name, output) in &self.outputs {
             if output.workspaces.iter().flatten().any(|&w| w >= WORKSPACES) {
                 return Err(format!("outputs.{name}: workspaces are 0 to {}", WORKSPACES - 1));
             }
-            if output.scale.is_some_and(|s| !(s > 0.0 && s.is_finite())) {
-                return Err(format!("outputs.{name}: scale must be positive"));
+            if output.scale.is_some_and(|s| !SCALES.contains(&s)) {
+                return Err(format!("outputs.{name}: scale must be from {} to {}", SCALES.start(), SCALES.end()));
             }
         }
         if self.theme.border_width < 0 {
@@ -215,28 +227,29 @@ impl Config {
         Ok(())
     }
 
+    pub fn bind(&self, mods: Mods, trigger: Trigger, picking: bool, restrict: Restrict) -> Option<&Bind> {
+        let chord = Chord { mods: mods & (SHIFT | CTRL | ALT | LOGO), trigger: Some(trigger) };
+        let allowed = |b: &&Bind| match restrict {
+            Restrict::None => true,
+            Restrict::Inhibited => !b.inhibitable,
+            Restrict::Locked => b.locked,
+        };
+        let pick = self.pick_binds.get(&chord).filter(|_| picking).filter(allowed);
+        pick.or_else(|| self.binds.get(&chord).filter(|b| b.locked || !picking).filter(allowed))
+    }
+
     pub fn output(&self, info: &OutputInfo) -> OutputConfig {
         let identity = format!("{} {} {}", info.make, info.model, info.serial);
         layered(&self.outputs, &["*", &info.model, &identity, &info.name], OutputConfig::merge)
     }
 
-    pub fn input(&self, device: &InputDevice) -> InputConfig {
-        layered(&self.inputs, &["*", device.kind.name(), device.name], InputConfig::merge)
+    pub fn input_rules(&self) -> kms::Config {
+        let inputs = self.inputs.clone();
+        Rc::new(move |device| layered(&inputs, &["*", device.kind.name(), device.name], InputConfig::merge))
     }
 
-    pub fn server(&self) -> server::Config {
-        let config = Rc::new(self.clone());
-        let (outputs, input, permissions) = (config.clone(), config.clone(), config);
-        server::Config {
-            client_caps: Rc::new(move |name| {
-                permissions.permissions.get(name).into_iter().flatten().fold(0, |caps, &c| caps | c as server::Caps)
-            }),
-            xwayland: self.xwayland,
-            keymap: Some(self.keymap.clone()),
-            repeat: self.repeat,
-            cursor: self.cursor.clone(),
-            input: Rc::new(move |device| input.input(device)),
-            outputs: Rc::new(move |info| outputs.output(info)),
-        }
+    pub fn permissions(&self, program: &str) -> Caps {
+        let granted = |name| self.permissions.get(name).into_iter().flatten().fold(0, |caps, &c| caps | c.bit());
+        granted("*") | granted(program)
     }
 }

@@ -1,7 +1,14 @@
 #![forbid(unsafe_code)]
 
+mod geom;
+mod space;
+mod tiles;
+
 pub use geom::{Color, Rect, Region};
+pub use kbvm::{Keysym, syms as key};
 use serde::{Deserialize, Deserializer};
+pub use space::edges;
+pub use tiles::TileWm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindowId(pub u64);
@@ -10,7 +17,6 @@ pub struct WindowId(pub u64);
 pub struct WindowInfo {
     pub app_id: String,
     pub title: String,
-    pub tag: String,
     pub parent: Option<WindowId>,
     pub modal: bool,
 }
@@ -108,37 +114,11 @@ pub struct WorkspaceInfo {
     pub urgent: bool,
 }
 
-pub trait WindowManager {
-    fn outputs_changed(&mut self, outputs: &[Output]);
-    fn window_added(&mut self, w: WindowId, info: &WindowInfo);
-    fn window_removed(&mut self, w: WindowId);
-    fn window_changed(&mut self, w: WindowId, info: &WindowInfo) -> bool;
-    fn focus(&mut self, w: WindowId, cause: Cause);
-    fn bell(&mut self, w: WindowId);
-    fn pick(&mut self, pick: Option<Pick>);
-    fn fullscreen(&mut self, w: WindowId, on: bool, output: Option<OutputId>);
-    fn pointer(&mut self, at: Hit, pos: (f64, f64), requests: &mut Vec<Request>) -> bool;
-    fn button(&mut self, at: Hit, pos: (f64, f64), button: u32, pressed: bool, requests: &mut Vec<Request>) -> bool;
-    fn workspaces(&self) -> Vec<WorkspaceInfo>;
-    fn activate_workspace(&mut self, name: &str);
-    fn modifiers(&mut self, mods: Mods) -> bool;
-    fn arrange(&self, out: &mut Arrangement);
-}
-
-#[derive(Debug)]
-pub enum Request {
-    Spawn(Vec<String>),
-    Close(WindowId),
-    Kill(WindowId),
-    Quit,
-    SwitchVt(i32),
-    FreezeMirrors(bool),
-    Pick(Option<Picked>),
-    Identify(Picked),
-    Mirror { output: String, source: String },
-    Outputs,
-    Inputs,
-    Reload,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Response {
+    Passed,
+    Taken,
+    Picked(Option<Picked>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,8 +142,6 @@ pub const CTRL: Mods = 4;
 pub const ALT: Mods = 8;
 pub const LOGO: Mods = 64;
 
-pub use kbvm::{Keysym, syms as key};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trigger {
     Key(Keysym),
@@ -176,18 +154,4 @@ pub enum Restrict {
     None,
     Inhibited,
     Locked,
-}
-
-pub trait Policy {
-    fn wm(&mut self) -> &mut dyn WindowManager;
-    fn bound(&self, mods: Mods, trigger: Trigger, restrict: Restrict) -> bool;
-    fn trigger(
-        &mut self,
-        mods: Mods,
-        trigger: Trigger,
-        restrict: Restrict,
-        requests: &mut Vec<Request>,
-    ) -> Option<bool>;
-    fn reload(&mut self) -> Result<(), String>;
-    fn command(&mut self, args: &[String], requests: &mut Vec<Request>) -> Result<String, String>;
 }

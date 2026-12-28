@@ -1,6 +1,6 @@
+use getaway::OutputConfig;
 use getaway_tests::{headless::output_info, *};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
-use server::OutputConfig;
 use std::{
     os::fd::{AsFd, OwnedFd},
     time::{Duration, Instant},
@@ -1226,7 +1226,7 @@ fn feedback_on_the_second_output_syncs_to_that_output() {
 
 // Fullscreen
 
-const BORDERS: &str = "xwayland = false\ntheme.border-width = 3";
+const BORDERS: &str = "theme.border-width = 3";
 
 #[test]
 fn client_fullscreen_covers_exactly_the_output_without_decorations() {

@@ -40,7 +40,6 @@ const PROTOCOLS: &[&str] = &[
     "wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml",
     "wayland-protocols/staging/alpha-modifier/alpha-modifier-v1.xml",
     "wayland-protocols/staging/commit-timing/commit-timing-v1.xml",
-    "wayland-protocols/staging/content-type/content-type-v1.xml",
     "wayland-protocols/staging/cursor-shape/cursor-shape-v1.xml",
     "wayland-protocols/staging/ext-data-control/ext-data-control-v1.xml",
     "wayland-protocols/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml",
@@ -60,8 +59,6 @@ const PROTOCOLS: &[&str] = &[
     "wayland-protocols/staging/xdg-dialog/xdg-dialog-v1.xml",
     "wayland-protocols/staging/xdg-system-bell/xdg-system-bell-v1.xml",
     "wayland-protocols/staging/xdg-toplevel-drag/xdg-toplevel-drag-v1.xml",
-    "wayland-protocols/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml",
-    "wayland-protocols/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml",
     "wayland-protocols/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml",
     "wayland-protocols/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml",
     "wayland-protocols/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml",
@@ -154,7 +151,7 @@ fn emit(code: &mut String, i: &Interface, known: &std::collections::HashSet<&str
     let name = &i.name;
     writeln!(code, "pub mod {name} {{\n#![allow(clippy::all, unused)]\nuse crate::*;").unwrap();
     writeln!(code, "pub const NAME: &str = \"{name}\";\npub const VERSION: u32 = {};", i.version).unwrap();
-    emit_requests(code, &i.requests, known);
+    emit_requests(code, i, known);
     for (opcode, event) in i.events.iter().enumerate() {
         emit_event(code, opcode, event);
     }
@@ -169,15 +166,21 @@ fn emit(code: &mut String, i: &Interface, known: &std::collections::HashSet<&str
     code.push_str("}\n");
 }
 
-fn emit_requests(code: &mut String, requests: &[Message], known: &std::collections::HashSet<&str>) {
-    code.push_str("pub trait Handler {\n");
-    for r in requests {
+fn handled(requests: &[Message]) -> bool {
+    requests.iter().any(|r| !r.destructor || !r.args.is_empty())
+}
+
+fn emit_requests(code: &mut String, i: &Interface, known: &std::collections::HashSet<&str>) {
+    let requests = &i.requests;
+    let handled = handled(requests);
+    code.push_str(if handled { "pub trait Handler {\n" } else { "" });
+    for r in requests.iter().filter(|_| handled) {
         let params: String = r.args.iter().map(|a| format!(", {}: {}", ident(&a.name), request_arg(a).0)).collect();
         writeln!(code, "fn {}(&mut self, cx: Cx{params}) -> impl Reply {{}}", ident(&r.name)).unwrap();
     }
-    code.push_str(
-        "}\npub fn dispatch<H: Handler + Server>(h_: &mut H, cx_: Cx, m_: &mut Msg) -> Result<bool, Error> {\n",
-    );
+    let (end, bound) = if handled { ("}\n", "Handler + Server") } else { ("", "Server") };
+    writeln!(code, "{end}pub fn dispatch<H: {bound}>(h_: &mut H, cx_: Cx, m_: &mut Msg) -> Result<bool, Error> {{")
+        .unwrap();
     let since: Vec<_> = requests.iter().map(|r| r.since).collect();
     writeln!(code, "let since_: [u32; {}] = {since:?};", since.len()).unwrap();
     code.push_str("let bad_ = |e: Malformed| Error::malformed(cx_.obj.id, NAME, e);\n");
@@ -187,7 +190,11 @@ fn emit_requests(code: &mut String, requests: &[Message], known: &std::collectio
         writeln!(code, "{opcode} => {{").unwrap();
         let names: Vec<_> = r.args.iter().map(|a| ident(&a.name)).collect();
         for (a, name) in r.args.iter().zip(&names) {
-            writeln!(code, "let {name} = a_.{}.map_err(bad_)?;", request_arg(a).1).unwrap();
+            let read = match request_arg(a).1 {
+                "int()" if !i.name.starts_with("wl_shm") => "coordinate()",
+                read => read,
+            };
+            writeln!(code, "let {name} = a_.{read}.map_err(bad_)?;").unwrap();
         }
         for (a, name) in r.args.iter().zip(&names) {
             if let ("object", Some(interface)) = (a.ty.as_str(), &a.interface)
@@ -214,7 +221,10 @@ fn emit_requests(code: &mut String, requests: &[Message], known: &std::collectio
         let values: String = names.iter().map(|n| format!(", {n}")).collect();
         writeln!(code, "log::trace!(\"{{}} -> {{}}@{{}}.{}({shown})\", cx_.client, NAME, cx_.obj.id{values});", r.name)
             .unwrap();
-        writeln!(code, "h_.{}(cx_{values}).reply()?;\nOk({})\n}}", ident(&r.name), r.destructor).unwrap();
+        if handled {
+            writeln!(code, "h_.{}(cx_{values}).reply()?;", ident(&r.name)).unwrap();
+        }
+        writeln!(code, "Ok({})\n}}", r.destructor).unwrap();
     }
     code.push_str("_ => unreachable!(),\n}\n}\n");
 }
@@ -228,7 +238,8 @@ fn emit_dispatch(code: &mut String, interfaces: &[Interface]) {
     code.push_str(
         "}\n}\n}\npub fn dispatch<H>(h: &mut H, client: u64, m: &mut Msg) -> Result<bool, Error>\nwhere\nH: Server,\n",
     );
-    variants.iter().for_each(|(_, m)| writeln!(code, "H: {m}::Handler,").unwrap());
+    let handlers = interfaces.iter().filter(|i| handled(&i.requests));
+    handlers.for_each(|i| writeln!(code, "H: {}::Handler,", i.name).unwrap());
     code.push_str("{\nlet (interface, cx) = h.connection(client).lookup(client, m.id)?;\nmatch interface {\n");
     variants.iter().for_each(|(v, m)| writeln!(code, "Interface::{v} => {m}::dispatch(h, cx, m),").unwrap());
     code.push_str("}\n}\n");

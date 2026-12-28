@@ -1,11 +1,13 @@
 #![deny(unsafe_code)]
 
+mod sync;
 mod vulkan;
 
-pub use geom::{Color, Rect};
+pub use sync::{Drm, Timeline, attach_fence, pending_writes, signaled};
 pub use vulkan::{
-    Destination, Dmabuf, Frame, Op, Plane, ReadbackId, Renderer, Stage, TexId, attach_fence, display_rank,
+    Destination, Dmabuf, Frame, Op, Paint, Plane, ReadbackId, Renderer, Stage, TexId, bytes, bytes_mut, display_rank,
 };
+pub use wm::{Color, Rect};
 
 pub trait Source {
     fn size(&self) -> (i32, i32);

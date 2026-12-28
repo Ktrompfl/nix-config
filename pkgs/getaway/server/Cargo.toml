@@ -10,6 +10,7 @@ libc.workspace = true
 kbvm = "0.2"
 xcursor = "0.3"
 log.workspace = true
+serde.workspace = true
 wire = { package = "getaway-wire", path = "../wire" }
 geom = { package = "getaway-geom", path = "../geom" }
 gfx = { package = "getaway-gfx", path = "../gfx" }

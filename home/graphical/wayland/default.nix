@@ -4,6 +4,7 @@
     ./notifications
 
     ./clipboard.nix
+    ./getaway.nix
     ./idle.nix
     ./jay.nix
     ./launcher.nix
@@ -13,7 +14,6 @@
     ./service.nix
     ./status.nix
     ./terminal.nix
-    ./theme.nix
     ./wallpaper.nix
   ];
 

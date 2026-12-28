@@ -81,7 +81,10 @@ pub trait Backend {
         false
     }
     fn switch_vt(&mut self, _vt: i32) {}
-    fn step_vt(&mut self, _delta: i32) {}
+    fn configure_inputs(&mut self, _config: kms::Config) {}
+    fn inputs(&self) -> Vec<(kms::DeviceKind, String)> {
+        vec![]
+    }
     fn set_leds(&mut self, _leds: Leds) {}
 }
 
@@ -175,12 +178,16 @@ impl Backend for Kms {
         true
     }
 
-    fn switch_vt(&mut self, vt: i32) {
-        Kms::switch_vt(self, vt)
+    fn configure_inputs(&mut self, config: kms::Config) {
+        Kms::configure_inputs(self, config)
     }
 
-    fn step_vt(&mut self, delta: i32) {
-        Kms::step_vt(self, delta)
+    fn inputs(&self) -> Vec<(kms::DeviceKind, String)> {
+        Kms::inputs(self)
+    }
+
+    fn switch_vt(&mut self, vt: i32) {
+        Kms::switch_vt(self, vt)
     }
 
     fn set_leds(&mut self, leds: Leds) {

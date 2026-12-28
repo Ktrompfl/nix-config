@@ -27,6 +27,7 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec},
     net::{AddressFamily, SocketFlags, SocketType, netlink},
 };
+use serde::Deserialize;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -45,14 +46,23 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const XRGB8888: u32 = 0x3432_5258;
 const BUFFERS: usize = 2;
 
-pub use input::{ClickMethod, ScrollMethod};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
     Keyboard,
     Pointer,
     Touchpad,
     Other,
+}
+
+impl DeviceKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            DeviceKind::Keyboard => "keyboard",
+            DeviceKind::Pointer => "pointer",
+            DeviceKind::Touchpad => "touchpad",
+            DeviceKind::Other => "other",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,31 +73,51 @@ pub struct InputDevice<'a> {
     pub product: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Accel {
-    Flat(f64),
-    Adaptive(f64),
+macro_rules! choices {
+    ($($name:ident { $($choice:ident),* })*) => {$(
+        #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum $name {
+            $($choice,)*
+        }
+
+        impl From<$name> for input::$name {
+            fn from(choice: $name) -> Self {
+                match choice {
+                    $($name::$choice => Self::$choice,)*
+                }
+            }
+        }
+    )*};
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct InputConfig {
-    pub disabled: bool,
-    pub tap: Option<bool>,
-    pub tap_drag: Option<bool>,
-    pub drag_lock: Option<bool>,
-    pub natural_scroll: Option<bool>,
-    pub left_handed: Option<bool>,
-    pub middle_emulation: Option<bool>,
-    pub disable_while_typing: Option<bool>,
-    pub accel: Option<Accel>,
-    pub scroll_method: Option<ScrollMethod>,
-    pub scroll_button: Option<u32>,
-    pub click_method: Option<ClickMethod>,
-    pub scroll_factor: Option<f64>,
-    pub keymap: Option<KeymapNames>,
+choices! {
+    AccelProfile { Flat, Adaptive }
+    ScrollMethod { NoScroll, TwoFinger, Edge, OnButtonDown }
+    ClickMethod { ButtonAreas, Clickfinger }
 }
 
-pub type Config = fn(&InputDevice) -> InputConfig;
+backend::settings! {
+    pub struct InputConfig {
+        pub enabled: bool,
+        pub tap: bool,
+        pub tap_drag: bool,
+        pub drag_lock: bool,
+        pub natural_scroll: bool,
+        pub left_handed: bool,
+        pub middle_emulation: bool,
+        pub disable_while_typing: bool,
+        pub accel_profile: AccelProfile,
+        pub accel_speed: f64,
+        pub scroll_method: ScrollMethod,
+        pub scroll_button: u32,
+        pub click_method: ClickMethod,
+        pub scroll_factor: f64,
+        pub keymap: KeymapNames,
+    }
+}
+
+pub type Config = Rc<dyn Fn(&InputDevice) -> InputConfig>;
 
 struct Card(OwnedFd);
 
@@ -207,7 +237,7 @@ pub struct Kms {
     card: Card,
     gbm: gbm::Device<Card>,
     input: Option<Libinput>,
-    keyboards: Vec<(input::Device, Option<KeymapNames>)>,
+    devices: Vec<(input::Device, Option<KeymapNames>)>,
     active_keymap: Option<KeymapNames>,
     leds: Leds,
     seat_fd: Option<OwnedFd>,
@@ -310,7 +340,7 @@ impl Kms {
             card,
             gbm,
             input,
-            keyboards: vec![],
+            devices: vec![],
             active_keymap: None,
             leds: Leds::default(),
             seat_fd,
@@ -815,19 +845,20 @@ impl Kms {
         (o.buffers, o.front, o.pending, o.modeset) = (buffers, None, None, true);
     }
 
+    pub fn configure_inputs(&mut self, config: Config) {
+        self.devices.iter_mut().for_each(|(device, keymap)| *keymap = configure_device(device, &config));
+        (self.config, self.active_keymap) = (config, None);
+    }
+
+    pub fn inputs(&self) -> Vec<(DeviceKind, String)> {
+        self.devices.iter().map(|(d, _)| describe(d)).map(|d| (d.kind, d.name.to_string())).collect()
+    }
+
     pub fn switch_vt(&mut self, vt: i32) {
         if let Some(seat) = self.session.borrow_mut().seat.as_mut()
             && let Err(e) = seat.switch_session(vt)
         {
             log::warn!("cannot switch to vt {vt}: {e}");
-        }
-    }
-
-    pub fn step_vt(&mut self, delta: i32) {
-        let active = std::fs::read_to_string("/sys/class/tty/tty0/active").unwrap_or_default();
-        match active.trim().strip_prefix("tty").and_then(|n| n.parse::<i32>().ok()) {
-            Some(vt) => self.switch_vt((vt - 1 + delta).rem_euclid(12) + 1),
-            None => log::warn!("cannot read the active vt from {active:?}"),
         }
     }
 
@@ -978,23 +1009,21 @@ impl Kms {
             match event {
                 input::Event::Device(DeviceEvent::Added(added)) => {
                     let mut device = added.device();
-                    let keymap = configure_device(device.clone(), self.config);
-                    if device.has_capability(DeviceCapability::Keyboard) {
-                        device.led_update(led(self.leds));
-                        self.keyboards.push((device, keymap));
-                    }
+                    let keymap = configure_device(&mut device, &self.config);
+                    device.led_update(led(self.leds));
+                    self.devices.push((device, keymap));
                 }
                 input::Event::Device(DeviceEvent::Removed(removed)) => {
                     let device = removed.device();
-                    self.keyboards.retain(|(k, _)| *k != device);
+                    self.devices.retain(|(d, _)| *d != device);
                 }
                 input::Event::Keyboard(KeyboardEvent::Key(key)) => {
                     let pressed = key.key_state() == KeyState::Pressed;
                     if key.seat_key_count() == u32::from(pressed) {
                         let device = key.device();
-                        let keymap = self.keyboards.iter().find(|(k, _)| *k == device).and_then(|(_, m)| *m);
+                        let keymap = self.devices.iter().find(|(d, _)| *d == device).and_then(|(_, m)| m.clone());
                         if pressed && keymap != self.active_keymap {
-                            self.active_keymap = keymap;
+                            self.active_keymap = keymap.clone();
                             push(InputEvent::ActiveKeymap(keymap));
                         }
                         push(InputEvent::Key { key: key.key(), pressed })
@@ -1014,13 +1043,13 @@ impl Kms {
                     }
                 }
                 input::Event::Pointer(PointerEvent::ScrollWheel(s)) => {
-                    push(scroll(&s, self.config, Scroll::WHEEL, |axis| s.scroll_value_v120(axis)))
+                    push(scroll(&s, &self.config, Scroll::WHEEL, |axis| s.scroll_value_v120(axis)))
                 }
                 input::Event::Pointer(PointerEvent::ScrollFinger(s)) => {
-                    push(scroll(&s, self.config, Scroll::FINGER, |_| 0.0))
+                    push(scroll(&s, &self.config, Scroll::FINGER, |_| 0.0))
                 }
                 input::Event::Pointer(PointerEvent::ScrollContinuous(s)) => {
-                    push(scroll(&s, self.config, Scroll::CONTINUOUS, |_| 0.0))
+                    push(scroll(&s, &self.config, Scroll::CONTINUOUS, |_| 0.0))
                 }
                 input::Event::Gesture(g) => gesture(g).into_iter().for_each(|g| push(InputEvent::Gesture(g))),
                 _ => {}
@@ -1031,7 +1060,7 @@ impl Kms {
 
     pub fn set_leds(&mut self, leds: Leds) {
         self.leds = leds;
-        self.keyboards.iter_mut().for_each(|(k, _)| k.led_update(led(leds)));
+        self.devices.iter_mut().for_each(|(d, _)| d.led_update(led(leds)));
     }
 
     pub fn outputs(&self) -> Vec<OutputInfo> {
@@ -1055,11 +1084,7 @@ fn mode(m: &DrmMode) -> Mode {
 }
 
 fn choose(o: &Output, wanted: Option<Mode>) -> DrmMode {
-    wanted.and_then(|w| o.modes.iter().copied().find(|m| close(&mode(m), &w))).unwrap_or(o.mode)
-}
-
-fn close(a: &Mode, b: &Mode) -> bool {
-    (a.width, a.height) == (b.width, b.height) && a.refresh.abs_diff(b.refresh) < 500
+    wanted.and_then(|w| o.modes.iter().copied().find(|m| mode(m).satisfies(&w))).unwrap_or(o.mode)
 }
 
 fn gesture(event: GestureEvent) -> Option<Gesture> {
@@ -1095,7 +1120,7 @@ fn describe(device: &input::Device) -> InputDevice<'_> {
 
 fn scroll<E: PointerScrollEvent + EventTrait>(
     event: &E,
-    config: Config,
+    config: &Config,
     source: u32,
     value120: impl Fn(Axis) -> f64,
 ) -> InputEvent {
@@ -1112,28 +1137,38 @@ fn scroll<E: PointerScrollEvent + EventTrait>(
     InputEvent::Scroll(Scroll { source, axes: [axis(Axis::Vertical), axis(Axis::Horizontal)] })
 }
 
-fn configure_device(mut device: input::Device, config: Config) -> Option<KeymapNames> {
-    let c = config(&describe(&device));
-    log::info!("input device {:?}: {c:?}", describe(&device));
-    let mode = if c.disabled { SendEventsMode::DISABLED } else { SendEventsMode::ENABLED };
+fn configure_device(device: &mut input::Device, config: &Config) -> Option<KeymapNames> {
+    let c = config(&describe(device));
+    log::info!("input device {:?}: {c:?}", describe(device));
+    let mode = if c.enabled == Some(false) { SendEventsMode::DISABLED } else { SendEventsMode::ENABLED };
     let _ = device.config_send_events_set_mode(mode);
-    c.tap.map(|v| device.config_tap_set_enabled(v));
-    c.tap_drag.map(|v| device.config_tap_set_drag_enabled(v));
-    c.drag_lock.map(|v| device.config_tap_set_drag_lock_enabled(v));
-    c.natural_scroll.map(|v| device.config_scroll_set_natural_scroll_enabled(v));
-    c.left_handed.map(|v| device.config_left_handed_set(v));
-    c.middle_emulation.map(|v| device.config_middle_emulation_set_enabled(v));
-    c.disable_while_typing.map(|v| device.config_dwt_set_enabled(v));
-    c.scroll_method.map(|v| device.config_scroll_set_method(v));
-    c.scroll_button.map(|v| device.config_scroll_set_button(v));
-    c.click_method.map(|v| device.config_click_set_method(v));
-    if let Some(accel) = c.accel {
-        let (profile, speed) = match accel {
-            Accel::Flat(speed) => (input::AccelProfile::Flat, speed),
-            Accel::Adaptive(speed) => (input::AccelProfile::Adaptive, speed),
+    macro_rules! apply {
+        ($($option:ident: $set:ident or $default:ident,)*) => {
+            $(let _ = device.$set(c.$option.unwrap_or(device.$default()));)*
         };
-        let _ = device.config_accel_set_profile(profile);
-        let _ = device.config_accel_set_speed(speed);
+    }
+    apply! {
+        tap: config_tap_set_enabled or config_tap_default_enabled,
+        tap_drag: config_tap_set_drag_enabled or config_tap_default_drag_enabled,
+        drag_lock: config_tap_set_drag_lock_enabled or config_tap_default_drag_lock_enabled,
+        natural_scroll: config_scroll_set_natural_scroll_enabled or config_scroll_default_natural_scroll_enabled,
+        left_handed: config_left_handed_set or config_left_handed_default,
+        middle_emulation: config_middle_emulation_set_enabled or config_middle_emulation_default_enabled,
+        disable_while_typing: config_dwt_set_enabled or config_dwt_default_enabled,
+        scroll_button: config_scroll_set_button or config_scroll_default_button,
+        accel_speed: config_accel_set_speed or config_accel_default_speed,
+    }
+    macro_rules! choose {
+        ($($option:ident: $set:ident or $default:ident,)*) => {
+            $(if let Some(choice) = c.$option.map(Into::into).or(device.$default()) {
+                let _ = device.$set(choice);
+            })*
+        };
+    }
+    choose! {
+        accel_profile: config_accel_set_profile or config_accel_default_profile,
+        scroll_method: config_scroll_set_method or config_scroll_default_method,
+        click_method: config_click_set_method or config_click_default_method,
     }
     c.keymap
 }

@@ -53,10 +53,12 @@ let
     transform = "90";
   };
 
-  # any other output next to the laptop panel, which the compositor mirrors
   external = output "n/." {
     mode = "1920x1080@60Hz";
     position = "0,1080";
+    exec = [
+      ''[ "$XDG_CURRENT_DESKTOP" != getaway ] || getaway mirror "$SHIKANE_OUTPUT_NAME" eDP-1''
+    ];
   };
 
   profiles = [
@@ -102,7 +104,10 @@ in
   wayland.services.shikane = {
     description = "Output configuration";
     # shikane runs each profile's exec through `sh -c`
-    path = [ pkgs.bash ];
+    path = [
+      pkgs.bash
+      pkgs.getaway
+    ];
     # the path changes with the profiles, which restarts the service
     serviceConfig.ExecStart = "${lib.getExe pkgs.shikane} --config ${configFile}";
     slice = "session";

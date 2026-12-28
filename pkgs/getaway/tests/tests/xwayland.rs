@@ -173,7 +173,7 @@ fn until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
 }
 
 fn compositor() -> Compositor {
-    Compositor::with(Options { xwayland: true, ..Default::default() })
+    Compositor::with(Options { settings: "", ..Default::default() })
 }
 
 fn kill(pid: u32) {
@@ -272,12 +272,7 @@ fn two_quick_failures_then_a_stable_satellite_keeps_the_display() {
 fn spawned_programs_see_the_x_display() {
     let s = Scenario::new("stay");
     let comp = Compositor::with(Options {
-        xwayland: true,
-        bindings: |b| {
-            b.bind(0, wm::key::a, |_, cx| {
-                cx.spawn(&["sh", "-c", "echo \"${DISPLAY-unset}\" > \"$GETAWAY_FAKE_XWAYLAND/child\""])
-            });
-        },
+        settings: r#"binds.a = "exec echo ${DISPLAY-unset} > $GETAWAY_FAKE_XWAYLAND/child""#,
         ..Default::default()
     });
     let spawn = s.wait_spawn(1);

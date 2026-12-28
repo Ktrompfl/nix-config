@@ -1,9 +1,9 @@
 use crate::{
     ClientId, Key, State,
     client::Data,
-    output::{self, Override},
+    output::{self, OutputConfig},
 };
-use backend::{Mode, OutputId, OutputInfo};
+use backend::{Mode, OutputId};
 use std::collections::HashMap;
 use wire::*;
 
@@ -42,7 +42,7 @@ pub struct ConfigHead {
 
 pub struct Configuration {
     serial: u32,
-    heads: HashMap<OutputId, Option<Override>>,
+    heads: HashMap<OutputId, Option<OutputConfig>>,
     used: bool,
 }
 
@@ -172,7 +172,7 @@ impl zwlr_output_configuration_v1::Handler for State {
     fn enable_head(&mut self, cx: Cx, id: Obj, head: u32) -> Res {
         unused(self, cx)?;
         let Some(output) = self.get::<Head>((cx.client, head)).map(|h| h.output) else { return Ok(()) };
-        configure(self, cx.key(), output, Some(Override::default()))?;
+        configure(self, cx.key(), output, Some(OutputConfig::default()))?;
         self.set((cx.client, id.id), ConfigHead { config: cx.obj.id, output });
         Ok(())
     }
@@ -200,7 +200,7 @@ pub fn config_gone(st: &mut State, key: Key) {
     }
 }
 
-fn configure(st: &mut State, key: Key, output: OutputId, changes: Option<Override>) -> Res {
+fn configure(st: &mut State, key: Key, output: OutputId, changes: Option<OutputConfig>) -> Res {
     let Some(config) = st.get_mut::<Configuration>(key) else { return Ok(()) };
     if config.heads.insert(output, changes).is_some() {
         let code = zwlr_output_configuration_v1::error::ALREADY_CONFIGURED_HEAD;
@@ -209,7 +209,7 @@ fn configure(st: &mut State, key: Key, output: OutputId, changes: Option<Overrid
     Ok(())
 }
 
-fn config_head(st: &mut State, cx: Cx) -> Option<(&mut Override, Vec<(Obj, Mode)>, Vec<Obj>)> {
+fn config_head(st: &mut State, cx: Cx) -> Option<(&mut OutputConfig, Vec<(Obj, Mode)>, Vec<Obj>)> {
     let &ConfigHead { config, output } = st.get(cx.key())?;
     let (mut modes, mut others) = (vec![], vec![]);
     for (_, h) in st.clients.get(&cx.client)?.states::<Head>() {
@@ -310,20 +310,20 @@ fn finish(st: &mut State, cx: Cx, apply: bool) -> Res {
     Ok(())
 }
 
-fn validate(st: &State, heads: &HashMap<OutputId, Option<Override>>) -> Option<Vec<([String; 4], Override)>> {
-    let infos: Vec<OutputInfo> = st.outputs.iter().map(|o| o.info.clone()).collect();
+fn validate(st: &State, heads: &HashMap<OutputId, Option<OutputConfig>>) -> Option<Vec<([String; 4], OutputConfig)>> {
     let mut overrides = vec![];
     for o in &st.outputs {
-        let mut changes = heads[&o.id].unwrap_or_default();
+        let mut changes = heads[&o.id].clone().unwrap_or_default();
         changes.enabled = Some(heads[&o.id].is_some());
         if let Some(m) = changes.mode {
-            changes.mode = Some(*o.info.modes.iter().find(|x| close(x, &m)).unwrap_or(&m));
+            changes.mode = Some(*o.info.modes.iter().find(|x| x.satisfies(&m)).unwrap_or(&m));
         }
         let (identity, current) = output::override_of(st, &o.info);
         let merged = current.merge(changes);
-        let config = merged.apply((st.output_config)(&o.info, &infos));
-        if config.enabled
-            && let Err(e) = st.backend.test(o.id, config.wanted_mode(), config.vrr)
+        let configured = st.config.borrow().outputs.clone();
+        let config = configured(&o.info).merge(merged.clone());
+        if config.is_enabled()
+            && let Err(e) = st.backend.test(o.id, config.mode, config.has_vrr())
         {
             log::warn!("output configuration for {} refused: {e}", o.info.name);
             return None;
@@ -331,8 +331,4 @@ fn validate(st: &State, heads: &HashMap<OutputId, Option<Override>>) -> Option<V
         overrides.push((identity, merged));
     }
     Some(overrides)
-}
-
-fn close(a: &Mode, b: &Mode) -> bool {
-    (a.width, a.height) == (b.width, b.height) && (b.refresh == 0 || a.refresh.abs_diff(b.refresh) < 500)
 }

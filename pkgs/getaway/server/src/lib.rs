@@ -7,11 +7,11 @@ mod buffer;
 mod client;
 mod commit;
 mod constraints;
+mod control;
 mod cursor;
 mod dmabuf;
 mod dnd;
 mod output;
-mod picker;
 mod privileged {
     pub mod capture;
     pub mod foreign_toplevel;
@@ -49,6 +49,7 @@ use rustix::{
     io::Errno,
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     env,
     error::Error,
@@ -62,34 +63,48 @@ use std::{
     time::Instant,
 };
 use wire::Out;
-use wm::{Cx, Policy, Rect, Request, WindowId};
+use wm::{Policy, Rect, Request, WindowId};
 
 pub use ::backend::KeymapNames;
 pub use ::backend::OutputInfo;
-pub use kms::{Accel, ClickMethod, DeviceKind, InputConfig, InputDevice, ScrollMethod};
+pub use control::request;
+pub use kms::{AccelProfile, ClickMethod, DeviceKind, InputConfig, InputDevice, ScrollMethod};
 pub use output::OutputConfig;
-pub use picker::pick;
 pub use seat::Repeat;
 
 pub type ClientId = u64;
 pub type Key = (ClientId, u32);
 pub type Caps = u32;
 
-pub mod caps {
-    use super::Caps;
-    pub const NONE: Caps = 0;
-    pub const LAYER_SHELL: Caps = 1;
-    pub const DATA_CONTROL: Caps = 2;
-    pub const SCREENCOPY: Caps = 4;
-    pub const SESSION_LOCK: Caps = 8;
-    pub const IDLE_NOTIFY: Caps = 16;
-    pub const FOREIGN_TOPLEVEL: Caps = 32;
-    pub const WORKSPACES: Caps = 64;
-    pub const OUTPUT_MANAGEMENT: Caps = 256;
-    pub const GAMMA: Caps = 512;
-    pub const OUTPUT_POWER: Caps = 1024;
-    pub const SHORTCUTS_INHIBIT: Caps = 2048;
-    pub const SECURITY_CONTEXT: Caps = 4096;
+macro_rules! capabilities {
+    ($($constant:ident $name:ident = $bit:literal,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum Capability {
+            $($name = 1 << $bit,)*
+        }
+
+        pub mod caps {
+            use super::{Capability, Caps};
+            pub const NONE: Caps = 0;
+            $(pub const $constant: Caps = Capability::$name as Caps;)*
+        }
+    };
+}
+
+capabilities! {
+    LAYER_SHELL LayerShell = 0,
+    DATA_CONTROL DataControl = 1,
+    SCREENCOPY Screencopy = 2,
+    SESSION_LOCK SessionLock = 3,
+    IDLE_NOTIFY IdleNotify = 4,
+    FOREIGN_TOPLEVEL ForeignToplevel = 5,
+    WORKSPACES Workspaces = 6,
+    OUTPUT_MANAGEMENT OutputManagement = 8,
+    GAMMA Gamma = 9,
+    OUTPUT_POWER OutputPower = 10,
+    SHORTCUTS_INHIBIT ShortcutsInhibit = 11,
+    SECURITY_CONTEXT SecurityContext = 12,
 }
 
 const LISTENER: u64 = 0;
@@ -100,12 +115,12 @@ const CHILD: u64 = 3;
 pub struct State {
     epoll: OwnedFd,
     socket: Socket,
-    picker: Option<picker::Picker>,
+    control: Option<control::Control>,
     signals: Option<OwnedFd>,
     backend: Box<dyn Backend>,
     scanout_targets: HashMap<u64, gfx::TexId>,
     outputs: Vec<output::Output>,
-    output_config: fn(&OutputInfo, &[OutputInfo]) -> OutputConfig,
+    config: SharedConfig,
     policy: Box<dyn Policy>,
     clients: HashMap<ClientId, client::Client>,
     surfaces: HashMap<Key, surface::Surface>,
@@ -118,7 +133,7 @@ pub struct State {
     drm: Option<Rc<sys::Drm>>,
     profile: profile::Profile,
     management: privileged::output_management::Management,
-    output_overrides: HashMap<[String; 4], output::Override>,
+    output_overrides: HashMap<[String; 4], OutputConfig>,
     capture_targets: HashMap<u64, gfx::TexId>,
     retired: Vec<surface::Retired>,
     cursor_cache: Option<(u64, Rc<gfx::Pixels>)>,
@@ -129,12 +144,10 @@ pub struct State {
     cursor_theme: cursor::Theme,
     presented_feedback: Vec<(Key, OutputId, bool)>,
     xwayland: Option<xwayland::Xwayland>,
-    xwayland_wanted: bool,
     uploader: upload::Uploader,
     renderer: gfx::Renderer,
     garbage: buffer::Garbage,
     format_table: dmabuf::FormatTable,
-    client_caps: fn(&str) -> Caps,
     seat: seat::Seat,
     shell: shell::Shell,
     render_dirty: bool,
@@ -151,23 +164,25 @@ pub struct State {
     quit: bool,
 }
 
+pub type SharedConfig = Rc<RefCell<Config>>;
+
 pub struct Config {
-    pub client_caps: fn(&str) -> Caps,
+    pub client_caps: Rc<dyn Fn(&str) -> Caps>,
     pub xwayland: bool,
     pub keymap: Option<KeymapNames>,
     pub repeat: seat::Repeat,
     pub input: kms::Config,
-    pub outputs: fn(&OutputInfo, &[OutputInfo]) -> OutputConfig,
+    pub outputs: Rc<dyn Fn(&OutputInfo) -> OutputConfig>,
 }
 
 pub fn probe_kms(config: Config) -> Result<(), Box<dyn Error>> {
     let mut renderer = gfx::Renderer::new()?;
-    let mut kms = kms::Kms::open(config.input, renderer.render_node(), renderer.target_formats(), false)?;
+    let mut kms = kms::Kms::open(config.input.clone(), renderer.render_node(), renderer.target_formats(), false)?;
     let infos = kms.outputs();
     for info in &infos {
-        let wanted = (config.outputs)(info, &infos);
+        let wanted = (config.outputs)(info);
         log::info!("{} ({}) {:?}, configured as {wanted:?}", info.name, info.model, info.mode);
-        kms.configure(info.id, wanted.wanted_mode(), wanted.vrr, wanted.enabled)?;
+        kms.configure(info.id, wanted.mode, wanted.has_vrr(), wanted.is_enabled())?;
         let chosen = kms.outputs().into_iter().find(|o| o.id == info.id).map(|o| o.mode);
         log::info!("{}: using {chosen:?}", info.name);
         let size = kms.size(info.id);
@@ -187,14 +202,15 @@ pub fn probe_kms(config: Config) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub fn run(policy: Box<dyn Policy>, config: Config, autostart: &[String]) -> Result<(), Box<dyn Error>> {
+pub fn run(policy: Box<dyn Policy>, config: SharedConfig, autostart: &[String]) -> Result<(), Box<dyn Error>> {
     shm::install_sigbus_handler()?;
     client::raise_fd_limit();
     let renderer = gfx::Renderer::new()?;
-    let backend = Box::new(kms::Kms::open(config.input, renderer.render_node(), renderer.target_formats(), true)?);
+    let input = config.borrow().input.clone();
+    let backend = Box::new(kms::Kms::open(input, renderer.render_node(), renderer.target_formats(), true)?);
     let mut st = State::new(policy, config, backend, renderer, Socket::bind()?, Some(sys::termination()?))?;
     sys::realtime();
-    if st.xwayland_wanted {
+    if st.config.borrow().xwayland {
         xwayland::start(&mut st);
     }
     let session = st.backend.session();
@@ -218,7 +234,7 @@ pub fn run(policy: Box<dyn Policy>, config: Config, autostart: &[String]) -> Res
 
 pub fn embed(
     policy: Box<dyn Policy>,
-    config: Config,
+    config: SharedConfig,
     backend: Box<dyn Backend>,
     listener: UnixListener,
 ) -> Result<(), Box<dyn Error>> {
@@ -226,7 +242,7 @@ pub fn embed(
     let socket = Socket { listener, name: String::new(), path: None, _lock: None };
     socket.listener.set_nonblocking(true)?;
     let mut st = State::new(policy, config, backend, gfx::Renderer::new()?, socket, None)?;
-    if st.xwayland_wanted {
+    if st.config.borrow().xwayland {
         xwayland::start(&mut st);
     }
     serve(&mut st)
@@ -235,7 +251,7 @@ pub fn embed(
 impl State {
     fn new(
         policy: Box<dyn Policy>,
-        config: Config,
+        config: SharedConfig,
         backend: Box<dyn Backend>,
         renderer: gfx::Renderer,
         socket: Socket,
@@ -251,17 +267,17 @@ impl State {
         }
         log::info!("WAYLAND_DISPLAY={}", socket.name);
         let wayland = socket.listener.local_addr()?.as_pathname().map(PathBuf::from);
-        let picker = wayland.map(|path| picker::Picker::bind(&epoll, &path)).transpose();
-        let picker = picker.inspect_err(|e| log::warn!("no screen share picker: {e}")).ok().flatten();
+        let control = wayland.map(|path| control::Control::bind(&epoll, &path)).transpose();
+        let control = control.inspect_err(|e| log::warn!("no control socket: {e}")).ok().flatten();
         let mut st = State {
             epoll,
             socket,
-            picker,
+            control,
             signals,
             backend,
             scanout_targets: HashMap::new(),
             outputs: vec![],
-            output_config: config.outputs,
+            config,
             policy,
             clients: HashMap::new(),
             surfaces: HashMap::new(),
@@ -285,18 +301,16 @@ impl State {
             cursor_theme: Default::default(),
             presented_feedback: vec![],
             xwayland: None,
-            xwayland_wanted: config.xwayland,
             format_table: dmabuf::FormatTable::new(&renderer)?,
             renderer,
             garbage: Default::default(),
             uploader: upload::Uploader::new(),
-            client_caps: config.client_caps,
             seat: seat::Seat::default(),
             shell: shell::Shell::default(),
             render_dirty: true,
             presented: vec![],
             hidden_tick: None,
-            next_id: picker::REQUEST,
+            next_id: control::LISTENER,
             next_global: 0,
             exports: HashMap::new(),
             removed_globals: vec![],
@@ -306,8 +320,7 @@ impl State {
             listeners: vec![],
             quit: false,
         };
-        st.seat.repeat_config = config.repeat;
-        seat::initial_keymap(&mut st, config.keymap)?;
+        st.configure_seat()?;
         Ok(st)
     }
 }
@@ -366,8 +379,7 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
                 LISTENER => client::accept(st),
                 CHILD => xwayland::reap(st),
                 BACKEND => backend_readable = true,
-                picker::LISTENER => picker::accept(st),
-                picker::REQUEST => picker::readable(st),
+                control::LISTENER => control::accept(st),
                 SIGNALS => {
                     let (terminate, child) = st.signals.as_ref().map_or((false, false), sys::signals);
                     if child {
@@ -380,6 +392,7 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
                 }
                 f if commit::is_fence(st, f) => commit::signaled(st, f),
                 f if privileged::capture::is_fence(st, f) => privileged::capture::readbacks(st),
+                r if control::owns(st, r) => control::ready(st, r),
                 l if security::owns(st, l) => security::ready(st, l, flags),
                 c => client::ready(st, c, flags),
             }
@@ -424,12 +437,53 @@ impl State {
         }
     }
 
-    fn run(&mut self, cx: Cx) {
-        for request in cx.requests {
+    fn configure_seat(&mut self) -> io::Result<()> {
+        let (keymap, repeat) = (self.config.borrow().keymap.clone(), self.config.borrow().repeat);
+        seat::configure(self, keymap, repeat)
+    }
+
+    fn reload(&mut self) -> Result<(), String> {
+        self.policy.reload()?;
+        self.shell.dirty = true;
+        let (input, xwayland) = (self.config.borrow().input.clone(), self.config.borrow().xwayland);
+        self.backend.configure_inputs(input);
+        output::reconfigure(self);
+        match (xwayland, self.xwayland.is_some()) {
+            (true, false) => {
+                xwayland::start(self);
+                if self.backend.session() {
+                    self.export_session_environment();
+                }
+            }
+            (false, true) => xwayland::stop(self),
+            _ => {}
+        }
+        self.configure_seat().map_err(|e| format!("cannot apply the keymap: {e}"))?;
+        log::info!("configuration reloaded");
+        Ok(())
+    }
+
+    fn run(&mut self, requests: Vec<Request>) {
+        if let Err(e) = self.perform(requests) {
+            log::error!("{e}");
+        }
+    }
+
+    fn perform(&mut self, requests: Vec<Request>) -> Result<String, String> {
+        let mut reply = String::new();
+        for request in requests {
             match request {
                 Request::Spawn(command) => self.spawn(&command),
                 Request::Close(w) => xdg::close(self, w),
-                Request::Pick(picked) => picker::finish(self, picked),
+                Request::Pick(picked) => control::finish(self, picked),
+                Request::Identify(picked) => reply += &control::identify(self, picked).ok_or("nothing to identify")?,
+                Request::Mirror { output, source } => output::mirror(self, &output, &source)?,
+                Request::Outputs => reply += &output::list(self),
+                Request::Inputs => {
+                    let line = |(kind, name): (DeviceKind, String)| format!("{}\t{name}\n", kind.name());
+                    reply.extend(self.backend.inputs().into_iter().map(line));
+                }
+                Request::Reload => self.reload()?,
                 Request::Kill(w) => {
                     if let Some(&(c, _)) = self.windows.get(&w) {
                         client::kill(self, c);
@@ -437,10 +491,10 @@ impl State {
                 }
                 Request::Quit => self.quit = true,
                 Request::SwitchVt(vt) => self.backend.switch_vt(vt),
-                Request::StepVt(delta) => self.backend.step_vt(delta),
                 Request::FreezeMirrors(freeze) => render::freeze_mirrors(self, freeze),
             }
         }
+        Ok(reply)
     }
 
     fn command(&self, program: &str) -> Command {

@@ -50,7 +50,7 @@ fn vkms() -> Option<Vkms> {
         eprintln!("no vkms device: skipped (see the comment at the top of tests/vkms.rs)");
         return None;
     };
-    let mut kms = Kms::open_card(|_| InputConfig::default(), &path, &[], false).expect("vkms opens");
+    let mut kms = Kms::open_card(std::rc::Rc::new(|_| InputConfig::default()), &path, &[], false).expect("vkms opens");
     let mut events = vec![];
     kms.dispatch(false, &mut events).expect("dispatch");
     let info = events

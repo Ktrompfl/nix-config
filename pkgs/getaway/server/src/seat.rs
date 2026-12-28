@@ -133,7 +133,8 @@ fn send_keymap(out: &mut Out, keyboard: Obj, keymap: &Option<(OwnedFd, u32)>, re
     wl_keyboard::repeat_info(out, keyboard, repeat.rate as i32, repeat.delay as i32);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Repeat {
     pub rate: u32,
     pub delay: u32,
@@ -180,7 +181,7 @@ pub fn input(st: &mut State, event: InputEvent) {
     match event {
         InputEvent::Keymap(fd, size) => keymap(st, fd, size),
         InputEvent::ActiveKeymap(names) => {
-            if let Err(e) = select_keymap(st, names) {
+            if let Err(e) = select_keymap(st, names.clone()) {
                 log::warn!("cannot switch keymap to {names:?}: {e}");
             }
         }
@@ -259,17 +260,21 @@ fn keymap(st: &mut State, fd: OwnedFd, size: u32) {
     }
 }
 
-pub fn initial_keymap(st: &mut State, names: Option<KeymapNames>) -> std::io::Result<()> {
-    st.seat.default_keymap = names;
+pub fn configure(st: &mut State, names: Option<KeymapNames>, repeat: Repeat) -> std::io::Result<()> {
+    if st.seat.repeat_config != repeat {
+        st.seat.keymap_text = None;
+    }
+    (st.seat.default_keymap, st.seat.repeat_config) = (names, repeat);
+    st.seat.compiled.clear();
     select_keymap(st, None)
 }
 
 fn select_keymap(st: &mut State, names: Option<KeymapNames>) -> std::io::Result<()> {
-    let names = names.or(st.seat.default_keymap);
+    let names = names.or_else(|| st.seat.default_keymap.clone());
     let (fd, size) = match st.seat.compiled.iter().find(|(n, ..)| *n == names) {
         Some((_, fd, size)) => (fd.try_clone()?, *size),
         None => {
-            let (fd, size) = compile_keymap(names)?;
+            let (fd, size) = compile_keymap(names.as_ref())?;
             st.seat.compiled.push((names, fd.try_clone()?, size));
             (fd, size)
         }
@@ -278,14 +283,15 @@ fn select_keymap(st: &mut State, names: Option<KeymapNames>) -> std::io::Result<
     Ok(())
 }
 
-fn compile_keymap(names: Option<KeymapNames>) -> std::io::Result<(OwnedFd, u32)> {
+fn compile_keymap(names: Option<&KeymapNames>) -> std::io::Result<(OwnedFd, u32)> {
     let text = match names {
         Some(names) => {
-            let groups = [rmlvo::Group { layout: names.layout, variant: names.variant }];
+            let groups = [rmlvo::Group { layout: &names.layout, variant: &names.variant }];
+            let options: Vec<&str> = names.options.iter().map(String::as_str).collect();
             let mut context = kbvm::xkb::Context::builder();
             option_env!("GETAWAY_XKB_ROOT").inspect(|root| context.append_path(root));
             let context = context.build();
-            context.keymap_from_names(WriteToLog, None, None, Some(&groups), Some(names.options)).format().to_string()
+            context.keymap_from_names(WriteToLog, None, None, Some(&groups), Some(&options)).format().to_string()
         }
         None => include_str!("default.xkb").to_string(),
     };
@@ -396,15 +402,15 @@ fn toggle(keys: &mut HashSet<u32>, key: u32, pressed: bool) -> bool {
 }
 
 fn binding(st: &mut State, mods: u32, sym: wm::Keysym) -> Option<bool> {
-    let mut cx = wm::Cx::default();
+    let mut requests = vec![];
     let restrict = match (session_lock::locked(st), st.states::<ShortcutsInhibitor>().any(|i| i.2.active)) {
         (true, _) => wm::Restrict::Locked,
         (false, true) => wm::Restrict::Inhibited,
         (false, false) => wm::Restrict::None,
     };
-    let repeat = st.policy.key(mods, sym, restrict, &mut cx)?;
+    let repeat = st.policy.key(mods, sym, restrict, &mut requests)?;
     st.shell.dirty = true;
-    st.run(cx);
+    st.run(requests);
     Some(repeat)
 }
 
@@ -571,9 +577,9 @@ fn hover(st: &mut State, x: f64, y: f64, moved: bool) {
         st.render_dirty |= std::mem::replace(&mut st.cursor, cursor) != cursor;
     }
     if moved && !session_lock::locked(st) {
-        let mut cx = wm::Cx::default();
-        st.shell.dirty |= st.policy.wm().pointer(at, (x, y), &mut cx);
-        st.run(cx);
+        let mut requests = vec![];
+        st.shell.dirty |= st.policy.wm().pointer(at, (x, y), &mut requests);
+        st.run(requests);
     }
     let Some((focus, sx, sy)) = hit else { return };
     if !entered && !moved && st.seat.local == (sx, sy) {
@@ -670,11 +676,11 @@ pub fn button(st: &mut State, button: u32, pressed: bool) {
         if pressed {
             click(st);
         }
-        let mut cx = wm::Cx::default();
+        let mut requests = vec![];
         let at = st.seat.pointer.unwrap_or_default();
-        let consumed = st.policy.wm().button(st.seat.hit, at, button, pressed, &mut cx);
+        let consumed = st.policy.wm().button(st.seat.hit, at, button, pressed, &mut requests);
         st.shell.dirty = true;
-        st.run(cx);
+        st.run(requests);
         if consumed && pressed {
             st.seat.swallowed.insert(button);
         }

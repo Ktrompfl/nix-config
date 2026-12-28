@@ -5,7 +5,6 @@ use std::{
     os::fd::{AsFd, OwnedFd},
     time::{Duration, Instant},
 };
-use wm::Theme;
 
 const BG: u32 = 0xff303030;
 const RED: u32 = 0xffff0000;
@@ -559,12 +558,12 @@ fn buffer_transforms_with_a_viewport_source_crop_the_transformed_buffer() {
     });
 }
 
-fn scale_two(_: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
-    OutputConfig { enabled: true, scale: Some(2.0), ..Default::default() }
+fn scale_two(_: &OutputInfo) -> OutputConfig {
+    OutputConfig { scale: Some(2.0), ..Default::default() }
 }
 
-fn scale_one_and_a_half(_: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
-    OutputConfig { enabled: true, scale: Some(1.5), ..Default::default() }
+fn scale_one_and_a_half(_: &OutputInfo) -> OutputConfig {
+    OutputConfig { scale: Some(1.5), ..Default::default() }
 }
 
 #[test]
@@ -688,7 +687,7 @@ fn fractional_output_scale_upscales_scale_one_content() {
 #[test]
 fn subsurfaces_at_a_fractional_scale_leave_no_seams() {
     let comp = compositor(Options {
-        config: |_, _| OutputConfig { enabled: true, scale: Some(1.25), ..Default::default() },
+        config: |_| OutputConfig { scale: Some(1.25), ..Default::default() },
         ..Default::default()
     });
     let mut s = Scene::new(&comp);
@@ -734,8 +733,8 @@ fn output_scale_change_updates_preferred_scales_and_configures() {
 
 // Output transform
 
-fn rotated<const T: u32>(_: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
-    OutputConfig { enabled: true, transform: T, ..Default::default() }
+fn rotated<const T: u32>(_: &OutputInfo) -> OutputConfig {
+    OutputConfig { transform: Some(T), ..Default::default() }
 }
 
 fn check_output_transform(comp: Compositor, t: u32) {
@@ -811,7 +810,7 @@ fn output_flipped_270_maps_the_layout_onto_the_framebuffer() {
 #[test]
 fn rotated_scaled_output_places_subsurfaces_in_logical_coordinates() {
     let comp = compositor(Options {
-        config: |_, _| OutputConfig { enabled: true, scale: Some(2.0), transform: 1, ..Default::default() },
+        config: |_| OutputConfig { scale: Some(2.0), transform: Some(1), ..Default::default() },
         ..Default::default()
     });
     let mut s = Scene::new(&comp);
@@ -1183,7 +1182,7 @@ fn feedback_for_a_window_covered_by_fullscreen_is_discarded() {
 
 #[test]
 fn feedback_for_a_window_on_a_hidden_workspace_is_discarded() {
-    let comp = compositor(headless::user_config());
+    let comp = compositor(Options::default());
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let w = Window::new(&mut c, &g, RED);
@@ -1227,13 +1226,11 @@ fn feedback_on_the_second_output_syncs_to_that_output() {
 
 // Fullscreen
 
-fn themed() -> Theme {
-    Theme { border_width: 3, ..headless::theme() }
-}
+const BORDERS: &str = "xwayland = false\ntheme.border-width = 3";
 
 #[test]
 fn client_fullscreen_covers_exactly_the_output_without_decorations() {
-    let comp = compositor(Options { theme: themed, ..Default::default() });
+    let comp = compositor(Options { settings: BORDERS, ..Default::default() });
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let mut a = Window::new(&mut c, &g, RED);
@@ -1307,7 +1304,7 @@ fn fullscreen_surfaces_get_a_scanout_tranche_of_only_the_opaque_formats_that_sca
 
 #[test]
 fn binding_toggles_fullscreen_and_restores_the_tiling() {
-    let comp = compositor(headless::user_config());
+    let comp = compositor(Options::default());
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let mut a = Window::new(&mut c, &g, RED);
@@ -1374,7 +1371,7 @@ fn fullscreen_ignores_exclusive_zones_and_stacks_between_top_and_overlay() {
 
 #[test]
 fn fullscreen_on_one_output_leaves_the_other_output_alone() {
-    let comp = compositor(Options { outputs: vec![(800, 600), (640, 480)], ..headless::user_config() });
+    let comp = compositor(Options { outputs: vec![(800, 600), (640, 480)], ..Default::default() });
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let _a = Window::new(&mut c, &g, RED);
@@ -1531,9 +1528,9 @@ fn outputs_are_placed_side_by_side_and_each_shows_its_windows() {
     assert_eq!(enters, vec![Some(second)]);
 }
 
-fn stacked(info: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
+fn stacked(info: &OutputInfo) -> OutputConfig {
     let position = if info.name == "HEADLESS-2" { (100, 600) } else { (0, 0) };
-    OutputConfig { enabled: true, position: Some(position), ..Default::default() }
+    OutputConfig { position: Some(position), ..Default::default() }
 }
 
 #[test]
@@ -1560,9 +1557,9 @@ fn configured_positions_place_outputs_in_the_layout() {
     assert_ne!(seat.pointer_focus(&c), Some(b.surface), "x 50 is left of the lower output; the pointer stays put");
 }
 
-fn mirrored(info: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
+fn mirrored(info: &OutputInfo) -> OutputConfig {
     let mirror = (info.name == "HEADLESS-2").then(|| "HEADLESS-1".to_string());
-    OutputConfig { enabled: true, mirror, ..Default::default() }
+    OutputConfig { mirror, ..Default::default() }
 }
 
 fn mirror_scene(comp: &Compositor) -> (Client, Window) {
@@ -1609,8 +1606,8 @@ fn mirror_follows_source_updates() {
     expect_frame(&comp, 2, "mirror updated", |_, _| Some(YELLOW));
 }
 
-fn second_disabled(info: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
-    OutputConfig { enabled: info.name != "HEADLESS-2", ..Default::default() }
+fn second_disabled(info: &OutputInfo) -> OutputConfig {
+    OutputConfig { enabled: Some(info.name != "HEADLESS-2"), ..Default::default() }
 }
 
 #[test]

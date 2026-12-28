@@ -5,6 +5,7 @@ use crate::{
     scale::{self, WlOutput},
 };
 use backend::{Mode, OutputEvent, OutputId, OutputInfo};
+use serde::{Deserialize, Deserializer};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
@@ -14,61 +15,58 @@ use wm::Rect;
 
 pub const GLOBAL_BASE: u32 = 1000;
 pub const VERSION: u32 = 4;
+const NO_MIRROR: &str = "off";
 
-#[derive(Clone, Debug, Default)]
-pub struct OutputConfig {
-    pub enabled: bool,
-    pub mode: Option<(i32, i32, f64)>,
-    pub position: Option<(i32, i32)>,
-    pub scale: Option<f64>,
-    pub transform: u32,
-    pub vrr: bool,
-    pub workspaces: Vec<usize>,
-    pub mirror: Option<String>,
+backend::settings! {
+    pub struct OutputConfig {
+        pub enabled: bool,
+        pub mode: Mode,
+        pub position: (i32, i32),
+        pub scale: f64,
+        #[serde(deserialize_with = "transform")]
+        pub transform: u32,
+        pub vrr: bool,
+        pub workspaces: Vec<usize>,
+        pub mirror: String,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Transform {
+    Normal,
+    #[serde(rename = "90")]
+    Rotated90,
+    #[serde(rename = "180")]
+    Rotated180,
+    #[serde(rename = "270")]
+    Rotated270,
+    Flipped,
+    #[serde(rename = "flipped-90")]
+    Flipped90,
+    #[serde(rename = "flipped-180")]
+    Flipped180,
+    #[serde(rename = "flipped-270")]
+    Flipped270,
+}
+
+fn transform<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    Ok(Some(Transform::deserialize(d)? as u32))
 }
 
 impl OutputConfig {
-    pub fn wanted_mode(&self) -> Option<Mode> {
-        self.mode.map(|(width, height, hz)| Mode { width, height, refresh: (hz * 1000.0).round() as u32 })
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    pub fn has_vrr(&self) -> bool {
+        self.vrr.unwrap_or(false)
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Override {
-    pub enabled: Option<bool>,
-    pub mode: Option<Mode>,
-    pub position: Option<(i32, i32)>,
-    pub transform: Option<u32>,
-    pub scale: Option<f64>,
-    pub vrr: Option<bool>,
-}
-
-impl Override {
-    pub fn merge(self, newer: Override) -> Override {
-        Override {
-            enabled: newer.enabled.or(self.enabled),
-            mode: newer.mode.or(self.mode),
-            position: newer.position.or(self.position),
-            transform: newer.transform.or(self.transform),
-            scale: newer.scale.or(self.scale),
-            vrr: newer.vrr.or(self.vrr),
-        }
-    }
-
-    pub fn apply(&self, mut config: OutputConfig) -> OutputConfig {
-        config.enabled = self.enabled.unwrap_or(config.enabled);
-        config.mode = self.mode.map(|m| (m.width, m.height, f64::from(m.refresh) / 1000.0)).or(config.mode);
-        config.position = self.position.or(config.position);
-        config.transform = self.transform.unwrap_or(config.transform);
-        config.scale = self.scale.or(config.scale);
-        config.vrr = self.vrr.unwrap_or(config.vrr);
-        config
-    }
-}
-
-pub fn override_of(st: &State, info: &OutputInfo) -> ([String; 4], Override) {
+pub fn override_of(st: &State, info: &OutputInfo) -> ([String; 4], OutputConfig) {
     let identity = info.identity().map(String::from);
-    let current = st.output_overrides.get(&identity).copied().unwrap_or_default();
+    let current = st.output_overrides.get(&identity).cloned().unwrap_or_default();
     (identity, current)
 }
 
@@ -160,26 +158,77 @@ fn removed(st: &mut State, id: OutputId) {
     }
 }
 
+pub fn wanted(st: &State, info: &OutputInfo) -> OutputConfig {
+    let configured = st.config.borrow().outputs.clone();
+    configured(info).merge(override_of(st, info).1)
+}
+
+pub fn mirror(st: &mut State, name: &str, source: &str) -> Result<(), String> {
+    let known = |name: &str| {
+        let info = st.outputs.iter().map(|o| &o.info).find(|info| info.name == name);
+        info.cloned().ok_or_else(|| format!("no output {name}, see `getaway outputs`"))
+    };
+    let info = known(name)?;
+    let mirrored = |info: &OutputInfo| wanted(st, info).mirror.filter(|m| m != NO_MIRROR);
+    if source != NO_MIRROR {
+        if source == name {
+            return Err(format!("{name} cannot mirror itself"));
+        }
+        if let Some(other) = mirrored(&known(source)?) {
+            return Err(format!("{source} itself mirrors {other}"));
+        }
+    }
+    if mirrored(&info).as_deref().unwrap_or(NO_MIRROR) == source {
+        return Ok(());
+    }
+    let (identity, current) = override_of(st, &info);
+    st.output_overrides.insert(identity, OutputConfig { mirror: Some(source.into()), ..current });
+    reconfigure(st);
+    Ok(())
+}
+
+pub fn list(st: &State) -> String {
+    let line = |o: &Output| {
+        let state = match o.mirror.and_then(|m| find(st, m)) {
+            _ if !o.enabled => "disabled".into(),
+            Some(source) => format!("mirrors {}", source.info.name),
+            None => format!("at {},{} scale {}", o.rect.x, o.rect.y, o.scale),
+        };
+        let [name, make, model, serial] = o.info.identity();
+        format!("{name}\t{make} {model} {serial}\t{}\t{state}\n", o.info.mode)
+    };
+    st.outputs.iter().map(line).collect()
+}
+
 pub fn reconfigure(st: &mut State) -> bool {
     let mut configured = true;
     let infos: Vec<OutputInfo> = st.outputs.iter().map(|o| o.info.clone()).collect();
-    let configs: Vec<OutputConfig> =
-        infos.iter().map(|info| override_of(st, info).1.apply((st.output_config)(info, &infos))).collect();
+    let configs: Vec<OutputConfig> = infos.iter().map(|info| wanted(st, info)).collect();
     let source = |name: &String| {
         let index = st.outputs.iter().position(|o| &o.info.name == name)?;
         let source = &configs[index];
-        (source.enabled && source.mirror.is_none()).then_some(st.outputs[index].id)
+        (source.is_enabled() && source.mirror.as_deref().is_none_or(|m| m == NO_MIRROR)).then_some(st.outputs[index].id)
     };
     let mirrors: Vec<Option<OutputId>> = configs.iter().map(|c| c.mirror.as_ref().and_then(source)).collect();
     let mut placed_right = 0;
     for (o, (config, mirror)) in st.outputs.iter_mut().zip(configs.into_iter().zip(mirrors)) {
-        if let Err(e) = st.backend.configure(o.id, config.wanted_mode(), config.vrr, config.enabled && !o.off) {
+        if let Err(e) = st.backend.configure(
+            o.id,
+            config.mode.or(o.info.preferred),
+            config.has_vrr(),
+            config.is_enabled() && !o.off,
+        ) {
             log::warn!("cannot configure output {}: {e}", o.info.name);
             configured = false;
         }
         o.scale = config.scale.unwrap_or(o.info.scale);
-        (o.transform, o.enabled, o.vrr, o.workspaces, o.mirror) =
-            (config.transform & 7, config.enabled, config.vrr, config.workspaces, mirror);
+        (o.transform, o.enabled, o.vrr, o.workspaces, o.mirror) = (
+            config.transform.unwrap_or(0) & 7,
+            config.is_enabled(),
+            config.has_vrr(),
+            config.workspaces.unwrap_or_default(),
+            mirror,
+        );
         let (w, h) = o.frame().logical_size();
         let size = (logical(w, o.scale), logical(h, o.scale));
         let (x, y) = config.position.unwrap_or((placed_right, 0));

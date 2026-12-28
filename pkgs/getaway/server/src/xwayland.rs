@@ -108,12 +108,15 @@ pub fn reap(st: &mut State) {
     x.failures = if x.started.elapsed() < QUICK { x.failures + 1 } else { 0 };
     if x.failures >= 3 {
         log::error!("xwayland-satellite keeps exiting ({status}), giving up");
-        st.xwayland = None;
-        if st.backend.session() {
-            let _ = std::process::Command::new("systemctl").args(["--user", "unset-environment", "DISPLAY"]).status();
-        }
-        return;
+        return stop(st);
     }
     log::warn!("xwayland-satellite exited ({status}), restarting");
     spawn(st);
+}
+
+pub fn stop(st: &mut State) {
+    st.xwayland = None;
+    if st.backend.session() {
+        let _ = std::process::Command::new("systemctl").args(["--user", "unset-environment", "DISPLAY"]).status();
+    }
 }

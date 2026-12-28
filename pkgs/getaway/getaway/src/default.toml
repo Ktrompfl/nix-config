@@ -1,0 +1,239 @@
+# The defaults of getaway, and every option it has. ~/.config/getaway/config.toml
+# is laid over this file: tables are merged, anything else replaces the default.
+# `getaway check` validates it and `getaway reload` applies it.
+
+# What `Mod` means in key bindings: Super, Alt, Ctrl, Shift or several of them,
+# joined with `+`.
+mod = "Super"
+
+# Holding this shows the focused window and lets the mouse move and resize.
+window-management-key = "Mod"
+
+# Start xwayland-satellite for X11 programs.
+xwayland = true
+
+# XKB names, see xkeyboard-config(7).
+[keymap]
+layout = "us"
+variant = ""
+options = []
+
+# Keys per second after so many milliseconds; a rate of 0 turns repeat off.
+[repeat]
+rate = 25
+delay = 600
+
+[theme]
+background = "#1d2021"
+border-focused = "#83a598"
+selection = "#fabd2f"
+border-width = 1
+
+# Per monitor, by connector ("eDP-1"), "make model serial", model or "*"; the
+# first of these that sets an option wins. `getaway outputs` lists them. Changes
+# made with wlr-output-management (kanshi, shikane, wlr-randr) or
+# `getaway mirror` come first.
+#
+# [outputs.eDP-1]
+# enabled = true
+# mode = "1920x1080@60"
+# position = [0, 0]
+# scale = 1.25
+# transform = "normal"          # 90, 180, 270, flipped, flipped-90, ...
+# vrr = false
+# workspaces = [1, 2, 3]        # the workspaces that open here
+# mirror = "HDMI-A-1"
+[outputs]
+
+# Per device, by name, kind (keyboard, pointer, touchpad, other) or "*"; the
+# first of these that sets an option wins. `getaway inputs` lists them. Unset
+# options are left to libinput.
+#
+# [inputs.touchpad]
+# enabled = true
+# tap = true
+# tap-drag = true
+# drag-lock = false
+# natural-scroll = true
+# left-handed = false
+# middle-emulation = false
+# disable-while-typing = true
+# accel-profile = "adaptive"    # flat
+# accel-speed = 0.0             # -1 to 1
+# scroll-method = "two-finger"  # edge, on-button-down, no-scroll
+# scroll-button = 274
+# scroll-factor = 1.0
+# click-method = "clickfinger"  # button-areas
+# keymap = { layout = "de", variant = "", options = [] }
+[inputs]
+
+# Privileged protocols by the name of the executable; sandboxed programs never
+# get any. Applies to programs started after a reload. The protocols are
+# layer-shell, data-control, screencopy, session-lock, idle-notify,
+# foreign-toplevel, workspaces, output-management, gamma, output-power,
+# shortcuts-inhibit and security-context.
+[permissions]
+awww-daemon = ["layer-shell"]
+fuzzel = ["layer-shell"]
+gammastep = ["gamma"]
+grim = ["screencopy", "foreign-toplevel"]
+i3bar-wl = ["layer-shell", "workspaces"]
+kanshi = ["output-management"]
+shikane = ["output-management"]
+slurp = ["layer-shell"]
+swayidle = ["idle-notify"]
+swaylock = ["layer-shell", "session-lock"]
+swaync = ["layer-shell"]
+waybar = ["layer-shell", "foreign-toplevel", "workspaces"]
+wayland-pipewire-idle-inhibit = ["layer-shell"]
+wdisplays = ["output-management"]
+wl-clip-persist = ["data-control"]
+wl-copy = ["data-control"]
+wl-mirror = ["screencopy"]
+wl-paste = ["data-control"]
+wl-present = ["screencopy"]
+wlopm = ["output-power"]
+wlr-randr = ["output-management"]
+wlrctl = ["layer-shell", "foreign-toplevel", "workspaces"]
+wlsunset = ["gamma"]
+xdg-desktop-portal-blit = ["screencopy", "foreign-toplevel", "workspaces"]
+
+# A binding is a command of `getaway`, after any of these flags:
+#   --repeat       again and again while the key is held
+#   --locked       also while the session is locked
+#   --inhibitable  not while a program grabs the shortcuts
+# Everything after `exec` goes to the shell as it is. "none" removes a default.
+# Keys are xkb keysym names without Shift applied: "Mod+Shift+1", not "Mod+!".
+#
+# getaway refuses a configuration that leaves fewer than two virtual terminals to
+# switch to. `switch-vt` always works while locked.
+[binds]
+"Mod+h" = "--repeat focus left"
+"Mod+j" = "--repeat focus down"
+"Mod+k" = "--repeat focus up"
+"Mod+l" = "--repeat focus right"
+"Mod+Left" = "--repeat focus left"
+"Mod+Down" = "--repeat focus down"
+"Mod+Up" = "--repeat focus up"
+"Mod+Right" = "--repeat focus right"
+
+"Mod+Shift+h" = "--repeat move left"
+"Mod+Shift+j" = "--repeat move down"
+"Mod+Shift+k" = "--repeat move up"
+"Mod+Shift+l" = "--repeat move right"
+"Mod+Shift+Left" = "--repeat move left"
+"Mod+Shift+Down" = "--repeat move down"
+"Mod+Shift+Up" = "--repeat move up"
+"Mod+Shift+Right" = "--repeat move right"
+
+"Mod+Ctrl+h" = "edge left"
+"Mod+Ctrl+j" = "edge down"
+"Mod+Ctrl+k" = "edge up"
+"Mod+Ctrl+l" = "edge right"
+"Mod+Ctrl+Left" = "edge left"
+"Mod+Ctrl+Down" = "edge down"
+"Mod+Ctrl+Up" = "edge up"
+"Mod+Ctrl+Right" = "edge right"
+
+"Mod+0" = "workspace 0"
+"Mod+1" = "workspace 1"
+"Mod+2" = "workspace 2"
+"Mod+3" = "workspace 3"
+"Mod+4" = "workspace 4"
+"Mod+5" = "workspace 5"
+"Mod+6" = "workspace 6"
+"Mod+7" = "workspace 7"
+"Mod+8" = "workspace 8"
+"Mod+9" = "workspace 9"
+
+"Mod+Shift+0" = "move-to-workspace 0"
+"Mod+Shift+1" = "move-to-workspace 1"
+"Mod+Shift+2" = "move-to-workspace 2"
+"Mod+Shift+3" = "move-to-workspace 3"
+"Mod+Shift+4" = "move-to-workspace 4"
+"Mod+Shift+5" = "move-to-workspace 5"
+"Mod+Shift+6" = "move-to-workspace 6"
+"Mod+Shift+7" = "move-to-workspace 7"
+"Mod+Shift+8" = "move-to-workspace 8"
+"Mod+Shift+9" = "move-to-workspace 9"
+
+"Mod+Tab" = "--repeat next-workspace"
+"Mod+Shift+Tab" = "--repeat previous-workspace"
+
+"Mod+q" = "close"
+"Mod+Shift+q" = "kill"
+"Mod+f" = "fullscreen"
+"Mod+r" = "rotate clockwise"
+"Mod+Shift+r" = "rotate counterclockwise"
+"Mod+m" = "flip"
+"Mod+c" = "warp-pointer"
+"Mod+z" = "freeze-mirrors on"
+"Mod+Shift+z" = "freeze-mirrors off"
+"Mod+Shift+c" = "reload"
+"Mod+Shift+e" = "quit"
+
+"Mod+Return" = "exec foot"
+"Mod+d" = "exec fuzzel"
+
+"Ctrl+Alt+F1" = "switch-vt 1"
+"Ctrl+Alt+F2" = "switch-vt 2"
+"Ctrl+Alt+F3" = "switch-vt 3"
+"Ctrl+Alt+F4" = "switch-vt 4"
+"Ctrl+Alt+F5" = "switch-vt 5"
+"Ctrl+Alt+F6" = "switch-vt 6"
+"Ctrl+Alt+F7" = "switch-vt 7"
+"Ctrl+Alt+F8" = "switch-vt 8"
+"Ctrl+Alt+F9" = "switch-vt 9"
+"Ctrl+Alt+F10" = "switch-vt 10"
+"Ctrl+Alt+F11" = "switch-vt 11"
+"Ctrl+Alt+F12" = "switch-vt 12"
+
+# While picking a source for `getaway pick`; of the bindings above only the
+# `--locked` ones work then.
+[pick-binds]
+"h" = "--repeat focus left"
+"j" = "--repeat focus down"
+"k" = "--repeat focus up"
+"l" = "--repeat focus right"
+"Left" = "--repeat focus left"
+"Down" = "--repeat focus down"
+"Up" = "--repeat focus up"
+"Right" = "--repeat focus right"
+"0" = "workspace 0"
+"1" = "workspace 1"
+"2" = "workspace 2"
+"3" = "workspace 3"
+"4" = "workspace 4"
+"5" = "workspace 5"
+"6" = "workspace 6"
+"7" = "workspace 7"
+"8" = "workspace 8"
+"9" = "workspace 9"
+"Return" = "pick-accept"
+"Escape" = "pick-cancel"
+
+"Mod+h" = "--repeat focus left"
+"Mod+j" = "--repeat focus down"
+"Mod+k" = "--repeat focus up"
+"Mod+l" = "--repeat focus right"
+"Mod+Left" = "--repeat focus left"
+"Mod+Down" = "--repeat focus down"
+"Mod+Up" = "--repeat focus up"
+"Mod+Right" = "--repeat focus right"
+"Mod+0" = "workspace 0"
+"Mod+1" = "workspace 1"
+"Mod+2" = "workspace 2"
+"Mod+3" = "workspace 3"
+"Mod+4" = "workspace 4"
+"Mod+5" = "workspace 5"
+"Mod+6" = "workspace 6"
+"Mod+7" = "workspace 7"
+"Mod+8" = "workspace 8"
+"Mod+9" = "workspace 9"
+"Mod+Return" = "pick-accept"
+"Mod+Escape" = "pick-cancel"
+
+"Tab" = "pick-next"
+"Shift+Tab" = "pick-previous"
+"Mod+Tab" = "--repeat next-workspace"
+"Mod+Shift+Tab" = "--repeat previous-workspace"

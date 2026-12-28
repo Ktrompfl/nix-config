@@ -1,7 +1,7 @@
 # getaway: known issues
 
 Spec audit of 2026-12-01 against the protocol XML in `pkgs.getaway.protocols`,
-extended by the test suite in `tests/` (759 tests, all passing). Every fixed
+extended by the test suite in `tests/` (821 tests, all passing). Every fixed
 item below is covered by a test that asserts the spec-correct behaviour.
 
 Scope (decided 2026-12-01): desktop tiling only. Out of scope: touch,
@@ -50,7 +50,7 @@ decorations from it.
   (with all spec errors) but unused: nothing draws titles or task lists, and
   ext-foreign-toplevel-list cannot carry icons.
 - `wp_content_type_v1` is stored but unused: tearing already follows the
-  tearing-control hint, and VRR is per output in `config.rs`.
+  tearing-control hint, and VRR is per output in the configuration.
 - xdg_wm_base `ping` is never sent: there is no "not responding" dialog;
   Mod+Shift+Q kills a hung client directly.
 - Windows hidden behind the session lock get no frame callbacks until
@@ -111,6 +111,17 @@ and `target/dev/env` enables debug logs for render and KMS.
 6. Letterboxed scanout: a fullscreen game rendering unscaled below native
    resolution counts as `scanout`.
 
+## Resolved (2026-12-27)
+
+Configuration and CLI: `config.toml` is laid over `getaway/src/default.toml`
+and deserialized straight into the structs the compositor uses
+(`backend::settings!`, `Theme`, `KeymapNames`, `Repeat`), and bindings are parsed
+by the same clap definitions as the command line (`getaway/src/cli.rs`), so a new
+option or action is one field or variant; a test fails until `default.toml`
+documents a new option. `getaway reload` applies everything but the permissions
+of connected clients. Untested by the harness: re-applying libinput settings to
+connected devices, and switching xwayland on or off in a real session.
+
 ## Resolved (2026-12-07)
 
 Logging: when stderr is a terminal (greetd connects sessions to the VT),
@@ -128,8 +139,8 @@ focused dialog focuses its parent. `xdg_system_bell_v1.ring` marks an
 unfocused window urgent (its workspace shows as urgent in ext-workspace).
 Mod+Shift+Q kills the focused window's client (SIGKILL, except the
 compositor itself, sandboxed clients and xwayland-satellite). Screen-share
-picker: `getaway --pick` (the chooser of xdg-desktop-portal-blit)
-connects to `<wayland socket>.pick`; the WM enters pick mode (arrows move,
+picker: `getaway pick` (the chooser of xdg-desktop-portal-blit)
+connects to `<wayland socket>.control`; the WM enters pick mode (arrows move,
 Tab switches window/output, Enter or a click picks, Escape cancels) and the
 answer is `toplevel:<foreign toplevel identifier>`, `workspace:<name>` or
 `output:<name>`; when `BLIT_TYPES` lists `region`, a drag answers
@@ -226,8 +237,8 @@ xwayland-satellite supervised via pidfd (also in the embedded server).
 
 Added 2026-12-02: keyboard-shortcuts-inhibit (privileged:
 `caps::SHORTCUTS_INHIBIT`; active only while its surface has keyboard focus
-and the session is unlocked; only bindings marked `.inhibitable()` are
-passed to the client, everything else, including `always` bindings, keeps
+and the session is unlocked; only bindings marked `--inhibitable` are
+passed to the client, everything else, including `--locked` bindings, keeps
 working) and xdg-foreign v2 (unprivileged; random 128-bit handles; imports
 parent a toplevel via the same parent hint as xdg_toplevel.set_parent,
 revoked when the export, its toplevel or its client goes away).

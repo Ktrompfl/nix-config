@@ -1714,7 +1714,7 @@ fn logo_digit(comp: &Compositor, digit: u32) {
 
 #[test]
 fn a_workspace_freezes_while_hidden_and_resumes_when_shown() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let w = Window::new(&mut c, &g, 0xffff0000);
@@ -1742,7 +1742,7 @@ fn a_workspace_freezes_while_hidden_and_resumes_when_shown() {
 
 #[test]
 fn an_empty_workspace_stays_capturable_while_hidden_and_can_be_filled() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let _w = Window::new(&mut c, &g, 0xffff0000);
@@ -1771,7 +1771,7 @@ fn an_empty_workspace_stays_capturable_while_hidden_and_can_be_filled() {
 
 #[test]
 fn the_window_list_only_lists_windows() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut c = comp.connect();
     let g = Globals::new(&mut c);
     let list = c.bind("ext_foreign_toplevel_list_v1", 1);

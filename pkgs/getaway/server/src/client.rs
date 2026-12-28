@@ -236,7 +236,9 @@ impl DerefMut for Client {
 
 pub fn accept(st: &mut State) {
     while let Ok((stream, _)) = st.socket.listener.accept() {
-        let caps = (st.client_caps)(&executable(&stream).unwrap_or_default()) | caps::SECURITY_CONTEXT;
+        let name = executable(&stream).unwrap_or_default();
+        let granted = st.config.borrow().client_caps.clone();
+        let caps = granted(&name) | caps::SECURITY_CONTEXT;
         add(st, stream, caps, None);
     }
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub use geom::{Color, Rect, Region};
+use serde::{Deserialize, Deserializer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindowId(pub u64);
@@ -24,11 +25,24 @@ pub struct Output {
     pub workspaces: Vec<usize>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Theme {
+    #[serde(deserialize_with = "color")]
     pub background: Color,
+    #[serde(deserialize_with = "color")]
     pub border_focused: Color,
+    #[serde(deserialize_with = "color")]
     pub selection: Color,
     pub border_width: i32,
+}
+
+fn color<'de, D: Deserializer<'de>>(d: D) -> Result<Color, D::Error> {
+    let text = String::deserialize(d)?;
+    let digits = text.strip_prefix('#').filter(|d| d.len() == 6 && d.bytes().all(|b| b.is_ascii_hexdigit()));
+    let rgb = digits.and_then(|d| u32::from_str_radix(d, 16).ok());
+    rgb.map(|rgb| 0xff00_0000 | rgb)
+        .ok_or_else(|| serde::de::Error::custom(format!("invalid color {text:?}, expected \"#rrggbb\"")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,26 +108,16 @@ pub trait WindowManager {
     fn outputs_changed(&mut self, outputs: &[Output]);
     fn window_added(&mut self, w: WindowId, info: &WindowInfo);
     fn window_removed(&mut self, w: WindowId);
-    fn window_changed(&mut self, _w: WindowId, _info: &WindowInfo) -> bool {
-        true
-    }
+    fn window_changed(&mut self, w: WindowId, info: &WindowInfo) -> bool;
     fn focus(&mut self, w: WindowId, cause: Cause);
-    fn bell(&mut self, _w: WindowId) {}
-    fn pick(&mut self, _pick: Option<Pick>) {}
-    fn fullscreen(&mut self, _w: WindowId, _on: bool, _output: Option<OutputId>) {}
-    fn pointer(&mut self, _at: Hit, _pos: (f64, f64), _cx: &mut Cx) -> bool {
-        false
-    }
-    fn button(&mut self, _at: Hit, _pos: (f64, f64), _button: u32, _pressed: bool, _cx: &mut Cx) -> bool {
-        false
-    }
-    fn workspaces(&self) -> Vec<WorkspaceInfo> {
-        vec![]
-    }
-    fn activate_workspace(&mut self, _name: &str) {}
-    fn modifiers(&mut self, _mods: Mods) -> bool {
-        false
-    }
+    fn bell(&mut self, w: WindowId);
+    fn pick(&mut self, pick: Option<Pick>);
+    fn fullscreen(&mut self, w: WindowId, on: bool, output: Option<OutputId>);
+    fn pointer(&mut self, at: Hit, pos: (f64, f64), requests: &mut Vec<Request>) -> bool;
+    fn button(&mut self, at: Hit, pos: (f64, f64), button: u32, pressed: bool, requests: &mut Vec<Request>) -> bool;
+    fn workspaces(&self) -> Vec<WorkspaceInfo>;
+    fn activate_workspace(&mut self, name: &str);
+    fn modifiers(&mut self, mods: Mods) -> bool;
     fn arrange(&self, out: &mut Arrangement);
 }
 
@@ -124,9 +128,13 @@ pub enum Request {
     Kill(WindowId),
     Quit,
     SwitchVt(i32),
-    StepVt(i32),
     FreezeMirrors(bool),
     Pick(Option<Picked>),
+    Identify(Picked),
+    Mirror { output: String, source: String },
+    Outputs,
+    Inputs,
+    Reload,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,56 +152,6 @@ pub enum Picked {
     Region(Rect),
 }
 
-pub const PICK_MODE: &str = "pick";
-
-#[derive(Default)]
-pub struct Cx {
-    pub requests: Vec<Request>,
-    mode: Option<Option<&'static str>>,
-}
-
-impl Cx {
-    pub fn spawn(&mut self, command: &[&str]) {
-        self.requests.push(Request::Spawn(command.iter().map(|s| s.to_string()).collect()));
-    }
-
-    pub fn close(&mut self, w: Option<WindowId>) {
-        self.requests.extend(w.map(Request::Close));
-    }
-
-    pub fn kill(&mut self, w: Option<WindowId>) {
-        self.requests.extend(w.map(Request::Kill));
-    }
-
-    pub fn pick(&mut self, picked: Option<Picked>) {
-        self.requests.push(Request::Pick(picked));
-    }
-
-    pub fn quit(&mut self) {
-        self.requests.push(Request::Quit);
-    }
-
-    pub fn freeze_mirrors(&mut self, freeze: bool) {
-        self.requests.push(Request::FreezeMirrors(freeze));
-    }
-
-    pub fn switch_vt(&mut self, vt: i32) {
-        self.requests.push(Request::SwitchVt(vt));
-    }
-
-    pub fn step_vt(&mut self, delta: i32) {
-        self.requests.push(Request::StepVt(delta));
-    }
-
-    pub fn enter_mode(&mut self, mode: &'static str) {
-        self.mode = Some(Some(mode));
-    }
-
-    pub fn exit_mode(&mut self) {
-        self.mode = Some(None);
-    }
-}
-
 pub type Mods = u32;
 pub const SHIFT: Mods = 1;
 pub const CTRL: Mods = 4;
@@ -202,29 +160,6 @@ pub const LOGO: Mods = 64;
 
 pub use kbvm::{Keysym, syms as key};
 
-type Action<W> = Box<dyn Fn(&mut W, &mut Cx)>;
-
-pub struct Binding<W> {
-    mods: Mods,
-    keysym: Keysym,
-    repeat: bool,
-    locked: bool,
-    inhibitable: bool,
-    action: Action<W>,
-}
-
-impl<W> Binding<W> {
-    pub fn inhibitable(&mut self) -> &mut Self {
-        self.inhibitable = true;
-        self
-    }
-
-    pub fn repeating(&mut self) -> &mut Self {
-        self.repeat = true;
-        self
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Restrict {
     None,
@@ -232,107 +167,9 @@ pub enum Restrict {
     Locked,
 }
 
-pub struct Bindings<W> {
-    keys: Vec<Binding<W>>,
-    modes: Vec<(&'static str, Bindings<W>)>,
-}
-
-impl<W> Default for Bindings<W> {
-    fn default() -> Self {
-        Self { keys: vec![], modes: vec![] }
-    }
-}
-
-impl<W> Bindings<W> {
-    fn push(&mut self, binding: (Mods, Keysym, bool, bool), action: Action<W>) -> &mut Binding<W> {
-        let (mods, keysym, repeat, locked) = binding;
-        self.keys.push(Binding { mods, keysym, repeat, locked, inhibitable: false, action });
-        self.keys.last_mut().unwrap()
-    }
-
-    pub fn bind(&mut self, mods: Mods, keysym: Keysym, action: impl Fn(&mut W, &mut Cx) + 'static) -> &mut Binding<W> {
-        self.push((mods, keysym, false, false), Box::new(action))
-    }
-
-    pub fn repeat(
-        &mut self,
-        mods: Mods,
-        keysym: Keysym,
-        action: impl Fn(&mut W, &mut Cx) + 'static,
-    ) -> &mut Binding<W> {
-        self.push((mods, keysym, true, false), Box::new(action))
-    }
-
-    pub fn always(
-        &mut self,
-        mods: Mods,
-        keysym: Keysym,
-        action: impl Fn(&mut W, &mut Cx) + 'static,
-    ) -> &mut Binding<W> {
-        self.push((mods, keysym, false, true), Box::new(action))
-    }
-
-    pub fn mode(&mut self, name: &'static str) -> &mut Bindings<W> {
-        if !self.modes.iter().any(|m| m.0 == name) {
-            self.modes.push((name, Bindings::default()));
-        }
-        &mut self.modes.iter_mut().find(|m| m.0 == name).unwrap().1
-    }
-}
-
 pub trait Policy {
     fn wm(&mut self) -> &mut dyn WindowManager;
-    fn key(&mut self, mods: Mods, keysym: Keysym, restrict: Restrict, cx: &mut Cx) -> Option<bool>;
-    fn pick(&mut self, pick: Option<Pick>);
-}
-
-pub struct Shell<W> {
-    pub wm: W,
-    pub bindings: Bindings<W>,
-    mode: Option<&'static str>,
-}
-
-impl<W> Shell<W> {
-    pub fn new(wm: W, bindings: Bindings<W>) -> Self {
-        Self { wm, bindings, mode: None }
-    }
-}
-
-impl<W: WindowManager> Policy for Shell<W> {
-    fn wm(&mut self) -> &mut dyn WindowManager {
-        &mut self.wm
-    }
-
-    fn pick(&mut self, pick: Option<Pick>) {
-        self.mode = pick.map(|_| PICK_MODE);
-        self.wm.pick(pick);
-    }
-
-    fn key(&mut self, mods: Mods, keysym: Keysym, restrict: Restrict, cx: &mut Cx) -> Option<bool> {
-        let mods = mods & (SHIFT | CTRL | ALT | LOGO);
-        let mode = self.mode.and_then(|name| self.bindings.modes.iter().find(|m| m.0 == name)).map(|m| &m.1);
-        let binding = match mode {
-            Some(mode) => {
-                find(mode, mods, keysym, restrict, false).or_else(|| find(&self.bindings, mods, keysym, restrict, true))
-            }
-            None => find(&self.bindings, mods, keysym, restrict, false),
-        }?;
-        (binding.action)(&mut self.wm, cx);
-        if let Some(mode) = cx.mode.take() {
-            self.mode = mode;
-        }
-        Some(binding.repeat)
-    }
-}
-
-fn find<W>(b: &Bindings<W>, mods: Mods, keysym: Keysym, restrict: Restrict, always: bool) -> Option<&Binding<W>> {
-    let allowed = |b: &Binding<W>| {
-        (b.locked || !always)
-            && match restrict {
-                Restrict::None => true,
-                Restrict::Inhibited => !b.inhibitable,
-                Restrict::Locked => b.locked,
-            }
-    };
-    b.keys.iter().find(|b| (b.mods, b.keysym) == (mods, keysym) && allowed(b))
+    fn key(&mut self, mods: Mods, keysym: Keysym, restrict: Restrict, requests: &mut Vec<Request>) -> Option<bool>;
+    fn reload(&mut self) -> Result<(), String>;
+    fn command(&mut self, args: &[String], requests: &mut Vec<Request>) -> Result<String, String>;
 }

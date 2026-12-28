@@ -17,14 +17,16 @@ Run from the devshell (needs a Vulkan device with a DRM render node):
   with one 800x600 output by default and the tiling wm without borders or
   titles. Options: `outputs`, `caps` (privilege by executable name),
   `manual_vblank`, `cursor_plane` (64x64 hardware cursor plane),
-  `bindings` (`headless::user_config()` uses the real bindings from
-  `getaway::config`), `config` (per-output `OutputConfig`), `theme`,
-  `xwayland` (supervises `xwayland-satellite` from `PATH`). Dropping it
+  `config` (per-output `OutputConfig`), `settings` (the configuration file:
+  bindings, theme, `xwayland`, which supervises `xwayland-satellite` from
+  `PATH`). Dropping it
   stops the server and fails the test if the server panicked or returned an
   error.
 - `comp.input(InputEvent)` / `comp.inputs(..)` / `comp.inject(Event)` feed
   backend events and return once the server has taken them; follow with a
   client roundtrip before asserting on client-visible effects.
+- `comp.command(&["focus", "left"])` sends a command to the control socket;
+  `comp.configure(text)` replaces the configuration file and reloads it.
 - `comp.add_output`, `add_output_info`, `change_output` (mode changes;
   configure also reports `Changed` like KMS), `remove_output`,
   `session(active)` (VT switch), `vblank(output)` / `wait_pending` (with

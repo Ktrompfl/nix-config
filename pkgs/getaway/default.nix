@@ -71,6 +71,7 @@ let
     strictDeps = true;
     cargoExtraArgs = "--locked --package getaway";
     nativeBuildInputs = with pkgs; [
+      installShellFiles
       pkg-config
       shaderc
     ];
@@ -84,8 +85,12 @@ craneLib.buildPackage (
   common
   // {
     cargoArtifacts = craneLib.buildDepsOnly common;
+    # where build.rs writes the man pages and completions
+    preBuild = "export GETAWAY_SHARE=$PWD/share";
     postInstall = ''
       install -Dm644 ${desktop} $out/share/wayland-sessions/getaway.desktop
+      installManPage "$GETAWAY_SHARE"/*.1
+      installShellCompletion "$GETAWAY_SHARE"/{getaway.bash,getaway.fish,_getaway}
     '';
     postFixup = "patchelf --add-rpath ${pkgs.vulkan-loader}/lib $out/bin/getaway";
     passthru = {

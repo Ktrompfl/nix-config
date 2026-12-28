@@ -2,14 +2,13 @@ use getaway_tests::*;
 
 const KEY_B: u32 = 48;
 
+const BINDS: &str = r#"
+xwayland = false
+binds = { a = "--inhibitable exec true", b = "exec true", c = "--locked exec true" }
+"#;
+
 fn bound() -> Options {
-    Options {
-        bindings: |b| {
-            b.bind(0, wm::key::a, |_, _| {}).inhibitable();
-            b.bind(0, wm::key::b, |_, _| {});
-        },
-        ..Default::default()
-    }
+    Options { settings: BINDS, ..Default::default() }
 }
 
 struct App {
@@ -318,18 +317,11 @@ fn shortcuts_inhibit_is_privileged_and_xdg_foreign_is_not() {
 
 #[test]
 fn bindings_marked_inhibitable_are_the_only_ones_an_inhibitor_receives() {
-    let comp = Compositor::with(Options {
-        bindings: |b| {
-            b.bind(0, wm::key::a, |_, _| {}).inhibitable();
-            b.bind(0, wm::key::b, |_, _| {});
-            b.always(0, wm::key::c, |_, _| {});
-        },
-        caps: |_| server::caps::SHORTCUTS_INHIBIT,
-        ..Default::default()
-    });
+    let comp =
+        Compositor::with(Options { settings: BINDS, caps: |_| server::caps::SHORTCUTS_INHIBIT, ..Default::default() });
     let mut a = App::new(&comp);
     a.inhibit();
     assert_eq!(tap(&comp, &mut a, KEY_A), [(KEY_A, 1), (KEY_A, 0)]);
     assert_eq!(tap(&comp, &mut a, KEY_B), []);
-    assert_eq!(tap(&comp, &mut a, 46), [], "always-bindings are not inhibitable unless marked");
+    assert_eq!(tap(&comp, &mut a, 46), [], "--locked bindings are not inhibitable unless marked");
 }

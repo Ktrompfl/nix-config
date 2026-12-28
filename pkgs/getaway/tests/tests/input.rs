@@ -1139,7 +1139,10 @@ fn an_opaque_region_makes_an_argb_surface_occlude_like_an_opaque_format() {
 
 #[test]
 fn key_repeat_comes_from_the_configuration() {
-    let comp = Compositor::with(Options { repeat: server::Repeat { rate: 40, delay: 250 }, ..Default::default() });
+    let comp = Compositor::with(Options {
+        settings: "xwayland = false\nrepeat = { rate = 40, delay = 250 }",
+        ..Default::default()
+    });
     let mut c = comp.connect();
     let seat = Seat::new(&mut c);
     let ri = c.last(seat.keyboard, "repeat_info").expect("repeat_info");
@@ -1162,7 +1165,7 @@ fn active_keymap_switches_the_clients_keymap_and_clears_modifiers() {
     comp.input(key(KEY_LEFTSHIFT, true));
     a.c.roundtrip();
     let m = a.c.mark();
-    let de = server::KeymapNames { layout: "de", variant: "", options: &[] };
+    let de = server::KeymapNames { layout: "de".into(), ..Default::default() };
     comp.input(InputEvent::ActiveKeymap(Some(de)));
     a.c.roundtrip();
     let events = of(&a.c, a.seat.keyboard, m);

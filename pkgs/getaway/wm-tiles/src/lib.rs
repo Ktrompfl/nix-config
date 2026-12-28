@@ -3,7 +3,7 @@
 use geom::Rect;
 use std::collections::HashMap;
 use wm::{
-    Arrangement, Cause, Cx, Deco, Dir, Hit, Mods, Output, OutputId, Pick, Picked, Placed, SHIFT, Theme, WindowId,
+    Arrangement, Cause, Deco, Dir, Hit, Mods, Output, OutputId, Pick, Picked, Placed, Request, SHIFT, Theme, WindowId,
     WindowInfo, WindowManager, WorkspaceInfo,
 };
 
@@ -636,6 +636,11 @@ impl TileWm {
         }
     }
 
+    pub fn configure(&mut self, theme: Theme, modifier: Mods) {
+        (self.theme, self.modifier) = (theme, modifier);
+        self.modifiers(self.mods);
+    }
+
     pub fn focused(&self) -> Option<WindowId> {
         let editing = self.spaces[self.active].selection().is_some();
         self.fullscreen[self.active].or_else(|| self.spaces[self.active].focused()).filter(|_| !editing)
@@ -658,6 +663,10 @@ impl TileWm {
         self.spaces[self.active].selection().is_some()
     }
 
+    pub fn picking(&self) -> bool {
+        self.picking.is_some()
+    }
+
     pub fn pick_toggle(&mut self, forward: bool) {
         const ORDER: [Picking; 3] = [Picking::Window, Picking::Workspace, Picking::Output];
         let step = if forward { 1 } else { ORDER.len() - 1 };
@@ -671,7 +680,7 @@ impl TileWm {
     pub fn pick_target(&self) -> Option<Picked> {
         match self.picking? {
             Picking::Window => self.focused().map(Picked::Window),
-            Picking::Workspace => Some(Picked::Workspace(self.active.to_string())),
+            Picking::Workspace => Some(self.focused_workspace()),
             Picking::Output => self.focused_output().map(Picked::Output),
             Picking::Point => Some(Picked::Point),
         }
@@ -956,7 +965,11 @@ impl TileWm {
         self.shown.iter().find(|(_, w)| **w == workspace).map(|(o, _)| *o)
     }
 
-    fn focused_output(&self) -> Option<OutputId> {
+    pub fn focused_workspace(&self) -> Picked {
+        Picked::Workspace(self.active.to_string())
+    }
+
+    pub fn focused_output(&self) -> Option<OutputId> {
         self.output_showing(self.active).or_else(|| self.outputs.first().map(|o| o.id))
     }
 
@@ -1249,13 +1262,13 @@ impl TileWm {
         self.focus_window(window);
     }
 
-    fn pick_button(&mut self, at: Hit, pressed: bool, cx: &mut Cx) -> bool {
+    fn pick_button(&mut self, at: Hit, pressed: bool, requests: &mut Vec<Request>) -> bool {
         if pressed {
             self.follow(at);
             let source = matches!(self.picking, Some(Picking::Window | Picking::Workspace | Picking::Output));
             match self.pick_target() {
                 _ if source && self.pick_region => self.drag = Some(Drag::Region { from: self.at, to: self.at }),
-                Some(target) => cx.pick(Some(target)),
+                Some(target) => requests.push(Request::Pick(Some(target))),
                 None => {}
             }
             return true;
@@ -1263,8 +1276,8 @@ impl TileWm {
         if let Some(Drag::Region { from, to }) = self.drag.take() {
             let r = span(from, to);
             match r.w.max(r.h) >= CLICK {
-                true => cx.pick(Some(Picked::Region(Rect { w: r.w.max(1), h: r.h.max(1), ..r }))),
-                false => cx.pick(self.pick_target()),
+                true => requests.push(Request::Pick(Some(Picked::Region(Rect { w: r.w.max(1), h: r.h.max(1), ..r })))),
+                false => requests.push(Request::Pick(self.pick_target())),
             }
         }
         true
@@ -1389,7 +1402,7 @@ impl WindowManager for TileWm {
         }
     }
 
-    fn pointer(&mut self, at: Hit, (x, y): (f64, f64), _: &mut Cx) -> bool {
+    fn pointer(&mut self, at: Hit, (x, y): (f64, f64), _: &mut Vec<Request>) -> bool {
         self.at = (x.floor() as i32, y.floor() as i32);
         if let Some(drag) = self.drag {
             let next = self.dragged(drag, at);
@@ -1405,10 +1418,10 @@ impl WindowManager for TileWm {
         self.follow(at) || changed
     }
 
-    fn button(&mut self, at: Hit, (x, y): (f64, f64), button: u32, pressed: bool, cx: &mut Cx) -> bool {
+    fn button(&mut self, at: Hit, (x, y): (f64, f64), button: u32, pressed: bool, requests: &mut Vec<Request>) -> bool {
         self.at = (x.floor() as i32, y.floor() as i32);
         if self.picking.is_some() {
-            return self.pick_button(at, pressed, cx);
+            return self.pick_button(at, pressed, requests);
         }
         if !pressed {
             let Some(drag) = self.drag.take_if(|_| button == BTN_LEFT) else { return false };

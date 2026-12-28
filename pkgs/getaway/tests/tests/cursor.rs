@@ -154,12 +154,12 @@ fn two_outputs() -> Options {
     Options { outputs: vec![(800, 600), (800, 600)], ..Default::default() }
 }
 
-fn scale_two(_: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
-    OutputConfig { enabled: true, scale: Some(2.0), ..Default::default() }
+fn scale_two(_: &OutputInfo) -> OutputConfig {
+    OutputConfig { scale: Some(2.0), ..Default::default() }
 }
 
-fn rotated(_: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
-    OutputConfig { enabled: true, transform: 1, ..Default::default() }
+fn rotated(_: &OutputInfo) -> OutputConfig {
+    OutputConfig { transform: Some(1), ..Default::default() }
 }
 
 // Software cursor
@@ -799,9 +799,9 @@ fn cursor_session_enters_when_the_image_overlaps_the_output() {
     app.c.ok();
 }
 
-fn first_scale_two(info: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
+fn first_scale_two(info: &OutputInfo) -> OutputConfig {
     let scale = (info.name == "HEADLESS-1").then_some(2.0);
-    OutputConfig { enabled: true, scale, ..Default::default() }
+    OutputConfig { scale, ..Default::default() }
 }
 
 #[test]
@@ -842,9 +842,9 @@ fn cursor_session_for_a_toplevel_tracks_the_pointer_over_the_window() {
     assert_eq!(app.c.count(cursor, "leave"), 1, "the cursor left the captured window");
 }
 
-fn mirrored(info: &OutputInfo, _: &[OutputInfo]) -> OutputConfig {
+fn mirrored(info: &OutputInfo) -> OutputConfig {
     let mirror = (info.name == "HEADLESS-2").then(|| "HEADLESS-1".to_string());
-    OutputConfig { enabled: true, mirror, ..Default::default() }
+    OutputConfig { mirror, ..Default::default() }
 }
 
 #[test]

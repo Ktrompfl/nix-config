@@ -1,5 +1,6 @@
 use crate::client::Client;
 use backend::{Event, Flip, InputEvent, Leds, Mode, OutputEvent, OutputId, OutputInfo};
+use getaway::desktop::Desktop;
 use rustix::event::{EventfdFlags, eventfd};
 use server::backend::{Backend, Compose, Frame, Result, Shown, Target};
 use std::{
@@ -9,6 +10,7 @@ use std::{
         unix::net::UnixListener,
     },
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -16,8 +18,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use wm::{Bindings, Policy, Shell, Theme};
-use wm_tiles::TileWm;
+use wm::Theme;
 
 #[derive(Default)]
 struct Control {
@@ -163,12 +164,8 @@ pub struct Options {
     pub caps: fn(&str) -> server::Caps,
     pub manual_vblank: bool,
     pub cursor_plane: bool,
-    pub bindings: fn(&mut Bindings<TileWm>),
-    pub config: fn(&OutputInfo, &[OutputInfo]) -> server::OutputConfig,
-    pub theme: fn() -> Theme,
-    pub xwayland: bool,
-    pub policy: Option<fn() -> Box<dyn Policy>>,
-    pub repeat: server::Repeat,
+    pub config: fn(&OutputInfo) -> server::OutputConfig,
+    pub settings: &'static str,
 }
 
 impl Default for Options {
@@ -178,24 +175,16 @@ impl Default for Options {
             caps: |_| u32::MAX,
             manual_vblank: false,
             cursor_plane: false,
-            bindings: |_| {},
-            config: |_, _| server::OutputConfig { enabled: true, ..Default::default() },
-            theme,
-            xwayland: false,
-            policy: None,
-            repeat: server::Repeat::default(),
+            config: |_| server::OutputConfig { ..Default::default() },
+            settings: SETTINGS,
         }
     }
 }
 
-pub fn user_config() -> Options {
-    let policy = || {
-        let mut b = Bindings::default();
-        getaway::config::bindings(&mut b);
-        Box::new(Shell::new(getaway::config::wm(theme()), b)) as Box<dyn Policy>
-    };
-    Options { policy: Some(policy), ..Default::default() }
-}
+pub const SETTINGS: &str = r##"
+xwayland = false
+theme = { background = "#000000", border-focused = "#8888ff", selection = "#ff8800", border-width = 0 }
+"##;
 
 pub struct Compositor {
     shared: Arc<Shared>,
@@ -246,29 +235,18 @@ impl Compositor {
             Control { manual_vblank: options.manual_vblank, cursor_plane: options.cursor_plane, ..Default::default() };
         let shared = Arc::new(Shared { control: Mutex::new(control), progress: Condvar::new(), wake });
         let backend = Headless(shared.clone());
-        let (caps, bindings, outputs, theme, xwayland, policy) =
-            (options.caps, options.bindings, options.config, options.theme, options.xwayland, options.policy);
-        let repeat = options.repeat;
+        let (caps, outputs) = (options.caps, options.config);
+        let file = dir.join("config.toml");
+        std::fs::write(&file, options.settings).unwrap();
         let thread = std::thread::Builder::new()
             .name("compositor".into())
             .spawn(move || {
-                let config = server::Config {
-                    client_caps: caps,
-                    xwayland,
-                    keymap: Some(server::KeymapNames { layout: "us", variant: "", options: &[] }),
-                    repeat,
-                    input: |_| server::InputConfig::default(),
-                    outputs,
-                };
-                let policy = policy.map_or_else(
-                    || {
-                        let mut b = Bindings::default();
-                        bindings(&mut b);
-                        Box::new(Shell::new(TileWm::new(theme(), wm::LOGO), b)) as Box<dyn Policy>
-                    },
-                    |f| f(),
-                );
-                server::embed(policy, config, Box::new(backend), listener).map_err(|e| e.to_string())
+                let desktop = Desktop::new(getaway::config::Config::load(Some(&file))?, Some(file));
+                let config = desktop.server();
+                let configured = config.borrow().outputs.clone();
+                config.borrow_mut().client_caps = Rc::new(caps);
+                config.borrow_mut().outputs = Rc::new(move |info| configured(info).merge(outputs(info)));
+                server::embed(Box::new(desktop), config, Box::new(backend), listener).map_err(|e| e.to_string())
             })
             .unwrap();
         let mut compositor = Compositor { shared, socket, dir, thread: Some(thread) };
@@ -276,6 +254,16 @@ impl Compositor {
             compositor.add_output(i as OutputId + 1, size);
         }
         compositor
+    }
+
+    pub fn command(&self, args: &[&str]) -> std::result::Result<String, String> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        server::request(&self.socket, &args).unwrap()
+    }
+
+    pub fn configure(&self, settings: &str) -> std::result::Result<String, String> {
+        std::fs::write(self.dir.join("config.toml"), settings).unwrap();
+        self.command(&["reload"])
     }
 
     pub fn add_output(&mut self, id: OutputId, size: (i32, i32)) {

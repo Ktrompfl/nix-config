@@ -243,7 +243,7 @@ fn c24(color: u32) -> u32 {
 }
 
 fn two_outputs() -> Options {
-    Options { outputs: vec![(800, 600), (640, 480)], ..headless::user_config() }
+    Options { outputs: vec![(800, 600), (640, 480)], ..Default::default() }
 }
 
 fn sorted(states: &[u32]) -> Vec<u32> {
@@ -292,7 +292,7 @@ fn new_windows_split_the_focused_tile_along_its_longer_side() {
 }
 #[test]
 fn among_equal_tiles_the_focused_one_is_split() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     a.open(RED);
     a.open(GREEN);
@@ -307,7 +307,7 @@ fn among_equal_tiles_the_focused_one_is_split() {
 }
 #[test]
 fn rotating_the_selected_edge_turns_the_windows_clockwise_and_back() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, top, bottom) = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::H);
     logo(&comp, k::R);
@@ -335,7 +335,7 @@ fn rotating_the_selected_edge_turns_the_windows_clockwise_and_back() {
 
 #[test]
 fn flipping_the_selected_edge_swaps_the_windows() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, _) = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::H);
     logo(&comp, k::M);
@@ -346,7 +346,7 @@ fn flipping_the_selected_edge_swaps_the_windows() {
 }
 #[test]
 fn the_third_window_splits_the_focused_half_and_focus_moves_between_rows() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     let below = a.open(GREEN);
     settle(&comp, &mut [&mut a]);
@@ -366,7 +366,7 @@ fn the_third_window_splits_the_focused_half_and_focus_moves_between_rows() {
 
 #[test]
 fn move_bindings_swap_windows_and_keep_focus() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     chord(&comp, &[k::META, k::SHIFT], k::H);
     settle(&comp, &mut [&mut a]);
@@ -387,7 +387,7 @@ fn move_bindings_swap_windows_and_keep_focus() {
 }
 #[test]
 fn move_bindings_swap_vertically() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, top, bottom) = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::H);
     logo(&comp, k::R);
@@ -404,7 +404,7 @@ fn move_bindings_swap_vertically() {
 }
 #[test]
 fn workspace_switch_hides_suspends_and_restores_windows() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     logo(&comp, digit(2));
     settle(&comp, &mut [&mut a]);
@@ -430,7 +430,7 @@ fn workspace_switch_hides_suspends_and_restores_windows() {
 
 #[test]
 fn switching_to_the_shown_workspace_changes_nothing() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     let serials = (a.cfg(left).serial, a.cfg(right).serial);
     logo(&comp, digit(1));
@@ -440,7 +440,7 @@ fn switching_to_the_shown_workspace_changes_nothing() {
 
 #[test]
 fn move_to_workspace_retiles_and_the_window_appears_there() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     chord(&comp, &[k::META, k::SHIFT], digit(3));
     settle(&comp, &mut [&mut a]);
@@ -457,7 +457,7 @@ fn move_to_workspace_retiles_and_the_window_appears_there() {
 
 #[test]
 fn workspace_zero_is_reachable_with_the_zero_key() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     chord(&comp, &[k::META, k::SHIFT], digit(0));
     logo(&comp, digit(0));
@@ -469,7 +469,7 @@ fn workspace_zero_is_reachable_with_the_zero_key() {
 
 #[test]
 fn move_to_the_current_workspace_does_nothing() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     chord(&comp, &[k::META, k::SHIFT], digit(1));
     settle(&comp, &mut [&mut a]);
@@ -549,12 +549,12 @@ fn workspace_on_another_output_is_focused_in_place() {
     assert_eq!(rgb(&comp, 2, (10, 10)), c24(BLUE));
 }
 
-fn split_workspaces(info: &OutputInfo, _: &[OutputInfo]) -> server::OutputConfig {
+fn split_workspaces(info: &OutputInfo) -> server::OutputConfig {
     let workspaces = match info.name.as_str() {
         "HEADLESS-1" => vec![1, 3],
         _ => vec![2, 4],
     };
-    server::OutputConfig { enabled: true, workspaces, ..Default::default() }
+    server::OutputConfig { workspaces: Some(workspaces), ..Default::default() }
 }
 
 #[test]
@@ -600,9 +600,15 @@ fn replugged_output_gets_its_configured_workspace_back() {
     assert_focus(&mut a, first);
 }
 
-fn user_outputs(info: &OutputInfo, all: &[OutputInfo]) -> server::OutputConfig {
-    (getaway::config::server().outputs)(info, all)
-}
+const DESK: &str = r##"
+xwayland = false
+theme = { background = "#000000", border-focused = "#8888ff", selection = "#ff8800", border-width = 0 }
+
+[outputs]
+"VG270U P" = { workspaces = [1, 3, 5, 7, 9], vrr = true }
+"BenQ GL2480" = { workspaces = [2, 4, 6, 8, 0] }
+"HDMI-A-1" = { mirror = "eDP-1" }
+"##;
 
 fn named(id: u32, size: (i32, i32), name: &str, model: &str) -> OutputInfo {
     let mut info = headless::output_info(id, size);
@@ -612,8 +618,8 @@ fn named(id: u32, size: (i32, i32), name: &str, model: &str) -> OutputInfo {
 }
 
 #[test]
-fn user_desk_outputs_split_odd_and_even_workspaces() {
-    let mut comp = Compositor::with(Options { outputs: vec![], config: user_outputs, ..headless::user_config() });
+fn desk_outputs_split_odd_and_even_workspaces() {
+    let mut comp = Compositor::with(Options { outputs: vec![], settings: DESK, ..Default::default() });
     comp.add_output_info(named(1, (800, 600), "DP-1", "VG270U P"));
     comp.add_output_info(named(2, (640, 480), "DP-2", "BenQ GL2480"));
     let mut a = App::new(&comp);
@@ -631,8 +637,8 @@ fn user_desk_outputs_split_odd_and_even_workspaces() {
 }
 
 #[test]
-fn user_laptop_config_mirrors_the_external_output() {
-    let mut comp = Compositor::with(Options { outputs: vec![], config: user_outputs, ..headless::user_config() });
+fn a_configured_mirror_shows_the_laptop_panel() {
+    let mut comp = Compositor::with(Options { outputs: vec![], settings: DESK, ..Default::default() });
     comp.add_output_info(named(1, (800, 600), "eDP-1", "panel"));
     comp.add_output_info(named(2, (800, 600), "HDMI-A-1", "projector"));
     let mut a = App::new(&comp);
@@ -650,7 +656,7 @@ fn user_laptop_config_mirrors_the_external_output() {
 
 #[test]
 fn freeze_bindings_hold_and_release_the_mirror_image() {
-    let mut comp = Compositor::with(Options { outputs: vec![], config: user_outputs, ..headless::user_config() });
+    let mut comp = Compositor::with(Options { outputs: vec![], settings: DESK, ..Default::default() });
     comp.add_output_info(named(1, (800, 600), "eDP-1", "panel"));
     comp.add_output_info(named(2, (800, 600), "HDMI-A-1", "projector"));
     let mut a = App::new(&comp);
@@ -670,7 +676,7 @@ fn freeze_bindings_hold_and_release_the_mirror_image() {
 
 #[test]
 fn freezing_while_the_modifier_is_held_leaves_the_focus_frame_out_of_the_mirror() {
-    let mut comp = Compositor::with(Options { outputs: vec![], config: user_outputs, ..headless::user_config() });
+    let mut comp = Compositor::with(Options { outputs: vec![], settings: DESK, ..Default::default() });
     comp.add_output_info(named(1, (800, 600), "eDP-1", "panel"));
     comp.add_output_info(named(2, (800, 600), "HDMI-A-1", "projector"));
     let mut a = App::new(&comp);
@@ -690,7 +696,7 @@ fn freezing_while_the_modifier_is_held_leaves_the_focus_frame_out_of_the_mirror(
 
 #[test]
 fn added_output_leaves_existing_windows_alone_and_takes_new_ones() {
-    let mut comp = Compositor::with(headless::user_config());
+    let mut comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     let serials = (a.cfg(left).serial, a.cfg(right).serial);
     comp.add_output(2, (640, 480));
@@ -730,7 +736,7 @@ fn removing_the_output_of_the_focused_window_focuses_the_remaining_output() {
 
 #[test]
 fn removing_the_only_output_and_adding_another_keeps_windows() {
-    let mut comp = Compositor::with(headless::user_config());
+    let mut comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     comp.remove_output(1);
     sync(&mut [&mut a]);
@@ -747,7 +753,7 @@ fn removing_the_only_output_and_adding_another_keeps_windows() {
 
 #[test]
 fn output_mode_change_retiles() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     comp.change_output(headless::output_info(1, (1024, 768)));
     settle(&comp, &mut [&mut a]);
@@ -758,12 +764,8 @@ fn output_mode_change_retiles() {
 
 #[test]
 fn scaled_output_tiles_in_logical_pixels() {
-    let config = |_: &OutputInfo, _: &[OutputInfo]| server::OutputConfig {
-        enabled: true,
-        scale: Some(2.0),
-        ..Default::default()
-    };
-    let comp = Compositor::with(Options { config, ..headless::user_config() });
+    let config = |_: &OutputInfo| server::OutputConfig { scale: Some(2.0), ..Default::default() };
+    let comp = Compositor::with(Options { config, ..Default::default() });
     let (mut a, left, right) = two_windows(&comp);
     assert_eq!(a.cfg(left).size, (200, 300));
     assert_eq!(a.cfg(right).size, (200, 300));
@@ -773,9 +775,8 @@ fn scaled_output_tiles_in_logical_pixels() {
 
 #[test]
 fn rotated_output_tiles_in_its_logical_orientation() {
-    let config =
-        |_: &OutputInfo, _: &[OutputInfo]| server::OutputConfig { enabled: true, transform: 1, ..Default::default() };
-    let comp = Compositor::with(Options { config, ..headless::user_config() });
+    let config = |_: &OutputInfo| server::OutputConfig { transform: Some(1), ..Default::default() };
+    let comp = Compositor::with(Options { config, ..Default::default() });
     let (mut a, left, right) = two_windows(&comp);
     assert_eq!(a.cfg(left).size, (600, 400), "portrait outputs stack");
     assert_eq!(a.cfg(right).size, (600, 400));
@@ -783,8 +784,7 @@ fn rotated_output_tiles_in_its_logical_orientation() {
 
 #[test]
 fn output_positions_decide_binding_directions() {
-    let config = |info: &OutputInfo, _: &[OutputInfo]| server::OutputConfig {
-        enabled: true,
+    let config = |info: &OutputInfo| server::OutputConfig {
         position: Some(if info.id == 1 { (640, 0) } else { (0, 0) }),
         ..Default::default()
     };
@@ -820,7 +820,7 @@ fn closing_a_window_retiles_the_rest() {
 
 #[test]
 fn closing_the_last_window_of_a_nested_split_retiles_its_sibling() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     logo(&comp, k::B);
     let below = a.open(GREEN);
@@ -839,7 +839,7 @@ fn closing_the_last_window_of_a_nested_split_retiles_its_sibling() {
 
 #[test]
 fn fullscreen_binding_covers_the_output_and_toggles_back() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     logo(&comp, k::F);
     settle(&comp, &mut [&mut a]);
@@ -863,7 +863,7 @@ fn fullscreen_binding_covers_the_output_and_toggles_back() {
 
 #[test]
 fn fullscreen_binding_ends_client_fullscreen() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, right) = two_windows(&comp);
     let toplevel = a.wins[right].w.toplevel;
     a.c.send(toplevel, "set_fullscreen", args![None::<Id>]);
@@ -878,7 +878,7 @@ fn fullscreen_binding_ends_client_fullscreen() {
 
 #[test]
 fn client_unset_fullscreen_ends_binding_fullscreen() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     logo(&comp, k::F);
     settle(&comp, &mut [&mut a]);
@@ -893,7 +893,7 @@ fn client_unset_fullscreen_ends_binding_fullscreen() {
 
 #[test]
 fn client_fullscreen_of_an_unfocused_window_does_not_take_focus() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     let toplevel = a.wins[left].w.toplevel;
     a.c.send(toplevel, "set_fullscreen", args![None::<Id>]);
@@ -908,7 +908,7 @@ fn client_fullscreen_of_an_unfocused_window_does_not_take_focus() {
 
 #[test]
 fn fullscreen_survives_a_workspace_round_trip() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     logo(&comp, k::F);
     settle(&comp, &mut [&mut a]);
@@ -929,7 +929,7 @@ fn fullscreen_survives_a_workspace_round_trip() {
 
 #[test]
 fn window_opened_behind_fullscreen_waits_until_fullscreen_ends() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     logo(&comp, k::F);
     let behind = a.open(GREEN);
@@ -966,7 +966,7 @@ fn fullscreen_on_one_output_leaves_the_other_tiled() {
 
 #[test]
 fn toplevel_states_match_each_situation_for_the_latest_version() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     assert_eq!(a.c.version(a.wins[left].w.toplevel), 7);
     assert_eq!(sorted(&a.cfg(right).states), tiled_states(true));
@@ -993,7 +993,7 @@ fn old_app(comp: &Compositor, version: u32) -> App {
 
 #[test]
 fn older_toplevels_only_get_states_of_their_version() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut v1 = old_app(&comp, 1);
     let mut v5 = old_app(&comp, 5);
     let a = v1.open(RED);
@@ -1013,7 +1013,7 @@ fn older_toplevels_only_get_states_of_their_version() {
 
 #[test]
 fn edge_bindings_move_the_shared_edge() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::H);
     chord(&comp, &[k::META, k::SHIFT], k::H);
@@ -1034,7 +1034,7 @@ fn edge_bindings_move_the_shared_edge() {
 }
 #[test]
 fn edge_bindings_work_vertically() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, top, bottom) = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::H);
     logo(&comp, k::R);
@@ -1051,7 +1051,7 @@ fn edge_bindings_work_vertically() {
 }
 #[test]
 fn quit_binding_stops_the_compositor_cleanly() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, _) = two_windows(&comp);
     a.c.ok();
     chord(&comp, &[k::META, k::SHIFT], 18);
@@ -1064,7 +1064,7 @@ fn quit_binding_stops_the_compositor_cleanly() {
 
 #[test]
 fn many_windows_keep_positive_sizes_and_cover_the_output() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     for i in 0..12 {
         a.open(COLORS[i % 5]);
@@ -1149,7 +1149,7 @@ fn every_window_binding_keeps_a_single_window_consistent() {
 
 #[test]
 fn moving_a_fullscreen_window_to_another_workspace_tiles_it_there() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     logo(&comp, k::F);
     settle(&comp, &mut [&mut a]);
@@ -1169,7 +1169,7 @@ fn moving_a_fullscreen_window_to_another_workspace_tiles_it_there() {
 
 #[test]
 fn closing_a_fullscreen_window_reveals_the_tiles() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let first = a.open(RED);
     let second = a.open(GREEN);
@@ -1210,7 +1210,7 @@ fn plain_popup(a: &mut App, parent: usize, color: u32) -> Id {
 
 #[test]
 fn popup_of_a_window_on_a_hidden_workspace_is_not_drawn() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let w = a.open(RED);
     settle(&comp, &mut [&mut a]);
@@ -1225,7 +1225,7 @@ fn popup_of_a_window_on_a_hidden_workspace_is_not_drawn() {
 
 #[test]
 fn popup_of_a_window_covered_by_fullscreen_is_not_drawn() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     plain_popup(&mut a, left, MAGENTA);
     settle(&comp, &mut [&mut a]);
@@ -1238,7 +1238,7 @@ fn popup_of_a_window_covered_by_fullscreen_is_not_drawn() {
 
 #[test]
 fn popup_of_a_window_hidden_by_fullscreen_is_not_drawn() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, _) = two_windows(&comp);
     plain_popup(&mut a, left, MAGENTA);
     settle(&comp, &mut [&mut a]);
@@ -1249,7 +1249,7 @@ fn popup_of_a_window_hidden_by_fullscreen_is_not_drawn() {
 }
 #[test]
 fn hidden_window_commits_do_not_reach_the_screen() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let w = a.open(RED);
     settle(&comp, &mut [&mut a]);
@@ -1305,7 +1305,7 @@ fn fullscreen_workspace_of_a_removed_output_is_fullscreen_on_the_remaining_one()
 
 #[test]
 fn mode_change_resizes_a_fullscreen_window() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, right) = two_windows(&comp);
     logo(&comp, k::F);
     settle(&comp, &mut [&mut a]);
@@ -1349,7 +1349,10 @@ fn client_fullscreen_on_another_output_moves_the_window_there() {
 
 fn start_pick(comp: &Compositor, frame_at: (i32, i32)) -> std::thread::JoinHandle<String> {
     let socket = comp.socket.clone();
-    let picker = std::thread::spawn(move || server::pick(&socket, "output toplevel workspace region ").unwrap());
+    let picker = std::thread::spawn(move || {
+        let args = ["pick", "output", "toplevel", "workspace", "region"].map(String::from);
+        server::request(&socket, &args).unwrap().unwrap_or_default()
+    });
     let frame = headless::theme().border_focused & 0xffffff;
     let deadline = Instant::now() + Duration::from_secs(5);
     while rgb(comp, 1, frame_at) != frame {
@@ -1365,7 +1368,7 @@ fn press(comp: &Compositor, code: u32) {
 
 #[test]
 fn picking_a_window_answers_with_its_foreign_toplevel_identifier() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, _) = two_windows(&comp);
     let list = a.c.bind("ext_foreign_toplevel_list_v1", 1);
     a.c.roundtrip();
@@ -1387,7 +1390,7 @@ fn picking_a_window_answers_with_its_foreign_toplevel_identifier() {
 
 #[test]
 fn shift_tab_switches_the_picker_backwards_to_outputs() {
-    let mut comp = Compositor::with(Options { outputs: vec![], config: user_outputs, ..headless::user_config() });
+    let mut comp = Compositor::with(Options { outputs: vec![], settings: DESK, ..Default::default() });
     comp.add_output_info(named(1, (800, 600), "DP-1", "left"));
     comp.add_output_info(named(2, (800, 600), "DP-2", "right"));
     let mut a = App::new(&comp);
@@ -1402,7 +1405,7 @@ fn shift_tab_switches_the_picker_backwards_to_outputs() {
 
 #[test]
 fn escape_cancels_the_picker_without_an_answer() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, right) = two_windows(&comp);
     let picker = start_pick(&comp, (600, 1));
     press(&comp, k::ESC);
@@ -1414,7 +1417,7 @@ fn escape_cancels_the_picker_without_an_answer() {
 
 #[test]
 fn clicking_a_window_picks_it() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, _) = two_windows(&comp);
     let picker = start_pick(&comp, (600, 1));
     comp.inputs(vec![motion(1, 100.0, 300.0), button(BTN_LEFT, true), button(BTN_LEFT, false)]);
@@ -1427,9 +1430,10 @@ fn clicking_a_window_picks_it() {
 
 #[test]
 fn a_picker_that_goes_away_ends_pick_mode() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, right) = two_windows(&comp);
-    let stream = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("pick")).unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("control")).unwrap();
+    std::io::Write::write_all(&mut stream, b"pick").unwrap();
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     let frame = headless::theme().border_focused & 0xffffff;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1447,8 +1451,8 @@ fn a_picker_that_goes_away_ends_pick_mode() {
 
 fn start_point_pick(comp: &Compositor, a: &mut App) -> std::os::unix::net::UnixStream {
     use std::io::Write;
-    let mut stream = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("pick")).unwrap();
-    stream.write_all(b"point ").unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("control")).unwrap();
+    stream.write_all(b"pick\0point").unwrap();
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     settle(comp, &mut [&mut *a]);
     settle(comp, &mut [&mut *a]);
@@ -1458,12 +1462,12 @@ fn start_point_pick(comp: &Compositor, a: &mut App) -> std::os::unix::net::UnixS
 fn reply(mut stream: std::os::unix::net::UnixStream) -> String {
     let mut reply = String::new();
     std::io::Read::read_to_string(&mut stream, &mut reply).unwrap();
-    reply
+    reply.trim_start_matches(['+', '-']).into()
 }
 
 #[test]
 fn picking_a_point_answers_where_the_pointer_clicked() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, _) = two_windows(&comp);
     let stream = start_point_pick(&comp, &mut a);
     comp.inputs(vec![motion(1, 100.5, 300.0), button(BTN_LEFT, true), button(BTN_LEFT, false)]);
@@ -1474,7 +1478,7 @@ fn picking_a_point_answers_where_the_pointer_clicked() {
 
 #[test]
 fn picking_a_point_shows_no_frame_and_enter_takes_the_pointer_position() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, _) = two_windows(&comp);
     comp.inputs(vec![motion(1, 700.0, 200.0)]);
     let stream = start_point_pick(&comp, &mut a);
@@ -1486,7 +1490,7 @@ fn picking_a_point_shows_no_frame_and_enter_takes_the_pointer_position() {
 
 #[test]
 fn picking_a_workspace_answers_with_its_window_list_entry() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, _) = two_windows(&comp);
     let picker = start_pick(&comp, (600, 1));
     press(&comp, k::TAB);
@@ -1498,7 +1502,7 @@ fn picking_a_workspace_answers_with_its_window_list_entry() {
 
 #[test]
 fn dragging_in_the_picker_answers_with_the_region() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, _) = two_windows(&comp);
     let picker = start_pick(&comp, (600, 1));
     comp.inputs(vec![
@@ -1515,7 +1519,7 @@ fn dragging_in_the_picker_answers_with_the_region() {
 
 #[test]
 fn dragging_an_edge_with_the_modifier_held_resizes_both_windows() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     comp.inputs(vec![key(k::META, true), motion(1, 397.0, 300.0), button(BTN_LEFT, true), motion(1, 497.0, 300.0)]);
     settle(&comp, &mut [&mut a]);

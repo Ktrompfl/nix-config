@@ -62,7 +62,7 @@ in
 
   xdg.config.files."xdg-desktop-portal-blit/config".text = ''
     [getaway]
-    chooser=${lib.getExe pkgs.getaway} --pick
+    chooser=${lib.getExe pkgs.getaway} pick
 
     [jay]
     chooser=${lib.getExe jayChooser}

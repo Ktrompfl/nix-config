@@ -4,7 +4,7 @@ use std::{
     os::unix::net::UnixStream,
     sync::{
         RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        atomic::{AtomicBool, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -874,46 +874,41 @@ fn idle_notifications_with_short_timeouts_fire_in_order_and_resume() {
     comp.alive_and_serving();
 }
 
-static REPEATS: AtomicU32 = AtomicU32::new(0);
-static ONCE: AtomicU32 = AtomicU32::new(0);
-
 #[test]
 fn repeating_bindings_repeat_while_held_and_stop_on_release_or_vt_switch() {
     let _gate = shared();
-    let comp = Compositor::with(Options {
-        bindings: |b| {
-            b.repeat(0, wm::key::a, |_, _| {
-                REPEATS.fetch_add(1, SeqCst);
-            });
-            b.bind(0, wm::key::s, |_, _| {
-                ONCE.fetch_add(1, SeqCst);
-            });
-        },
-        ..Default::default()
-    });
+    let comp = Compositor::new();
+    let dir = comp.socket.parent().unwrap();
+    let count = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default().lines().count();
+    let log = |name: &str| format!("exec echo >> {}", dir.join(name).display());
+    let binds = format!("binds.a = '--repeat {}'\nbinds.s = '{}'", log("repeats"), log("once"));
+    comp.configure(&format!("{}\n{binds}", headless::SETTINGS)).unwrap();
     comp.input(key(KEY_A, true));
     std::thread::sleep(Duration::from_millis(1000));
     comp.input(key(KEY_A, false));
-    let held = REPEATS.load(SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    let held = count("repeats");
     assert!((6..=14).contains(&held), "a repeating binding held for 1 s fired {held} times (600 ms delay, 25 Hz)");
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(REPEATS.load(SeqCst), held, "the binding kept repeating after release");
+    assert_eq!(count("repeats"), held, "the binding kept repeating after release");
     comp.input(key(KEY_S, true));
     std::thread::sleep(Duration::from_millis(900));
     comp.input(key(KEY_S, false));
-    assert_eq!(ONCE.load(SeqCst), 1, "a non-repeating binding repeated");
-    let before = REPEATS.load(SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(count("once"), 1, "a non-repeating binding repeated");
+    let before = count("repeats");
     comp.input(key(KEY_A, true));
     std::thread::sleep(Duration::from_millis(700));
     comp.session(false);
-    let away = REPEATS.load(SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    let away = count("repeats");
     assert!(away > before, "the binding did not fire");
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(REPEATS.load(SeqCst), away, "the binding kept repeating while switched away");
+    assert_eq!(count("repeats"), away, "the binding kept repeating while switched away");
     comp.session(true);
     std::thread::sleep(Duration::from_millis(300));
     comp.input(key(KEY_A, false));
-    assert_eq!(REPEATS.load(SeqCst), away, "the binding resumed repeating after switching back");
+    assert_eq!(count("repeats"), away, "the binding resumed repeating after switching back");
     comp.alive_and_serving();
 }
 

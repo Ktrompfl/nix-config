@@ -1,14 +1,66 @@
 #![forbid(unsafe_code)]
 
+use serde::Deserialize;
 use std::os::fd::OwnedFd;
 
 pub type OutputId = u32;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[macro_export]
+macro_rules! settings {
+    ($(#[$meta:meta])* pub struct $name:ident { $($(#[$attribute:meta])* pub $field:ident: $type:ty,)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+        #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+        pub struct $name {
+            $($(#[$attribute])* pub $field: Option<$type>,)*
+        }
+
+        impl $name {
+            pub fn merge(self, newer: Self) -> Self {
+                Self { $($field: newer.$field.or(self.$field),)* }
+            }
+        }
+    };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Mode {
     pub width: i32,
     pub height: i32,
     pub refresh: u32,
+}
+
+impl Mode {
+    pub fn satisfies(&self, wanted: &Mode) -> bool {
+        let refresh = wanted.refresh == 0 || self.refresh.abs_diff(wanted.refresh) < 500;
+        (self.width, self.height) == (wanted.width, wanted.height) && refresh
+    }
+}
+
+impl TryFrom<String> for Mode {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let parse = || {
+            let (size, hz) = text.split_once('@').unwrap_or((&text, "0"));
+            let (width, height) = size.split_once('x')?;
+            let hz: f64 = hz.trim_end_matches("Hz").parse().ok()?;
+            let mode = Mode {
+                width: width.parse().ok()?,
+                height: height.parse().ok()?,
+                refresh: (hz * 1000.0).round() as u32,
+            };
+            (mode.width > 0 && mode.height > 0 && hz >= 0.0).then_some(mode)
+        };
+        parse().ok_or_else(|| format!("invalid mode {text:?}, expected \"<width>x<height>@<hz>\""))
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}x{}@{}", self.width, self.height, f64::from(self.refresh) / 1000.0)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -96,11 +148,12 @@ pub struct Leds {
     pub scroll: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct KeymapNames {
-    pub layout: &'static str,
-    pub variant: &'static str,
-    pub options: &'static [&'static str],
+    pub layout: String,
+    pub variant: String,
+    pub options: Vec<String>,
 }
 
 #[derive(Debug)]

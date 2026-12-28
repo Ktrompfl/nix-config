@@ -436,7 +436,7 @@ fn focus_moves_between_clients_on_new_windows() {
 
 #[test]
 fn focus_bindings_move_focus_left_and_right() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     assert_focus(&mut a, right);
     for (code, expected) in [(k::H, left), (k::L, right), (k::LEFT, left), (k::RIGHT, right)] {
@@ -448,7 +448,7 @@ fn focus_bindings_move_focus_left_and_right() {
 
 #[test]
 fn focus_bindings_move_focus_up_and_down_in_a_vertical_split() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, top, bottom) = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::H);
     logo(&comp, k::R);
@@ -467,7 +467,7 @@ fn focus_bindings_move_focus_up_and_down_in_a_vertical_split() {
 
 #[test]
 fn focus_binding_at_the_edge_keeps_focus() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, right) = two_windows(&comp);
     let m = a.c.mark();
     logo(&comp, k::L);
@@ -479,7 +479,7 @@ fn focus_binding_at_the_edge_keeps_focus() {
 
 #[test]
 fn binding_keys_are_not_delivered_but_the_modifier_is() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, _) = two_windows(&comp);
     let m = a.c.mark();
     logo(&comp, k::H);
@@ -496,7 +496,7 @@ fn binding_keys_are_not_delivered_but_the_modifier_is() {
 
 #[test]
 fn plain_keys_reach_the_focused_window_only() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let mut b = App::new(&comp);
     a.open(RED);
@@ -550,7 +550,7 @@ fn clicking_a_window_focuses_it_and_delivers_the_click() {
 
 #[test]
 fn tab_cycles_through_the_occupied_workspaces_in_key_order() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let one = a.open(RED);
     logo(&comp, digit(0));
@@ -575,7 +575,7 @@ fn tab_cycles_through_the_occupied_workspaces_in_key_order() {
 
 #[test]
 fn force_close_disconnects_the_focused_windows_client_and_focuses_what_remains() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let mut b = App::new(&comp);
     let kept = a.open(RED);
@@ -590,7 +590,7 @@ fn force_close_disconnects_the_focused_windows_client_and_focuses_what_remains()
 
 #[test]
 fn a_modal_dialog_keeps_the_focus_away_from_its_parent_until_it_closes() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let parent = a.open(RED);
     let dialog = a.open(GREEN);
@@ -619,7 +619,7 @@ fn a_modal_dialog_keeps_the_focus_away_from_its_parent_until_it_closes() {
 
 #[test]
 fn the_bell_marks_the_workspace_of_an_unfocused_window_urgent() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let ringing = a.open(RED);
     chord(&comp, &[k::META, k::SHIFT], digit(3));
@@ -638,14 +638,15 @@ fn the_bell_marks_the_workspace_of_an_unfocused_window_urgent() {
 
 #[test]
 fn the_picker_frame_is_drawn_above_a_bar() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     a.open(RED);
     layer(&mut a, TOP | LEFT_EDGE | RIGHT_EDGE, (0, 30), 0, YELLOW);
     settle(&comp, &mut [&mut a]);
     assert_eq!(rgb(&comp, 1, (400, 1)), YELLOW & 0xffffff);
-    let _picker = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("pick")).unwrap();
-    _picker.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut picker = std::os::unix::net::UnixStream::connect(comp.socket.with_extension("control")).unwrap();
+    std::io::Write::write_all(&mut picker, b"pick").unwrap();
+    picker.shutdown(std::net::Shutdown::Write).unwrap();
     let frame = headless::theme().border_focused & 0xffffff;
     let deadline = Instant::now() + Duration::from_secs(5);
     while rgb(&comp, 1, (1, 300)) != frame {
@@ -659,7 +660,7 @@ fn the_picker_frame_is_drawn_above_a_bar() {
 
 #[test]
 fn closing_the_focused_window_focuses_its_successor() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let first = a.open(RED);
     let second = a.open(GREEN);
@@ -731,7 +732,7 @@ fn focused_client_dying_moves_focus_to_another_client() {
 
 #[test]
 fn close_binding_asks_only_the_focused_window_to_close() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     logo(&comp, k::Q);
     settle(&comp, &mut [&mut a]);
@@ -766,7 +767,7 @@ fn grabbing_popup_takes_keyboard_focus_and_returns_it_to_its_parent() {
 
 #[test]
 fn focus_binding_dismisses_a_grabbing_popup() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     comp.click(1, (600.0, 300.0));
     settle(&comp, &mut [&mut a]);
@@ -826,7 +827,7 @@ fn on_demand_layer_takes_focus_on_click_and_hover_does_not_steal_it() {
 
 #[test]
 fn session_lock_takes_focus_and_unlock_restores_the_previous_window() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     logo(&comp, k::H);
     settle(&comp, &mut [&mut a]);
@@ -854,7 +855,7 @@ fn session_lock_takes_focus_and_unlock_restores_the_previous_window() {
 
 #[test]
 fn always_bindings_are_swallowed_even_while_locked() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     a.open(RED);
     settle(&comp, &mut [&mut a]);
@@ -909,7 +910,7 @@ fn vt_switch_clears_focus_and_restores_it_without_stuck_keys() {
 
 #[test]
 fn modifier_held_across_a_vt_switch_does_not_stick() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, right) = two_windows(&comp);
     comp.input(key(k::META, true));
     settle(&comp, &mut [&mut a]);
@@ -926,7 +927,7 @@ fn modifier_held_across_a_vt_switch_does_not_stick() {
 
 #[test]
 fn focus_binding_reaches_an_empty_output_and_new_windows_open_there() {
-    let comp = Compositor::with(Options { outputs: vec![(800, 600), (640, 480)], ..headless::user_config() });
+    let comp = Compositor::with(Options { outputs: vec![(800, 600), (640, 480)], ..Default::default() });
     let mut a = App::new(&comp);
     let first = a.open(RED);
     settle(&comp, &mut [&mut a]);
@@ -982,7 +983,7 @@ fn hovering_between_outputs_moves_focus_between_their_windows() {
 
 #[test]
 fn warp_binding_centres_the_pointer_on_the_focused_window() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, _) = two_windows(&comp);
     comp.input(motion(1, 10.0, 10.0));
     settle(&comp, &mut [&mut a]);
@@ -1002,7 +1003,7 @@ fn warp_binding_centres_the_pointer_on_the_focused_window() {
 
 #[test]
 fn focus_binding_warps_the_pointer_into_the_newly_focused_window() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     comp.input(motion(1, 700.0, 50.0));
     settle(&comp, &mut [&mut a]);
@@ -1063,7 +1064,7 @@ fn untrusted_activation_does_not_steal_focus() {
 
 #[test]
 fn trusted_activation_of_a_hidden_window_does_not_switch_workspaces() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let wa = a.open(RED);
     settle(&comp, &mut [&mut a]);
@@ -1080,7 +1081,7 @@ fn trusted_activation_of_a_hidden_window_does_not_switch_workspaces() {
 
 #[test]
 fn every_focus_change_leaves_exactly_one_window_activated() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let mut b = App::new(&comp);
     let w0 = a.open(RED);
@@ -1101,7 +1102,7 @@ fn every_focus_change_leaves_exactly_one_window_activated() {
 
 #[test]
 fn workspace_switch_moves_keyboard_focus_with_the_shown_windows() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let first = a.open(RED);
     settle(&comp, &mut [&mut a]);
@@ -1122,7 +1123,7 @@ fn workspace_switch_moves_keyboard_focus_with_the_shown_windows() {
 
 #[test]
 fn moving_the_focused_window_away_focuses_what_remains() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     chord(&comp, &[k::META, k::SHIFT], digit(3));
     settle(&comp, &mut [&mut a]);
@@ -1134,7 +1135,7 @@ fn moving_the_focused_window_away_focuses_what_remains() {
 
 #[test]
 fn a_selected_edge_takes_the_focus_from_the_windows_until_one_is_chosen() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, right) = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::H);
     settle(&comp, &mut [&mut a]);
@@ -1147,7 +1148,7 @@ fn a_selected_edge_takes_the_focus_from_the_windows_until_one_is_chosen() {
 
 #[test]
 fn changes_away_from_the_focused_window_send_no_keyboard_events() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let mut b = App::new(&comp);
     let hidden = a.open(RED);
@@ -1258,7 +1259,7 @@ fn vt_switch_while_locked_returns_focus_to_the_lock_surface() {
 
 #[test]
 fn held_binding_repeats_only_when_it_is_a_repeating_binding() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = App::new(&comp);
     let first = a.open(RED);
     let second = a.open(GREEN);
@@ -1283,7 +1284,7 @@ fn held_binding_repeats_only_when_it_is_a_repeating_binding() {
 
 #[test]
 fn bindings_need_their_exact_modifiers() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, _, right) = two_windows(&comp);
     let m = a.c.mark();
     chord(&comp, &[k::META, k::ALT], k::H);
@@ -1294,7 +1295,7 @@ fn bindings_need_their_exact_modifiers() {
 
 #[test]
 fn caps_lock_does_not_disable_bindings() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, _) = two_windows(&comp);
     comp.tap_key(k::CAPS);
     settle(&comp, &mut [&mut a]);
@@ -1307,7 +1308,7 @@ fn caps_lock_does_not_disable_bindings() {
 
 #[test]
 fn modifier_held_through_a_focus_change_is_listed_in_enter() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let (mut a, left, right) = two_windows(&comp);
     let m = a.c.mark();
     comp.input(key(k::META, true));

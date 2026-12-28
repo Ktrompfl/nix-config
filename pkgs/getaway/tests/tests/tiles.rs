@@ -101,7 +101,7 @@ fn rgb(comp: &Compositor, at: (i32, i32)) -> u32 {
 
 #[test]
 fn an_edge_selected_with_the_user_bindings_resizes_rotates_and_hands_focus_back() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::LEFT);
     chord(&comp, &[k::META, k::SHIFT], k::RIGHT);
@@ -119,7 +119,7 @@ fn an_edge_selected_with_the_user_bindings_resizes_rotates_and_hands_focus_back(
 
 #[test]
 fn keys_reach_no_client_while_an_edge_is_selected() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = two_windows(&comp);
     chord(&comp, &[k::META, k::CTRL], k::LEFT);
     let keyboard = a.seat.keyboard;
@@ -135,7 +135,7 @@ fn keys_reach_no_client_while_an_edge_is_selected() {
 
 #[test]
 fn the_selected_edge_is_drawn_until_focus_returns_to_a_window() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = two_windows(&comp);
     frame(&comp);
     assert_eq!(rgb(&comp, (400, 100)), BLUE & 0xffffff);
@@ -152,7 +152,7 @@ fn the_selected_edge_is_drawn_until_focus_returns_to_a_window() {
 
 #[test]
 fn holding_the_modifier_frames_the_focused_window() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = two_windows(&comp);
     frame(&comp);
     assert_eq!(rgb(&comp, (600, 1)), BLUE & 0xffffff);
@@ -171,7 +171,7 @@ fn holding_the_modifier_frames_the_focused_window() {
 
 #[test]
 fn moving_the_pointer_inside_the_window_the_edge_was_taken_from_hands_focus_back() {
-    let comp = Compositor::with(headless::user_config());
+    let comp = Compositor::new();
     let mut a = two_windows(&comp);
     let blue = a.wins[1].0.surface;
     assert_eq!(a.seat.keyboard_focus(&a.c), Some(blue));

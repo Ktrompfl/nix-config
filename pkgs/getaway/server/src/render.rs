@@ -26,6 +26,30 @@ pub fn render(st: &mut State) {
     request_vblanks(st, &floating);
 }
 
+const RECOVERIES: u32 = 40;
+const RECOVERY_PAUSE: Duration = Duration::from_millis(250);
+
+pub fn recover(st: &mut State) -> Result<()> {
+    log::error!("the GPU was reset, restarting the renderer");
+    st.uploader = crate::upload::Uploader::new();
+    let mut attempts = 1;
+    while let Err(e) = st.renderer.recover() {
+        if attempts == RECOVERIES {
+            return Err(format!("cannot restart the renderer: {e}").into());
+        }
+        attempts += 1;
+        std::thread::sleep(RECOVERY_PAUSE);
+    }
+    st.scanout_targets.clear();
+    st.capture_targets.clear();
+    for o in &mut st.outputs {
+        (o.damage, o.frozen, o.gpu_frame, o.retry) = Default::default();
+    }
+    capture::gpu_lost(st);
+    st.render_dirty = true;
+    Ok(())
+}
+
 fn free_garbage(st: &mut State) {
     let (dead, stages) = {
         let mut bin = st.garbage.borrow_mut();

@@ -28,7 +28,7 @@ pub struct CursorImage {
 
 impl CursorImage {
     pub fn texture(&self, renderer: &mut Renderer) -> Option<TexId> {
-        if let Some(texture) = self.texture.get() {
+        if let Some(texture) = self.texture.get().filter(|&t| renderer.has(t)) {
             return Some(texture);
         }
         let texture =
@@ -38,21 +38,31 @@ impl CursorImage {
     }
 }
 
+backend::settings! {
+    pub struct CursorConfig {
+        pub theme: String,
+        pub size: u32,
+    }
+}
+
 pub struct Theme {
     name: String,
     size: u32,
     cache: HashMap<(&'static str, u32), Option<Rc<CursorImage>>>,
 }
 
-impl Default for Theme {
-    fn default() -> Self {
-        let name = env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".into());
-        let size = env::var("XCURSOR_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+impl Theme {
+    pub fn new(config: CursorConfig) -> Self {
+        let name = config.theme.or_else(|| env::var("XCURSOR_THEME").ok()).unwrap_or_else(|| "default".into());
+        let size = config.size.or_else(|| env::var("XCURSOR_SIZE").ok()?.parse().ok()).unwrap_or(24);
         Self { name, size, cache: HashMap::new() }
     }
-}
 
-impl Theme {
+    pub fn free(&mut self, renderer: &mut Renderer) {
+        let images = self.cache.drain().filter_map(|(_, image)| image?.texture.take());
+        images.for_each(|texture| renderer.free(texture));
+    }
+
     pub fn image(&mut self, name: &'static str, scale: f64) -> Option<Rc<CursorImage>> {
         let size = (f64::from(self.size) * scale).round() as u32;
         let theme = &self.name;

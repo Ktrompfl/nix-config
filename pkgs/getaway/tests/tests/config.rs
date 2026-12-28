@@ -1,4 +1,4 @@
-use backend::Mode;
+use backend::{InputEvent, Mode};
 use getaway::{
     cli::{Action, Direction},
     config::{Chord, Config, DEFAULT},
@@ -11,7 +11,7 @@ use getaway_tests::{
 };
 use server::{DeviceKind, InputDevice, KeymapNames, caps};
 use std::time::{Duration, Instant};
-use wm::{ALT, CTRL, LOGO, Policy, Restrict, SHIFT, key as sym};
+use wm::{ALT, CTRL, LOGO, Policy, Restrict, SHIFT, Trigger, key as sym};
 
 const META: u32 = 125;
 
@@ -24,7 +24,7 @@ fn error(text: &str) -> String {
 }
 
 fn action(config: &Config, mods: u32, key: wm::Keysym) -> Option<Action> {
-    config.binds.get(&Chord { mods, key: Some(key) }).map(|b| b.action.clone())
+    config.binds.get(&Chord { mods, trigger: Some(Trigger::Key(key)) }).map(|b| b.action.clone())
 }
 
 fn chord(comp: &Compositor, modifier: u32, code: u32) {
@@ -47,7 +47,7 @@ fn an_empty_file_gives_the_defaults() {
 #[test]
 fn the_default_configuration_mentions_every_option() {
     let mut missing = vec![];
-    for table in ["", "[keymap]", "[repeat]", "[theme]", "[outputs.x]", "[inputs.x]"] {
+    for table in ["", "[keymap]", "[repeat]", "[theme]", "[cursor]", "[outputs.x]", "[inputs.x]"] {
         let error = error(&format!("{table}\nunknown-option = 1"));
         let options = options(&error);
         assert!(options.len() > 1, "{error}");
@@ -101,17 +101,17 @@ fn mod_moves_every_binding_and_the_window_management_key() {
 }
 
 fn press(desktop: &mut Desktop, mods: u32, key: wm::Keysym, restrict: Restrict) -> bool {
-    desktop.key(mods, key, restrict, &mut vec![]).is_some()
+    desktop.trigger(mods, Trigger::Key(key), restrict, &mut vec![]).is_some()
 }
 
 #[test]
 fn only_locked_bindings_and_vt_switches_fire_while_locked() {
     let mut desktop = Desktop::new(parse("[binds]\nDelete = \"quit\"\nPrior = \"--locked --repeat flip\""), None);
     let mut requests = vec![];
-    assert_eq!(desktop.key(0, sym::Delete, Restrict::Locked, &mut requests), None);
-    assert_eq!(desktop.key(0, sym::Prior, Restrict::Locked, &mut requests), Some(true));
-    assert_eq!(desktop.key(CTRL | ALT, sym::F1, Restrict::Locked, &mut requests), Some(false));
-    assert_eq!(desktop.key(0, sym::Delete, Restrict::None, &mut requests), Some(false));
+    assert_eq!(desktop.trigger(0, Trigger::Key(sym::Delete), Restrict::Locked, &mut requests), None);
+    assert_eq!(desktop.trigger(0, Trigger::Key(sym::Prior), Restrict::Locked, &mut requests), Some(true));
+    assert_eq!(desktop.trigger(CTRL | ALT, Trigger::Key(sym::F1), Restrict::Locked, &mut requests), Some(false));
+    assert_eq!(desktop.trigger(0, Trigger::Key(sym::Delete), Restrict::None, &mut requests), Some(false));
     assert!(matches!(requests[..], [wm::Request::SwitchVt(1), wm::Request::Quit]));
 }
 
@@ -169,6 +169,13 @@ fn mistakes_are_explained() {
         ("[binds]\n\"Mod+q\" = \"close\"\n\"Super+Q\" = \"kill\"", "twice"),
         ("mod = \"Mod\"", "only modifiers"),
         ("window-management-key = \"Super_L\"", "only modifiers"),
+        ("[binds]\n\"MouseWheel\" = \"close\"", "unknown key"),
+        ("[binds]\n\"Swipe2Left\" = \"close\"", "unknown key"),
+        ("keymap.layout = \"nonsense\"", "keymap: no such layout"),
+        ("keymap.layout = \"us,nonsense\"", "keymap: no such layout"),
+        ("keymap.layout = \"\"", "keymap: no such layout"),
+        ("keymap.variant = \"nonsense\"", "variant \"nonsense\""),
+        ("inputs.a.keymap.layout = \"nonsense\"", "inputs.a.keymap: no such layout"),
         ("theme.background = \"red\"", "#rrggbb"),
         ("outputs.a.mode = \"big\"", "<width>x<height>@<hz>"),
         ("outputs.a.scale = 0.0", "positive"),
@@ -342,4 +349,70 @@ fn options_removed_from_the_file_return_to_their_defaults() {
     comp.configure(SETTINGS).unwrap();
     assert!(state(&comp).contains("800x600@60"), "{}", state(&comp));
     assert_eq!(comp.command(&["focused", "output"]), Ok("0,0 800x600\n".into()));
+}
+
+#[test]
+fn bindings_take_mouse_buttons_and_swipes() {
+    let config = parse(
+        "[binds]\n\"Mod+MouseSide\" = \"close\"\n\"mouseback\" = \"flip\"\n\"Swipe4Up\" = \"fullscreen\"\n\
+         \"Swipe3Left\" = \"none\"",
+    );
+    let action = |mods, trigger| config.binds.get(&Chord { mods, trigger: Some(trigger) }).map(|b| b.action.clone());
+    assert_eq!(action(LOGO, Trigger::Button(0x113)), Some(Action::Close));
+    assert_eq!(action(0, Trigger::Button(0x116)), Some(Action::Flip));
+    assert_eq!(action(0, Trigger::Swipe(4, wm::Dir::Up)), Some(Action::Fullscreen));
+    assert_eq!(action(0, Trigger::Swipe(3, wm::Dir::Left)), None);
+    assert_eq!(action(0, Trigger::Swipe(3, wm::Dir::Right)), Some(Action::PreviousWorkspace));
+}
+
+fn workspace(comp: &Compositor) -> String {
+    comp.command(&["focused", "workspace", "--id"]).unwrap().trim().rsplit(':').next().unwrap().into()
+}
+
+#[test]
+fn last_workspace_goes_back_and_forth() {
+    let comp = Compositor::new();
+    comp.command(&["last-workspace"]).unwrap();
+    assert_eq!(workspace(&comp), "1");
+    comp.command(&["workspace", "4"]).unwrap();
+    comp.command(&["workspace", "7"]).unwrap();
+    comp.command(&["workspace", "7"]).unwrap();
+    for expected in ["4", "7", "4"] {
+        comp.command(&["last-workspace"]).unwrap();
+        assert_eq!(workspace(&comp), expected);
+    }
+}
+
+#[test]
+fn bindings_work_by_the_first_layout_while_another_is_active() {
+    let settings = "xwayland = false\nkeymap = { layout = \"us,ru\", options = [\"grp:win_space_toggle\"] }\n\
+                    binds.\"Mod+x\" = \"workspace 5\"";
+    let comp = Compositor::with(Options { settings, ..Default::default() });
+    let mut c = comp.connect();
+    let seat = Seat::new(&mut c);
+    let keymap = c.last(seat.keyboard, "keymap").unwrap();
+    let mut text = vec![0; keymap.uint(2) as usize];
+    let file = std::fs::File::from(keymap.fd(1).try_clone_to_owned().unwrap());
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut text, 0).unwrap();
+    assert!(String::from_utf8_lossy(&text).contains("Cyrillic_che"));
+    comp.inputs(vec![InputEvent::Modifiers([LOGO, 0, 0, 1]), key(45, true), key(45, false)]);
+    assert_eq!(workspace(&comp), "5");
+}
+
+#[test]
+fn the_cursor_theme_is_applied_and_exported() {
+    let comp = Compositor::new();
+    let out = comp.socket.with_file_name("environment");
+    let settings = format!(
+        "{SETTINGS}\ncursor = {{ theme = \"Test\", size = 48 }}\n\
+         binds.a = 'exec echo $XCURSOR_THEME $XCURSOR_SIZE > {}'",
+        out.display()
+    );
+    comp.configure(&settings).unwrap();
+    comp.tap_key(30);
+    let start = Instant::now();
+    while std::fs::read_to_string(&out).unwrap_or_default() != "Test 48\n" {
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", std::fs::read_to_string(&out));
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

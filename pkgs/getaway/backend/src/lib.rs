@@ -81,6 +81,10 @@ impl OutputInfo {
     pub fn identity(&self) -> [&str; 4] {
         [&self.name, &self.make, &self.model, &self.serial]
     }
+
+    pub fn builtin(&self) -> bool {
+        ["eDP-", "LVDS-", "DSI-"].iter().any(|kind| self.name.starts_with(kind))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -123,6 +127,15 @@ pub enum Gesture {
     End(bool),
 }
 
+#[derive(Clone, Debug)]
+pub enum Touch {
+    Down { slot: u32, x: f64, y: f64, output: Option<String> },
+    Motion { slot: u32, x: f64, y: f64 },
+    Up { slot: u32 },
+    Frame,
+    Cancel,
+}
+
 #[derive(Debug)]
 pub enum Event {
     Output(OutputEvent),
@@ -130,6 +143,7 @@ pub enum Event {
     Frame { output: OutputId, flip: Option<Flip> },
     Vblank { output: OutputId, vblank: Flip },
     Session(bool),
+    GpuLost,
     Close,
 }
 
@@ -169,4 +183,7 @@ pub enum InputEvent {
     PointerLeft,
     RelativeMotion { delta: [f64; 4], usec: u64 },
     Gesture(Gesture),
+    Touchscreen(bool),
+    Touch(Touch),
+    Lid { closed: bool },
 }

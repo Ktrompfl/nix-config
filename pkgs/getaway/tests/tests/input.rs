@@ -912,7 +912,7 @@ fn swipe_pinch_and_hold_gestures_reach_the_hovered_surface() {
     let mb = b.c.mark();
     let update = |dx, dy, scale, rotation| InputEvent::Gesture(Gesture::Update { dx, dy, scale, rotation });
     comp.inputs(vec![
-        InputEvent::Gesture(Gesture::Begin(GestureKind::Swipe, 3)),
+        InputEvent::Gesture(Gesture::Begin(GestureKind::Swipe, 4)),
         update(1.0, 2.0, 1.0, 0.0),
         InputEvent::Gesture(Gesture::End(false)),
         InputEvent::Gesture(Gesture::Begin(GestureKind::Pinch, 2)),
@@ -924,7 +924,7 @@ fn swipe_pinch_and_hold_gestures_reach_the_hovered_surface() {
     sync(&mut [&mut a.c, &mut b.c]);
     let s = of(&a.c, swipe, gm);
     assert_eq!(names(&s), ["begin", "update", "end"]);
-    assert_eq!((s[0].obj(2), s[0].uint(3)), (Some(a.w.surface), 3));
+    assert_eq!((s[0].obj(2), s[0].uint(3)), (Some(a.w.surface), 4));
     assert_eq!((s[1].fixed(1), s[1].fixed(2)), (1.0, 2.0));
     assert_eq!(s[2].int(2), 0);
     let p = of(&a.c, pinch, gm);
@@ -1176,4 +1176,58 @@ fn active_keymap_switches_the_clients_keymap_and_clears_modifiers() {
     comp.input(InputEvent::ActiveKeymap(None));
     a.c.roundtrip();
     assert_eq!(keymap(&a.c, m), us, "None falls back to the configured keymap");
+}
+
+fn workspace(comp: &Compositor) -> String {
+    comp.command(&["focused", "workspace", "--id"]).unwrap()
+}
+
+fn swipe(comp: &Compositor, fingers: u32, (dx, dy): (f64, f64), steps: usize) {
+    comp.input(InputEvent::Gesture(Gesture::Begin(GestureKind::Swipe, fingers)));
+    for _ in 0..steps {
+        comp.input(InputEvent::Gesture(Gesture::Update { dx, dy, scale: 1.0, rotation: 0.0 }));
+    }
+    comp.input(InputEvent::Gesture(Gesture::End(false)));
+}
+
+#[test]
+fn bound_swipes_fire_once_and_stay_from_clients() {
+    let settings = "xwayland = false\nbinds.Swipe3Left = \"last-workspace\"";
+    let comp = Compositor::with(Options { settings, ..Default::default() });
+    let mut a = App::new(&comp, 0xff0000ff);
+    let (id, ..) = gestures(&mut a.c, a.seat.pointer);
+    at(&comp, LEFT);
+    a.c.ok();
+    comp.command(&["workspace", "2"]).unwrap();
+    comp.command(&["workspace", "1"]).unwrap();
+    swipe(&comp, 3, (-30.0, 10.0), 3);
+    assert_eq!(workspace(&comp), "workspace:1\n", "too short");
+    swipe(&comp, 3, (-30.0, 10.0), 12);
+    assert_eq!(workspace(&comp), "workspace:2\n", "once, however long");
+    swipe(&comp, 3, (0.0, 30.0), 12);
+    assert_eq!(workspace(&comp), "workspace:2\n", "nothing is bound to swiping down");
+    swipe(&comp, 3, (-30.0, 0.0), 12);
+    assert_eq!(workspace(&comp), "workspace:1\n");
+    a.c.ok();
+    assert_eq!(a.c.count(id, "begin"), 0);
+    swipe(&comp, 4, (-30.0, 0.0), 12);
+    a.c.ok();
+    assert_eq!((a.c.count(id, "begin"), a.c.count(id, "update"), a.c.count(id, "end")), (1, 12, 1));
+}
+
+#[test]
+fn bound_mouse_buttons_stay_from_clients_and_others_keep_working() {
+    let settings = "xwayland = false\nbinds.MouseSide = \"workspace 3\"\nbinds.\"Mod+MouseLeft\" = \"workspace 4\"";
+    let comp = Compositor::with(Options { settings, ..Default::default() });
+    let mut a = App::new(&comp, 0xff0000ff);
+    at(&comp, LEFT);
+    a.c.ok();
+    comp.inputs(vec![button(BTN_LEFT, true), button(0x113, true), button(BTN_LEFT, false), button(0x113, false)]);
+    assert_eq!(workspace(&comp), "workspace:3\n");
+    comp.command(&["workspace", "1"]).unwrap();
+    at(&comp, LEFT);
+    comp.inputs(vec![button(0x114, true), button(0x114, false)]);
+    a.c.ok();
+    let buttons: Vec<(u32, u32)> = a.c.find(a.seat.pointer, "button").iter().map(|e| (e.uint(2), e.uint(3))).collect();
+    assert_eq!(buttons, [(BTN_LEFT, 1), (BTN_LEFT, 0), (0x114, 1), (0x114, 0)]);
 }

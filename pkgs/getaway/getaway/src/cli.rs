@@ -116,6 +116,8 @@ pub enum Action {
     NextWorkspace,
     /// Show the previous workspace of the output
     PreviousWorkspace,
+    /// Show the workspace that was focused before this one
+    LastWorkspace,
     /// Move the focused window to a workspace
     MoveToWorkspace {
         #[arg(value_parser = value_parser!(u8).range(..10))]

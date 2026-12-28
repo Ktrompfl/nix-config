@@ -1,14 +1,14 @@
 use crate::cli::{Action, Bind};
 use clap::Parser;
 use serde::Deserialize;
-use server::{Capability, InputConfig, InputDevice, KeymapNames, OutputConfig, OutputInfo, Repeat};
+use server::{Capability, CursorConfig, InputConfig, InputDevice, KeymapNames, OutputConfig, OutputInfo, Repeat};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
 };
 use toml::{Table, Value};
-use wm::{ALT, CTRL, Keysym, LOGO, Mods, SHIFT, Theme};
+use wm::{ALT, CTRL, Dir, Keysym, LOGO, Mods, SHIFT, Theme, Trigger};
 
 pub const DEFAULT: &str = include_str!("default.toml");
 const MOD: Mods = 1 << 31;
@@ -25,6 +25,7 @@ pub struct Config {
     pub keymap: KeymapNames,
     pub repeat: Repeat,
     pub theme: Theme,
+    pub cursor: CursorConfig,
     pub outputs: BTreeMap<String, OutputConfig>,
     pub inputs: BTreeMap<String, InputConfig>,
     pub permissions: BTreeMap<String, Vec<Capability>>,
@@ -36,7 +37,7 @@ pub struct Config {
 #[serde(try_from = "String")]
 pub struct Chord {
     pub mods: Mods,
-    pub key: Option<Keysym>,
+    pub trigger: Option<Trigger>,
 }
 
 impl TryFrom<String> for Chord {
@@ -45,7 +46,7 @@ impl TryFrom<String> for Chord {
     fn try_from(text: String) -> Result<Self, String> {
         let mut chord = Chord::default();
         for part in text.split('+') {
-            if chord.key.is_some() {
+            if chord.trigger.is_some() {
                 return Err(format!("the key comes last in {text:?}"));
             }
             match part.to_ascii_lowercase().as_str() {
@@ -55,13 +56,31 @@ impl TryFrom<String> for Chord {
                 "ctrl" | "control" => chord.mods |= CTRL,
                 "shift" => chord.mods |= SHIFT,
                 _ => {
-                    let key = Keysym::from_str_insensitive(part);
-                    chord.key = Some(key.ok_or_else(|| format!("unknown key {part:?} in {text:?}"))?);
+                    let trigger = trigger(part).ok_or_else(|| format!("unknown key {part:?} in {text:?}"))?;
+                    chord.trigger = Some(trigger);
                 }
             }
         }
         Ok(chord)
     }
+}
+
+fn trigger(name: &str) -> Option<Trigger> {
+    const BUTTONS: [&str; 7] = ["left", "right", "middle", "side", "extra", "forward", "back"];
+    const FIRST_BUTTON: u32 = 0x110;
+    let lower = name.to_ascii_lowercase();
+    let button = |name| BUTTONS.iter().position(|&b| b == name).map(|i| Trigger::Button(FIRST_BUTTON + i as u32));
+    let swipe = |name: &str| {
+        let (fingers, dir) = name.split_at_checked(1)?;
+        let fingers = fingers.parse().ok().filter(|f| (3..=5).contains(f))?;
+        let dir = Dir::ALL.into_iter().find(|d| format!("{d:?}").eq_ignore_ascii_case(dir))?;
+        Some(Trigger::Swipe(fingers, dir))
+    };
+    lower
+        .strip_prefix("mouse")
+        .and_then(button)
+        .or_else(|| lower.strip_prefix("swipe").and_then(swipe))
+        .or_else(|| Keysym::from_str_insensitive(name).map(Trigger::Key))
 }
 
 impl Chord {
@@ -72,7 +91,7 @@ impl Chord {
 
     fn modifiers(self, option: &str) -> Result<Mods, String> {
         match self {
-            Chord { mods, key: None } if mods & MOD == 0 => Ok(mods),
+            Chord { mods, trigger: None } if mods & MOD == 0 => Ok(mods),
             _ => Err(format!("{option} takes only modifiers: Super, Alt, Ctrl or Shift")),
         }
     }
@@ -151,7 +170,7 @@ impl Config {
             config.window_management_key.resolve(modifier).modifiers("window-management-key")?;
         let binds = |option: &str, defaults: Binds, user: Binds| {
             let resolve = |binds: Binds| binds.into_iter().map(|(chord, bind)| (chord.resolve(modifier), bind));
-            if let Some((chord, _)) = user.iter().find(|(c, _)| c.key.is_none()) {
+            if let Some((chord, _)) = user.iter().find(|(c, _)| c.trigger.is_none()) {
                 return Err(format!("a binding in [{option}] has no key, only modifiers: {chord:?}"));
             }
             let user: Binds = resolve(user).collect();
@@ -177,6 +196,10 @@ impl Config {
             return Err("no way out of getaway: [binds] needs `switch-vt` for at least two virtual terminals, \
                         as in \"Ctrl+Alt+F1\" = \"switch-vt 1\""
                 .into());
+        }
+        server::check_keymap(&self.keymap).map_err(|e| format!("keymap: {e}"))?;
+        for (name, keymap) in self.inputs.iter().filter_map(|(name, input)| Some((name, input.keymap.as_ref()?))) {
+            server::check_keymap(keymap).map_err(|e| format!("inputs.{name}.keymap: {e}"))?;
         }
         for (name, output) in &self.outputs {
             if output.workspaces.iter().flatten().any(|&w| w >= WORKSPACES) {
@@ -211,6 +234,7 @@ impl Config {
             xwayland: self.xwayland,
             keymap: Some(self.keymap.clone()),
             repeat: self.repeat,
+            cursor: self.cursor.clone(),
             input: Rc::new(move |device| input.input(device)),
             outputs: Rc::new(move |info| outputs.output(info)),
         }

@@ -509,7 +509,7 @@ pub fn upload_region(st: &State, key: Key, pending: &Pending) -> Option<(Rc<Buff
     let surface = st.surfaces.get(&key)?;
     let (w, h) = buffer.size();
     let full = Rect::new(0, 0, w, h);
-    let region = match surface.queue.is_empty() && buffer.has_texture() {
+    let region = match surface.queue.is_empty() && buffer.has_texture(&st.renderer) {
         false => full,
         true => {
             let state = pending.state.over(surface.state.clone());

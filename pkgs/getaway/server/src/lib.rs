@@ -34,6 +34,7 @@ mod shell;
 mod shm;
 mod surface;
 mod sys;
+mod touch;
 mod upload;
 mod xdg;
 mod xwayland;
@@ -68,9 +69,10 @@ use wm::{Policy, Rect, Request, WindowId};
 pub use ::backend::KeymapNames;
 pub use ::backend::OutputInfo;
 pub use control::request;
+pub use cursor::CursorConfig;
 pub use kms::{AccelProfile, ClickMethod, DeviceKind, InputConfig, InputDevice, ScrollMethod};
 pub use output::OutputConfig;
-pub use seat::Repeat;
+pub use seat::{Repeat, check_keymap};
 
 pub type ClientId = u64;
 pub type Key = (ClientId, u32);
@@ -149,6 +151,8 @@ pub struct State {
     garbage: buffer::Garbage,
     format_table: dmabuf::FormatTable,
     seat: seat::Seat,
+    touch: touch::Touches,
+    lid_closed: bool,
     shell: shell::Shell,
     render_dirty: bool,
     presented: Vec<(Key, OutputId)>,
@@ -171,6 +175,7 @@ pub struct Config {
     pub xwayland: bool,
     pub keymap: Option<KeymapNames>,
     pub repeat: seat::Repeat,
+    pub cursor: CursorConfig,
     pub input: kms::Config,
     pub outputs: Rc<dyn Fn(&OutputInfo) -> OutputConfig>,
 }
@@ -269,6 +274,7 @@ impl State {
         let wayland = socket.listener.local_addr()?.as_pathname().map(PathBuf::from);
         let control = wayland.map(|path| control::Control::bind(&epoll, &path)).transpose();
         let control = control.inspect_err(|e| log::warn!("no control socket: {e}")).ok().flatten();
+        let cursor_theme = cursor::Theme::new(config.borrow().cursor.clone());
         let mut st = State {
             epoll,
             socket,
@@ -298,7 +304,7 @@ impl State {
             last_input: Instant::now(),
             tokens: HashMap::new(),
             cursor: cursor::Cursor::Named("default"),
-            cursor_theme: Default::default(),
+            cursor_theme,
             presented_feedback: vec![],
             xwayland: None,
             format_table: dmabuf::FormatTable::new(&renderer)?,
@@ -306,6 +312,8 @@ impl State {
             garbage: Default::default(),
             uploader: upload::Uploader::new(),
             seat: seat::Seat::default(),
+            touch: Default::default(),
+            lid_closed: false,
             shell: shell::Shell::default(),
             render_dirty: true,
             presented: vec![],
@@ -351,6 +359,9 @@ fn serve(st: &mut State) -> Result<(), Box<dyn Error>> {
             break;
         }
         st.profile.span("backend", 0, start);
+        if st.renderer.lost() {
+            render::recover(st)?;
+        }
         let start = Instant::now();
         commit::check(st);
         shell::update(st);
@@ -433,6 +444,7 @@ impl State {
             Event::Frame { output, flip } => render::frame_done(self, output, flip),
             Event::Vblank { output, vblank } => render::vblank(self, output, vblank),
             Event::Session(active) => seat::session(self, active),
+            Event::GpuLost => self.renderer.lose(),
             Event::Close => self.quit = true,
         }
     }
@@ -448,6 +460,8 @@ impl State {
         let (input, xwayland) = (self.config.borrow().input.clone(), self.config.borrow().xwayland);
         self.backend.configure_inputs(input);
         output::reconfigure(self);
+        self.cursor_theme.free(&mut self.renderer);
+        self.cursor_theme = cursor::Theme::new(self.config.borrow().cursor.clone());
         match (xwayland, self.xwayland.is_some()) {
             (true, false) => {
                 xwayland::start(self);
@@ -505,6 +519,9 @@ impl State {
         if let Some(x) = &self.xwayland {
             command.env("DISPLAY", &x.display);
         }
+        let cursor = &self.config.borrow().cursor;
+        command.envs(cursor.theme.iter().map(|theme| ("XCURSOR_THEME", theme)));
+        command.envs(cursor.size.iter().map(|size| ("XCURSOR_SIZE", size.to_string())));
         command
     }
 

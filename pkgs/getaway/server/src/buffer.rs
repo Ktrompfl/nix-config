@@ -91,8 +91,8 @@ impl Buffer {
         self.shm().is_some_and(|shm| shm.faulted())
     }
 
-    pub fn has_texture(&self) -> bool {
-        self.texture.get().is_some()
+    pub fn has_texture(&self, renderer: &Renderer) -> bool {
+        self.texture.get().is_some_and(|t| renderer.has(t))
     }
 
     pub fn pending_damage(&self) -> Rect {
@@ -156,7 +156,7 @@ impl Buffer {
     pub fn texture(&self, renderer: &mut Renderer) -> Option<TexId> {
         self.sampled.set(renderer.submitted() + 1);
         let damage = self.damage.take();
-        let texture = match (&self.data, self.texture.get()) {
+        let texture = match (&self.data, self.texture.get().filter(|&t| renderer.has(t))) {
             (Data::Dmabuf(_) | Data::Pixel(_), Some(texture)) => return Some(texture),
             (Data::Pixel(pixel), None) => renderer.upload(None, pixel),
             (Data::Dmabuf(dmabuf), None) => renderer.import(dmabuf, false),

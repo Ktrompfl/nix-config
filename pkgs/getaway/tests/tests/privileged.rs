@@ -1780,3 +1780,30 @@ fn the_window_list_only_lists_windows() {
     c.roundtrip();
     assert_eq!(c.find(list, "toplevel").len(), 1);
 }
+
+#[test]
+fn capture_sessions_survive_a_gpu_reset() {
+    let comp = Compositor::new();
+    let mut c = comp.connect();
+    let cap = Capture::new(&mut c);
+    let output = c.bind("wl_output", 4);
+    let source = cap.output_source(&mut c, output);
+    let session = cap.session(&mut c, source, 0);
+    let target = Target::new(&mut c, &cap.shm, (800, 600));
+    let g = Globals::new(&mut c);
+    for _ in 0..3 {
+        let _w = Window::new(&mut c, &g, 0xff0000ff);
+        let frame = cap.frame(&mut c, session, &target, (800, 600));
+        comp.inject(backend::Event::GpuLost);
+        let _ = outcome(&mut c, frame);
+        c.send(frame.id, "destroy", args![]);
+        let _w = Window::new(&mut c, &g, 0xffff0000);
+        let frame = cap.frame(&mut c, session, &target, (800, 600));
+        assert_eq!(outcome(&mut c, frame), Ok(()));
+        c.send(frame.id, "destroy", args![]);
+    }
+    assert_eq!(target.pixel((790, 590)), 0xff0000);
+    comp.inject(backend::Event::GpuLost);
+    let frame = cap.frame(&mut c, session, &target, (800, 600));
+    assert_eq!(outcome(&mut c, frame), Ok(()), "a retry does not wait for the content to change");
+}

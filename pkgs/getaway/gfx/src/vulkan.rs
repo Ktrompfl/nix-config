@@ -202,6 +202,7 @@ pub struct Renderer {
     render_node: u64,
     formats: Vec<(u32, u64)>,
     target_formats: Vec<(u32, u64)>,
+    lost: bool,
 }
 
 impl Renderer {
@@ -306,11 +307,35 @@ impl Renderer {
                 next_readback: 0,
                 dummy: TexId(0),
                 render_node,
+                lost: false,
             };
             let dummy = crate::Pixels { data: vec![0], width: 1, height: 1 };
             renderer.dummy = renderer.upload(None, &dummy)?;
             Ok(renderer)
         }
+    }
+
+    pub fn lost(&self) -> bool {
+        self.lost
+    }
+
+    pub fn lose(&mut self) {
+        self.lost = true;
+    }
+
+    pub fn recover(&mut self) -> Result<()> {
+        let mut new = Self::new()?;
+        if new.render_node != self.render_node {
+            return Err("the GPU is gone".into());
+        }
+        (new.next_id, new.submitted) = (self.next_id, self.submitted);
+        (new.next_stage, new.next_readback) = (self.next_stage, self.next_readback);
+        *self = new;
+        Ok(())
+    }
+
+    pub fn has(&self, id: TexId) -> bool {
+        self.textures.contains_key(&id)
     }
 
     pub fn gpu_times(&mut self) -> Vec<(u64, Duration)> {
@@ -531,8 +556,13 @@ impl Renderer {
     pub fn poll(&mut self) {
         for i in 0..self.slots.len() {
             let slot = &self.slots[i];
-            if slot.seq != 0 && unsafe { self.device.get_fence_status(slot.fence) }.unwrap_or(false) {
-                self.finish(i);
+            if slot.seq == 0 {
+                continue;
+            }
+            match unsafe { self.device.get_fence_status(slot.fence) } {
+                Ok(true) => self.finish(i),
+                Ok(false) => {}
+                Err(_) => self.lost = true,
             }
         }
     }
@@ -578,6 +608,7 @@ impl Renderer {
         let start = Instant::now();
         match unsafe { self.device.wait_for_fences(&[self.slots[i].fence], true, TIMEOUT) } {
             Err(vk::Result::TIMEOUT) => {
+                self.lost = true;
                 return Err("the GPU did not finish within a second, treating it as lost".into());
             }
             result => result?,
@@ -610,6 +641,18 @@ impl Renderer {
     }
 
     pub fn render(
+        &mut self,
+        ops: &[Op],
+        frame: Frame,
+        destination: Destination,
+        damage: Option<&[Rect]>,
+    ) -> Result<Option<OwnedFd>> {
+        let result = self.draw(ops, frame, destination, damage);
+        self.lost |= matches!(&result, Err(e) if e.downcast_ref() == Some(&vk::Result::ERROR_DEVICE_LOST));
+        result
+    }
+
+    fn draw(
         &mut self,
         ops: &[Op],
         frame: Frame,

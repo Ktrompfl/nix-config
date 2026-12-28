@@ -1,11 +1,12 @@
 # getaway: known issues
 
 Spec audit of 2026-12-01 against the protocol XML in `pkgs.getaway.protocols`,
-extended by the test suite in `tests/` (821 tests, all passing). Every fixed
+extended by the test suite in `tests/` (839 tests, all passing). Every fixed
 item below is covered by a test that asserts the spec-correct behaviour.
 
-Scope (decided 2026-12-01): desktop tiling only. Out of scope: touch,
-tablets, text-input/input-method, stacking/floating window management,
+Scope (decided 2026-12-01, touch added 2026-12-28): desktop tiling only. Out of
+scope: tablets, text-input/input-method, stacking/floating window management,
+outputs on a second GPU,
 native X11 (xwayland-satellite covers it), color management (later, if
 needed). Kept extras: profiling, output mirroring, gamma control, output
 power. Dropped: the nested backend (the test harness replaces it) and the
@@ -56,6 +57,11 @@ decorations from it.
 - Windows hidden behind the session lock get no frame callbacks until
   unlock, including windows mapped while locked: nothing is shown, so nothing
   is rendered.
+- Touch is basic: tapping focuses a window and clients get the touches, but there
+  is no drag and drop, window management or picking by touch.
+- A closed lid switches the laptop panel off only while another output shows
+  something of its own; it overrides wlr-output-management, whose clients see the
+  panel as disabled.
 - ext-workspace: groups have no capabilities, workspaces only `activate`,
   which is what a bar needs.
 
@@ -110,6 +116,20 @@ and `target/dev/env` enables debug logs for render and KMS.
    about 0.2 ms); a visible cursor (Deadlock's shop) barely raises it.
 6. Letterboxed scanout: a fullscreen game rendering unscaled below native
    resolution counts as `scanout`.
+
+## Resolved (2026-12-28)
+
+- GPU resets: `gfx::Renderer::recover` replaces a lost Vulkan device and keeps
+  counting ids, so every old texture id is unknown and buffers upload or import
+  again when next drawn (`render::recover`). getaway quits if that fails for ten
+  seconds. The harness only simulates the loss (`Event::GpuLost`); try it on
+  hardware with `cat /sys/kernel/debug/dri/*/amdgpu_gpu_recover`.
+- Several keyboard layouts (`us,ru`); bindings fall back to the first layout.
+  Unknown layouts and variants are configuration errors, unknown XKB options are
+  not noticed.
+- `[binds]` take mouse buttons and touchpad swipes (`wm::Trigger`).
+- wl_touch, the lid switch, `last-workspace` and `[cursor]`. The libinput side of
+  touch and lid is untested by the harness.
 
 ## Resolved (2026-12-27)
 

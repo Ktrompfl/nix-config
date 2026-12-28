@@ -5,14 +5,18 @@ use crate::{
     privileged::{idle_notify, layer_shell, session_lock},
     scene, selection,
     surface::Role,
-    xdg,
+    touch, xdg,
 };
 use backend::{Gesture, GestureKind, InputEvent, KeymapNames, Leds, Scroll};
 use kbvm::{
     Components, GroupIndex, Keycode, ModifierMask,
     lookup::LookupTable,
     state_machine::{self, Direction, StateMachine},
-    xkb::{diagnostic::WriteToLog, keymap::IndicatorMatcher, rmlvo},
+    xkb::{
+        diagnostic::{Diagnostic, DiagnosticHandler, DiagnosticKind, WriteToLog},
+        keymap::IndicatorMatcher,
+        rmlvo,
+    },
 };
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use std::time::{Duration, Instant};
@@ -28,7 +32,7 @@ use wire::*;
 use wire::{
     zwp_pointer_gesture_hold_v1 as hold, zwp_pointer_gesture_pinch_v1 as pinch, zwp_pointer_gesture_swipe_v1 as swipe,
 };
-use wm::{Hit, Rect};
+use wm::{Dir, Hit, Rect, Trigger};
 
 const RECENT_SERIALS: usize = 16;
 
@@ -64,6 +68,14 @@ pub struct Seat {
     serials: Vec<(ClientId, u32)>,
     pub constrained: Option<Key>,
     pub gesture: Option<(backend::GestureKind, Key)>,
+    swipe: Option<Swipe>,
+    bound: HashSet<u32>,
+}
+
+struct Swipe {
+    fingers: u32,
+    moved: (f64, f64),
+    done: bool,
 }
 
 impl Seat {
@@ -81,11 +93,14 @@ impl Seat {
 }
 
 pub fn pointer_target(st: &State) -> Option<Key> {
-    let lock = |k: &Key| matches!(st.role(*k), Some(Role::LockSurface(..)));
-    st.seat.pointer_focus.filter(|k| !session_lock::locked(st) || lock(k))
+    st.seat.pointer_focus.filter(|&k| reachable(st, k))
 }
 
-fn input_serial(st: &mut State, c: ClientId) -> u32 {
+pub fn reachable(st: &State, key: Key) -> bool {
+    !session_lock::locked(st) || matches!(st.role(key), Some(Role::LockSurface(..)))
+}
+
+pub fn input_serial(st: &mut State, c: ClientId) -> u32 {
     let serial = st.next_serial();
     if st.seat.serials.len() >= RECENT_SERIALS {
         st.seat.serials.remove(0);
@@ -122,7 +137,8 @@ impl wl_seat::Handler for State {
     }
 
     fn get_touch(&mut self, cx: Cx, _: Obj) -> Res {
-        Err(cx.error(wl_seat::error::MISSING_CAPABILITY, "the seat has no touch capability"))
+        let code = wl_seat::error::MISSING_CAPABILITY;
+        cx.error_if(!self.touch.existed(), code, "the seat never had the touch capability")
     }
 }
 
@@ -228,6 +244,13 @@ pub fn input(st: &mut State, event: InputEvent) {
             move_pointer(st, delta[0], delta[1]);
         }
         InputEvent::Gesture(g) => gesture(st, g),
+        InputEvent::Touchscreen(present) => touch::available(st, present),
+        InputEvent::Touch(event) => touch::event(st, event),
+        InputEvent::Lid { closed } => {
+            if std::mem::replace(&mut st.lid_closed, closed) != closed {
+                crate::output::reconfigure(st);
+            }
+        }
     }
 }
 
@@ -285,14 +308,7 @@ fn select_keymap(st: &mut State, names: Option<KeymapNames>) -> std::io::Result<
 
 fn compile_keymap(names: Option<&KeymapNames>) -> std::io::Result<(OwnedFd, u32)> {
     let text = match names {
-        Some(names) => {
-            let groups = [rmlvo::Group { layout: &names.layout, variant: &names.variant }];
-            let options: Vec<&str> = names.options.iter().map(String::as_str).collect();
-            let mut context = kbvm::xkb::Context::builder();
-            option_env!("GETAWAY_XKB_ROOT").inspect(|root| context.append_path(root));
-            let context = context.build();
-            context.keymap_from_names(WriteToLog, None, None, Some(&groups), Some(&options)).format().to_string()
-        }
+        Some(names) => keymap_from_names(names, WriteToLog).format().to_string(),
         None => include_str!("default.xkb").to_string(),
     };
     let text = [text.as_bytes(), &[0]].concat();
@@ -300,6 +316,33 @@ fn compile_keymap(names: Option<&KeymapNames>) -> std::io::Result<(OwnedFd, u32)
     File::from(fd.try_clone()?).write_all_at(&text, 0)?;
     fcntl_add_seals(&fd, SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW)?;
     Ok((fd, text.len() as u32))
+}
+
+fn keymap_from_names(names: &KeymapNames, diagnostics: impl DiagnosticHandler) -> kbvm::xkb::Keymap {
+    let variants = names.variant.split(',').chain(std::iter::repeat(""));
+    let groups: Vec<_> =
+        names.layout.split(',').zip(variants).map(|(layout, variant)| rmlvo::Group { layout, variant }).collect();
+    let options: Vec<&str> = names.options.iter().map(String::as_str).collect();
+    let mut context = kbvm::xkb::Context::builder();
+    option_env!("GETAWAY_XKB_ROOT").inspect(|root| context.append_path(root));
+    context.build().keymap_from_names(diagnostics, None, None, Some(&groups), Some(&options))
+}
+
+struct Missing<'a>(&'a mut bool);
+
+impl DiagnosticHandler for Missing<'_> {
+    fn handle(&mut self, diagnostic: Diagnostic) {
+        *self.0 |= diagnostic.kind() == DiagnosticKind::FileNotFound;
+    }
+}
+
+pub fn check_keymap(names: &KeymapNames) -> Result<(), String> {
+    let mut missing = names.layout.split(',').any(|layout| layout.trim().is_empty());
+    keymap_from_names(names, Missing(&mut missing));
+    match missing {
+        true => Err(format!("no such layout or variant: {:?} with variant {:?}", names.layout, names.variant)),
+        false => Ok(()),
+    }
 }
 
 fn read_keymap(fd: &OwnedFd, size: u32) -> Option<Vec<u8>> {
@@ -325,10 +368,10 @@ fn track_modifiers(st: &mut State, key: u32, pressed: bool) {
     }
 }
 
-fn keysym(st: &State, key: u32) -> Option<wm::Keysym> {
-    let lookup =
-        st.seat.lookup.as_ref()?.lookup(GroupIndex(st.seat.mods[3]), ModifierMask(0), Keycode::from_evdev(key));
-    lookup.into_iter().next().map(|p| p.keysym())
+fn keysyms(st: &State, key: u32) -> Vec<wm::Keysym> {
+    let Some(table) = &st.seat.lookup else { return vec![] };
+    let sym = |group| table.lookup(GroupIndex(group), ModifierMask(0), Keycode::from_evdev(key)).into_iter().next();
+    [st.seat.mods[3], 0].into_iter().filter_map(sym).map(|p| p.keysym()).collect()
 }
 
 pub fn session(st: &mut State, active: bool) {
@@ -338,6 +381,8 @@ pub fn session(st: &mut State, active: bool) {
     st.seat.swallowed.clear();
     st.seat.down.clear();
     st.seat.pressed.clear();
+    st.seat.bound.clear();
+    st.seat.swipe = None;
     if let Some((machine, state, components)) = st.seat.machine.as_mut() {
         (*state, *components) = (machine.create_state(), Components::default());
     }
@@ -353,6 +398,7 @@ pub fn session(st: &mut State, active: bool) {
             }
             set_keyboard_focus(st, None);
             leave_focus(st);
+            touch::cancel(st);
         }
     }
 }
@@ -378,12 +424,13 @@ fn send_modifiers(st: &mut State, [depressed, latched, locked, group]: [u32; 4])
 }
 
 fn deliver_key(st: &mut State, key: u32, pressed: bool) {
-    if pressed && dnd::active(st) && keysym(st, key) == Some(wm::key::Escape) {
+    if pressed && dnd::active(st) && keysyms(st, key).contains(&wm::key::Escape) {
         st.seat.swallowed.insert(key);
         return dnd::abort(st);
     }
-    if let Some(sym) = keysym(st, key).filter(|_| pressed)
-        && let Some(repeat) = binding(st, st.seat.mods[0], sym)
+    let bound = |sym: &wm::Keysym| st.policy.bound(st.seat.mods[0], Trigger::Key(*sym), restrict(st));
+    if let Some(sym) = keysyms(st, key).into_iter().filter(|_| pressed).find(bound)
+        && let Some(repeat) = binding(st, Trigger::Key(sym))
     {
         st.seat.swallowed.insert(key);
         let repeats = repeat && st.seat.repeat_config.interval().is_some();
@@ -401,14 +448,17 @@ fn toggle(keys: &mut HashSet<u32>, key: u32, pressed: bool) -> bool {
     if pressed { keys.insert(key) } else { keys.remove(&key) }
 }
 
-fn binding(st: &mut State, mods: u32, sym: wm::Keysym) -> Option<bool> {
-    let mut requests = vec![];
-    let restrict = match (session_lock::locked(st), st.states::<ShortcutsInhibitor>().any(|i| i.2.active)) {
+fn restrict(st: &State) -> wm::Restrict {
+    match (session_lock::locked(st), st.states::<ShortcutsInhibitor>().any(|i| i.2.active)) {
         (true, _) => wm::Restrict::Locked,
         (false, true) => wm::Restrict::Inhibited,
         (false, false) => wm::Restrict::None,
-    };
-    let repeat = st.policy.key(mods, sym, restrict, &mut requests)?;
+    }
+}
+
+fn binding(st: &mut State, trigger: Trigger) -> Option<bool> {
+    let mut requests = vec![];
+    let repeat = st.policy.trigger(st.seat.mods[0], trigger, restrict(st), &mut requests)?;
     st.shell.dirty = true;
     st.run(requests);
     Some(repeat)
@@ -432,7 +482,7 @@ pub fn check_repeat(st: &mut State) {
     let Some((key, sym, due)) = st.seat.repeat.filter(|r| r.2 <= Instant::now()) else { return };
     let Some(interval) = st.seat.repeat_config.interval() else { return st.seat.repeat = None };
     st.seat.repeat = Some((key, sym, due + interval));
-    binding(st, st.seat.mods[0], sym);
+    binding(st, Trigger::Key(sym));
 }
 
 pub fn update_focus(st: &mut State) {
@@ -666,15 +716,28 @@ pub fn leave_focus(st: &mut State) {
 pub fn button(st: &mut State, button: u32, pressed: bool) {
     idle_notify::activity(st);
     st.seat.buttons = if pressed { st.seat.buttons + 1 } else { st.seat.buttons.saturating_sub(1) };
+    let mut bound = !pressed && st.seat.bound.remove(&button);
     if dnd::active(st) {
         if st.seat.buttons == 0 {
             dnd::release(st);
         }
         return;
     }
+    if pressed && binding(st, Trigger::Button(button)).is_some() {
+        bound = st.seat.bound.insert(button);
+    }
+    if !bound {
+        unbound_button(st, button, pressed);
+    }
+    if st.seat.buttons == 0 && st.seat.grab.take().is_some() {
+        rehover(st);
+    }
+}
+
+fn unbound_button(st: &mut State, button: u32, pressed: bool) {
     if !session_lock::locked(st) {
         if pressed {
-            click(st);
+            click(st, st.seat.pointer_focus);
         }
         let mut requests = vec![];
         let at = st.seat.pointer.unwrap_or_default();
@@ -686,9 +749,6 @@ pub fn button(st: &mut State, button: u32, pressed: bool) {
         }
     }
     deliver_button(st, button, pressed);
-    if st.seat.buttons == 0 && st.seat.grab.take().is_some() {
-        rehover(st);
-    }
 }
 
 fn deliver_button(st: &mut State, button: u32, pressed: bool) {
@@ -741,8 +801,7 @@ pub fn scroll(st: &mut State, scroll: Scroll) {
     });
 }
 
-fn click(st: &mut State) {
-    let target = st.seat.pointer_focus;
+pub fn click(st: &mut State, target: Option<Key>) {
     let role = target.and_then(|k| st.role(k));
     let (popup, layer) = (matches!(role, Some(Role::Popup(_))), matches!(role, Some(Role::Layer(_))));
     let window = target.and_then(|k| xdg::window_of(st, k));
@@ -759,6 +818,7 @@ pub fn surface_gone(st: &mut State, key: Key) {
         st.cursor = Cursor::Named("default");
     }
     st.seat.layer_focus.take_if(|k| *k == key);
+    st.touch.surface_gone(key);
     if st.seat.keyboard_focus == Some(key) {
         set_keyboard_focus(st, None);
     }
@@ -771,8 +831,43 @@ pub fn surface_gone(st: &mut State, key: Key) {
     }
 }
 
+const SWIPE_DISTANCE: f64 = 100.0;
+
+fn bound_swipe(st: &mut State, gesture: Gesture) -> bool {
+    if let Gesture::Begin(kind, fingers) = gesture {
+        let bound = |dir| st.policy.bound(st.seat.mods[0], Trigger::Swipe(fingers, dir), restrict(st));
+        let bound = kind == GestureKind::Swipe && Dir::ALL.into_iter().any(bound);
+        st.seat.swipe = bound.then_some(Swipe { fingers, moved: (0.0, 0.0), done: false });
+        return bound;
+    }
+    let Some(swipe) = &mut st.seat.swipe else { return false };
+    match gesture {
+        Gesture::Update { dx, dy, .. } if !swipe.done => {
+            swipe.moved = (swipe.moved.0 + dx, swipe.moved.1 + dy);
+            let (x, y) = swipe.moved;
+            let dir = match x.abs() > y.abs() {
+                true if x < 0.0 => Dir::Left,
+                true => Dir::Right,
+                false if y < 0.0 => Dir::Up,
+                false => Dir::Down,
+            };
+            swipe.done = x.abs().max(y.abs()) >= SWIPE_DISTANCE;
+            if swipe.done {
+                let trigger = Trigger::Swipe(swipe.fingers, dir);
+                binding(st, trigger);
+            }
+        }
+        Gesture::End(_) => st.seat.swipe = None,
+        _ => {}
+    }
+    true
+}
+
 fn gesture(st: &mut State, gesture: Gesture) {
     idle_notify::activity(st);
+    if bound_swipe(st, gesture) {
+        return;
+    }
     if let Gesture::Begin(kind, _) = gesture {
         st.seat.gesture = pointer_target(st).map(|surface| (kind, surface));
     }

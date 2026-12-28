@@ -450,6 +450,16 @@ pub fn readbacks(st: &mut State) {
     }
 }
 
+pub fn gpu_lost(st: &mut State) {
+    st.each(|_, _, s: &mut Session| {
+        (s.readback, s.damage) = (None, vec![wm::Rect::new(0, 0, s.size.0, s.size.1)]);
+    });
+    let reading = st.states::<Frame>().filter(|(_, _, f)| f.reading.is_some()).map(|(c, obj, _)| (c, obj.id));
+    for frame in reading.collect::<Vec<_>>() {
+        finish(st, frame, Err(ext_image_copy_capture_frame_v1::failure_reason::UNKNOWN));
+    }
+}
+
 fn due(st: &State, key: Key) -> bool {
     st.get::<Session>(key).is_some_and(|s| !s.damage.is_empty()) && pending(st, key).is_some()
 }

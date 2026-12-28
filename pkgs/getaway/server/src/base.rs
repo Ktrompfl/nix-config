@@ -105,10 +105,13 @@ impl wl_registry::Handler for State {
                 wl_shm::format(out, bound, wl_shm::format::ARGB8888);
                 wl_shm::format(out, bound, wl_shm::format::XRGB8888);
             }),
-            Interface::WlSeat => self.send(c, |out| {
-                wl_seat::name(out, bound, "seat0");
-                wl_seat::capabilities(out, bound, wl_seat::capability::POINTER | wl_seat::capability::KEYBOARD);
-            }),
+            Interface::WlSeat => {
+                let capabilities = self.touch.capabilities();
+                self.send(c, |out| {
+                    wl_seat::name(out, bound, "seat0");
+                    wl_seat::capabilities(out, bound, capabilities);
+                })
+            }
             Interface::ZwpLinuxDmabufV1 => crate::dmabuf::bound(self, c, bound),
             Interface::WpPresentation => {
                 self.send(c, |out| wp_presentation::clock_id(out, bound, libc::CLOCK_MONOTONIC as u32))

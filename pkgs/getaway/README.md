@@ -4,7 +4,7 @@ A small tiling Wayland compositor for the desktop. Windows are a flat list of
 tiles: a new window splits the focused one, and edges can be selected and moved
 like windows, so any layout is a few key presses away.
 
-Not in scope: floating windows, touch and tablets, input methods, native X11
+Not in scope: floating windows, graphics tablets, input methods, native X11
 (xwayland-satellite runs instead) and more than one GPU. The session relies on
 systemd.
 

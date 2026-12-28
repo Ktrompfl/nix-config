@@ -1529,3 +1529,63 @@ fn dragging_an_edge_with_the_modifier_held_resizes_both_windows() {
     assert_eq!((a.cfg(left).size, a.cfg(right).size), ((500, 600), (300, 600)));
     assert_eq!(a.c.find(a.seat.pointer, "button").len(), 0);
 }
+
+#[test]
+fn closing_the_lid_moves_everything_to_the_other_output() {
+    let mut comp = Compositor::with(Options { outputs: vec![], ..Default::default() });
+    comp.add_output_info(named(1, (800, 600), "eDP-1", "panel"));
+    let state = |comp: &Compositor| comp.command(&["outputs"]).unwrap();
+    comp.input(InputEvent::Lid { closed: true });
+    assert!(!state(&comp).contains("disabled"), "the only output stays on");
+    comp.add_output_info(named(2, (640, 480), "DP-1", "monitor"));
+    let lines = state(&comp);
+    assert!(lines.lines().next().unwrap().ends_with("disabled"), "{lines}");
+    let mut a = App::new(&comp);
+    let w = a.open(RED);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(a.cfg(w).size, (640, 480));
+    comp.input(InputEvent::Lid { closed: false });
+    assert!(!state(&comp).contains("disabled"));
+    comp.input(InputEvent::Lid { closed: true });
+    comp.remove_output(2);
+    assert!(!state(&comp).contains("disabled"), "unplugging the monitor brings the panel back");
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(a.cfg(w).size, (800, 600));
+}
+
+#[test]
+fn closing_the_lid_keeps_a_panel_that_is_mirrored() {
+    let mut comp = Compositor::with(Options { outputs: vec![], settings: DESK, ..Default::default() });
+    comp.add_output_info(named(1, (800, 600), "eDP-1", "panel"));
+    comp.add_output_info(named(2, (800, 600), "HDMI-A-1", "projector"));
+    comp.input(InputEvent::Lid { closed: true });
+    let state = comp.command(&["outputs"]).unwrap();
+    assert!(!state.contains("disabled") && state.contains("mirrors eDP-1"), "{state}");
+}
+
+#[test]
+fn a_gpu_reset_restores_every_window_without_their_help() {
+    let mut comp = Compositor::with(Options { outputs: vec![], settings: DESK, ..Default::default() });
+    comp.add_output_info(named(1, (800, 600), "eDP-1", "panel"));
+    comp.add_output_info(named(2, (800, 600), "HDMI-A-1", "projector"));
+    let mut a = App::new(&comp);
+    let first = a.open(RED);
+    a.open(BLUE);
+    settle(&comp, &mut [&mut a]);
+    logo(&comp, 44);
+    settle(&comp, &mut [&mut a]);
+    let colors = |comp: &Compositor, o| (rgb(comp, o, (10, 10)), rgb(comp, o, (790, 10)));
+    let before = colors(&comp, 1);
+    assert_eq!(before, (c24(RED), c24(BLUE)));
+    for _ in 0..3 {
+        let after = comp.presented();
+        comp.inject(backend::Event::GpuLost);
+        comp.wait_presented(after);
+        settle(&comp, &mut [&mut a]);
+        assert_eq!((colors(&comp, 1), colors(&comp, 2)), (before, before));
+    }
+    recolor(&mut a, first, BLUE);
+    settle(&comp, &mut [&mut a]);
+    assert_eq!(rgb(&comp, 1, (10, 10)), c24(BLUE));
+    comp.alive_and_serving();
+}

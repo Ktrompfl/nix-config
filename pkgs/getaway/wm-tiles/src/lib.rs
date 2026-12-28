@@ -604,6 +604,7 @@ pub struct TileWm {
     mods: Mods,
     hovered: bool,
     active: usize,
+    last: Option<usize>,
     warps: u64,
     modifier: Mods,
     held: bool,
@@ -629,6 +630,7 @@ impl TileWm {
             mods: 0,
             hovered: false,
             active: 1,
+            last: None,
             warps: 0,
             back: None,
             modifier,
@@ -748,7 +750,7 @@ impl TileWm {
     fn set_active(&mut self, workspace: usize) {
         if workspace != self.active {
             self.spaces[self.active].sel = None;
-            self.active = workspace;
+            self.last = Some(std::mem::replace(&mut self.active, workspace));
         }
     }
 
@@ -941,6 +943,10 @@ impl TileWm {
         let Some(i) = cycle.iter().position(|&w| w == self.active) else { return };
         let step = if forward { 1 } else { cycle.len() - 1 };
         self.show(cycle[(i + step) % cycle.len()]);
+    }
+
+    pub fn show_last(&mut self) {
+        self.last.into_iter().for_each(|workspace| self.show(workspace));
     }
 
     pub fn focused_rect(&self) -> Option<Rect> {

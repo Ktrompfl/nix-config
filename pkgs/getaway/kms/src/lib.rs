@@ -2,7 +2,7 @@
 
 use backend::{
     Event, Flip, Gesture, GestureKind, InputEvent, KeymapNames, Leds, Mode, OutputEvent, OutputId, OutputInfo, Scroll,
-    ScrollAxis,
+    ScrollAxis, Touch,
 };
 use drm::Device as _;
 use drm::control::{
@@ -13,13 +13,15 @@ use gbm::{BufferObject, BufferObjectFlags, Modifier};
 use input::{
     DeviceCapability, Libinput, LibinputInterface, SendEventsMode,
     event::{
-        DeviceEvent, EventTrait, GestureEvent, KeyboardEvent, PointerEvent,
+        DeviceEvent, EventTrait, GestureEvent, KeyboardEvent, PointerEvent, SwitchEvent, TouchEvent,
         gesture::{
             GestureEndEvent, GestureEventCoordinates, GestureEventTrait, GestureHoldEvent, GesturePinchEvent,
             GesturePinchEventTrait, GestureSwipeEvent,
         },
         keyboard::{KeyState, KeyboardEventTrait},
         pointer::{Axis, ButtonState, PointerEventTrait, PointerScrollEvent},
+        switch::{Switch, SwitchState},
+        touch::{TouchEventPosition, TouchEventSlot},
     },
 };
 use libseat::{Seat, SeatEvent};
@@ -51,6 +53,7 @@ pub enum DeviceKind {
     Keyboard,
     Pointer,
     Touchpad,
+    Touchscreen,
     Other,
 }
 
@@ -60,6 +63,7 @@ impl DeviceKind {
             DeviceKind::Keyboard => "keyboard",
             DeviceKind::Pointer => "pointer",
             DeviceKind::Touchpad => "touchpad",
+            DeviceKind::Touchscreen => "touchscreen",
             DeviceKind::Other => "other",
         }
     }
@@ -114,6 +118,7 @@ backend::settings! {
         pub click_method: ClickMethod,
         pub scroll_factor: f64,
         pub keymap: KeymapNames,
+        pub output: String,
     }
 }
 
@@ -1005,17 +1010,23 @@ impl Kms {
         let Some(input) = self.input.as_mut() else { return Ok(()) };
         input.dispatch()?;
         let mut push = |event| events.push(Event::Input(event));
+        let mut lid = None;
         for event in input.by_ref() {
             match event {
                 input::Event::Device(DeviceEvent::Added(added)) => {
                     let mut device = added.device();
+                    if device.switch_has_switch(Switch::Lid) == Ok(true) {
+                        lid = Some(false);
+                    }
                     let keymap = configure_device(&mut device, &self.config);
                     device.led_update(led(self.leds));
                     self.devices.push((device, keymap));
+                    push(touchscreen(&self.devices));
                 }
                 input::Event::Device(DeviceEvent::Removed(removed)) => {
                     let device = removed.device();
                     self.devices.retain(|(d, _)| *d != device);
+                    push(touchscreen(&self.devices));
                 }
                 input::Event::Keyboard(KeyboardEvent::Key(key)) => {
                     let pressed = key.key_state() == KeyState::Pressed;
@@ -1051,10 +1062,15 @@ impl Kms {
                 input::Event::Pointer(PointerEvent::ScrollContinuous(s)) => {
                     push(scroll(&s, &self.config, Scroll::CONTINUOUS, |_| 0.0))
                 }
+                input::Event::Touch(t) => touch(t, &self.config).into_iter().for_each(|t| push(InputEvent::Touch(t))),
+                input::Event::Switch(SwitchEvent::Toggle(t)) if t.switch() == Some(Switch::Lid) => {
+                    lid = Some(t.switch_state() == SwitchState::On)
+                }
                 input::Event::Gesture(g) => gesture(g).into_iter().for_each(|g| push(InputEvent::Gesture(g))),
                 _ => {}
             }
         }
+        lid.into_iter().for_each(|closed| push(InputEvent::Lid { closed }));
         Ok(())
     }
 
@@ -1107,10 +1123,30 @@ fn gesture(event: GestureEvent) -> Option<Gesture> {
     })
 }
 
+fn touchscreen(devices: &[(input::Device, Option<KeymapNames>)]) -> InputEvent {
+    InputEvent::Touchscreen(devices.iter().any(|(d, _)| describe(d).kind == DeviceKind::Touchscreen))
+}
+
+fn touch(event: TouchEvent, config: &Config) -> Option<Touch> {
+    Some(match event {
+        TouchEvent::Down(e) => {
+            let device = e.device();
+            let output = config(&describe(&device)).output.or_else(|| device.output_name().map(String::from));
+            Touch::Down { slot: e.seat_slot(), x: e.x_transformed(1), y: e.y_transformed(1), output }
+        }
+        TouchEvent::Motion(e) => Touch::Motion { slot: e.seat_slot(), x: e.x_transformed(1), y: e.y_transformed(1) },
+        TouchEvent::Up(e) => Touch::Up { slot: e.seat_slot() },
+        TouchEvent::Frame(_) => Touch::Frame,
+        TouchEvent::Cancel(_) => Touch::Cancel,
+        _ => return None,
+    })
+}
+
 fn describe(device: &input::Device) -> InputDevice<'_> {
     let has = |cap| device.has_capability(cap);
     let kind = match () {
         _ if has(DeviceCapability::Pointer) && device.config_tap_finger_count() > 0 => DeviceKind::Touchpad,
+        _ if has(DeviceCapability::Touch) => DeviceKind::Touchscreen,
         _ if has(DeviceCapability::Pointer) => DeviceKind::Pointer,
         _ if has(DeviceCapability::Keyboard) => DeviceKind::Keyboard,
         _ => DeviceKind::Other,

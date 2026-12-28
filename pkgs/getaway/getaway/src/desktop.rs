@@ -5,7 +5,7 @@ use crate::{
 use clap::Parser;
 use server::SharedConfig;
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
-use wm::{ALT, CTRL, Dir, Keysym, LOGO, Mods, Policy, Restrict, SHIFT, WindowManager};
+use wm::{ALT, CTRL, Dir, LOGO, Mods, Policy, Restrict, SHIFT, Trigger, WindowManager};
 use wm_tiles::TileWm;
 
 pub struct Desktop {
@@ -26,15 +26,9 @@ impl Desktop {
     pub fn server(&self) -> SharedConfig {
         self.server.clone()
     }
-}
 
-impl Policy for Desktop {
-    fn wm(&mut self) -> &mut dyn WindowManager {
-        &mut self.wm
-    }
-
-    fn key(&mut self, mods: Mods, keysym: Keysym, restrict: Restrict, requests: &mut Vec<wm::Request>) -> Option<bool> {
-        let chord = Chord { mods: mods & (SHIFT | CTRL | ALT | LOGO), key: Some(keysym) };
+    fn find(&self, mods: Mods, trigger: Trigger, restrict: Restrict) -> Option<&Bind> {
+        let chord = Chord { mods: mods & (SHIFT | CTRL | ALT | LOGO), trigger: Some(trigger) };
         let picking = self.wm.picking();
         let allowed = |b: &&Bind| match restrict {
             Restrict::None => true,
@@ -42,7 +36,27 @@ impl Policy for Desktop {
             Restrict::Locked => b.locked,
         };
         let pick = self.pick_binds.get(&chord).filter(|_| picking).filter(allowed);
-        let bind = pick.or_else(|| self.binds.get(&chord).filter(|b| b.locked || !picking).filter(allowed))?;
+        pick.or_else(|| self.binds.get(&chord).filter(|b| b.locked || !picking).filter(allowed))
+    }
+}
+
+impl Policy for Desktop {
+    fn wm(&mut self) -> &mut dyn WindowManager {
+        &mut self.wm
+    }
+
+    fn bound(&self, mods: Mods, trigger: Trigger, restrict: Restrict) -> bool {
+        self.find(mods, trigger, restrict).is_some()
+    }
+
+    fn trigger(
+        &mut self,
+        mods: Mods,
+        trigger: Trigger,
+        restrict: Restrict,
+        requests: &mut Vec<wm::Request>,
+    ) -> Option<bool> {
+        let bind = self.find(mods, trigger, restrict)?.clone();
         perform(&bind.action, &mut self.wm, requests);
         Some(bind.repeat)
     }
@@ -102,6 +116,7 @@ fn perform(action: &Action, wm: &mut TileWm, requests: &mut Vec<wm::Request>) {
         Action::Workspace { number } => wm.show((*number).into()),
         Action::NextWorkspace => wm.cycle_workspaces(true),
         Action::PreviousWorkspace => wm.cycle_workspaces(false),
+        Action::LastWorkspace => wm.show_last(),
         Action::MoveToWorkspace { number } => wm.move_to((*number).into()),
         Action::WarpPointer => wm.warp_pointer(),
         Action::Mirror { output, source } => {

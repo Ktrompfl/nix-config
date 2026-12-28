@@ -12,7 +12,9 @@ window-management-key = "Mod"
 # Start xwayland-satellite for X11 programs.
 xwayland = true
 
-# XKB names, see xkeyboard-config(7).
+# XKB names, see xkeyboard-config(7). Several layouts are separated by commas, like
+# their variants, and switched by an option such as "grp:win_space_toggle". Key
+# bindings also work by the first layout while another one is active.
 [keymap]
 layout = "us"
 variant = ""
@@ -28,6 +30,13 @@ background = "#1d2021"
 border-focused = "#83a598"
 selection = "#fabd2f"
 border-width = 1
+
+# Unset, these come from XCURSOR_THEME and XCURSOR_SIZE.
+#
+# [cursor]
+# theme = "Adwaita"
+# size = 24
+[cursor]
 
 # Per monitor, by connector ("eDP-1"), "make model serial", model or "*"; the
 # first of these that sets an option wins. `getaway outputs` lists them. Changes
@@ -45,7 +54,7 @@ border-width = 1
 # mirror = "HDMI-A-1"
 [outputs]
 
-# Per device, by name, kind (keyboard, pointer, touchpad, other) or "*"; the
+# Per device, by name, kind (keyboard, pointer, touchpad, touchscreen, other) or "*"; the
 # first of these that sets an option wins. `getaway inputs` lists them. Unset
 # options are left to libinput.
 #
@@ -65,6 +74,7 @@ border-width = 1
 # scroll-factor = 1.0
 # click-method = "clickfinger"  # button-areas
 # keymap = { layout = "de", variant = "", options = [] }
+# output = "DP-1"               # of a touchscreen, by default the laptop panel
 [inputs]
 
 # Privileged protocols by the name of the executable; sandboxed programs never
@@ -104,6 +114,10 @@ xdg-desktop-portal-blit = ["screencopy", "foreign-toplevel", "workspaces"]
 #   --inhibitable  not while a program grabs the shortcuts
 # Everything after `exec` goes to the shell as it is. "none" removes a default.
 # Keys are xkb keysym names without Shift applied: "Mod+Shift+1", not "Mod+!".
+# Instead of a key, a binding may end in a mouse button (MouseLeft, MouseRight,
+# MouseMiddle, MouseSide, MouseExtra, MouseForward, MouseBack) or a touchpad swipe
+# with 3 to 5 fingers (Swipe3Left, Swipe4Up, ...). Programs do not get swipes with
+# a number of fingers that is bound in any direction.
 #
 # getaway refuses a configuration that leaves fewer than two virtual terminals to
 # switch to. `switch-vt` always works while locked.
@@ -159,6 +173,9 @@ xdg-desktop-portal-blit = ["screencopy", "foreign-toplevel", "workspaces"]
 
 "Mod+Tab" = "--repeat next-workspace"
 "Mod+Shift+Tab" = "--repeat previous-workspace"
+"Mod+grave" = "last-workspace"
+"Swipe3Left" = "next-workspace"
+"Swipe3Right" = "previous-workspace"
 
 "Mod+q" = "close"
 "Mod+Shift+q" = "kill"

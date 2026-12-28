@@ -135,3 +135,28 @@ fn readbacks_queued_beyond_the_submission_ring_all_arrive_intact() {
         renderer.free_readback(id);
     }
 }
+
+#[test]
+fn a_recovered_renderer_forgets_old_ids_and_never_reuses_them() {
+    let Ok(mut renderer) = Renderer::new() else { return };
+    let red = Pixels { data: vec![0xffff0000; 16], width: 4, height: 4 };
+    let old = renderer.upload(None, &red).unwrap();
+    let (frame, full) = (Frame { size: (4, 4), transform: 0 }, Rect::new(0, 0, 4, 4));
+    let mut out = vec![0; 16];
+    renderer.render(&[Op::Fill(full, 0xff00ff00)], frame, Destination::Memory(&mut out), None).unwrap();
+    let submitted = renderer.submitted();
+    let readback = renderer.readback((4, 4)).unwrap();
+    let stage = renderer.stage(64).unwrap().id;
+    renderer.lose();
+    assert!(renderer.lost());
+    renderer.recover().unwrap();
+    assert!(!renderer.lost() && !renderer.has(old) && renderer.read(readback).is_none());
+    assert_eq!(renderer.submitted(), submitted);
+    assert!(renderer.upload_staged(None, (4, 4), true, stage, full).is_err());
+    let new = renderer.upload(None, &red).unwrap();
+    assert_ne!(new, old);
+    renderer.free(old);
+    assert!(renderer.has(new));
+    renderer.render(&[Op::Fill(full, 0xff0000ff)], frame, Destination::Memory(&mut out), None).unwrap();
+    assert_eq!(out, [0xff0000ff; 16]);
+}

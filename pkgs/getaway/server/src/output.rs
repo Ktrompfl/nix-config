@@ -203,11 +203,15 @@ pub fn list(st: &State) -> String {
 pub fn reconfigure(st: &mut State) -> bool {
     let mut configured = true;
     let infos: Vec<OutputInfo> = st.outputs.iter().map(|o| o.info.clone()).collect();
-    let configs: Vec<OutputConfig> = infos.iter().map(|info| wanted(st, info)).collect();
+    let mut configs: Vec<OutputConfig> = infos.iter().map(|info| wanted(st, info)).collect();
+    let independent = |c: &OutputConfig| c.is_enabled() && c.mirror.as_deref().is_none_or(|m| m == NO_MIRROR);
+    if st.lid_closed && infos.iter().zip(&configs).any(|(info, c)| !info.builtin() && independent(c)) {
+        let panels = infos.iter().zip(&mut configs).filter(|(info, _)| info.builtin());
+        panels.for_each(|(_, c)| c.enabled = Some(false));
+    }
     let source = |name: &String| {
         let index = st.outputs.iter().position(|o| &o.info.name == name)?;
-        let source = &configs[index];
-        (source.is_enabled() && source.mirror.as_deref().is_none_or(|m| m == NO_MIRROR)).then_some(st.outputs[index].id)
+        independent(&configs[index]).then_some(st.outputs[index].id)
     };
     let mirrors: Vec<Option<OutputId>> = configs.iter().map(|c| c.mirror.as_ref().and_then(source)).collect();
     let mut placed_right = 0;

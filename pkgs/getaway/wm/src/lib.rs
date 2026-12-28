@@ -45,12 +45,16 @@ fn color<'de, D: Deserializer<'de>>(d: D) -> Result<Color, D::Error> {
         .ok_or_else(|| serde::de::Error::custom(format!("invalid color {text:?}, expected \"#rrggbb\"")))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Dir {
     Left,
     Right,
     Up,
     Down,
+}
+
+impl Dir {
+    pub const ALL: [Dir; 4] = [Dir::Left, Dir::Right, Dir::Up, Dir::Down];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,6 +164,13 @@ pub const LOGO: Mods = 64;
 
 pub use kbvm::{Keysym, syms as key};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Trigger {
+    Key(Keysym),
+    Button(u32),
+    Swipe(u32, Dir),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Restrict {
     None,
@@ -169,7 +180,14 @@ pub enum Restrict {
 
 pub trait Policy {
     fn wm(&mut self) -> &mut dyn WindowManager;
-    fn key(&mut self, mods: Mods, keysym: Keysym, restrict: Restrict, requests: &mut Vec<Request>) -> Option<bool>;
+    fn bound(&self, mods: Mods, trigger: Trigger, restrict: Restrict) -> bool;
+    fn trigger(
+        &mut self,
+        mods: Mods,
+        trigger: Trigger,
+        restrict: Restrict,
+        requests: &mut Vec<Request>,
+    ) -> Option<bool>;
     fn reload(&mut self) -> Result<(), String>;
     fn command(&mut self, args: &[String], requests: &mut Vec<Request>) -> Result<String, String>;
 }

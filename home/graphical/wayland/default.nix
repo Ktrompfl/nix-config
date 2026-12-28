@@ -15,6 +15,7 @@
     ./status.nix
     ./terminal.nix
     ./wallpaper.nix
+    ./xwayland.nix
   ];
 
   environment.sessionVariables = {

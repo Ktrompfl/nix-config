@@ -59,6 +59,11 @@ let
       };
     };
 
+    environment = {
+      DISPLAY = ":0"; # served by xwayland.nix
+      _JAVA_AWT_WM_NONREPARENTING = "1"; # Java windows stay blank without it
+    };
+
     permissions.ninjabrain-box = [
       "layer-shell"
       "data-control"

@@ -171,3 +171,12 @@ fn a_recovered_renderer_forgets_old_ids_and_never_reuses_them() {
     renderer.render([Op::fill(full, 0xff0000ff)].iter().copied(), frame, Destination::Memory(&mut out), None).unwrap();
     assert_eq!(out, [0xff0000ff; 16]);
 }
+
+#[test]
+fn a_stage_can_be_written_after_its_renderer_is_gone() {
+    let mut renderer = Renderer::new().unwrap();
+    let mut stage = renderer.stage(8 << 20).unwrap();
+    drop(renderer);
+    stage.bytes().fill(1);
+    assert!(stage.bytes().iter().all(|&b| b == 1));
+}

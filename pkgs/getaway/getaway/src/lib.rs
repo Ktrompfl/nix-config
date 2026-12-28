@@ -120,20 +120,20 @@ pub fn run(config: Config, path: Option<PathBuf>, autostart: &[String]) -> Resul
     let mut st = State::new(config, path, backend, renderer, Socket::bind()?, Some(sys::termination()?))?;
     sys::realtime();
     let session = st.backend.session();
+    let variables = if session { st.export_session_environment() } else { Vec::new() };
     if session {
-        st.export_session_environment();
         st.uphold_graphical_session();
-        let previous = std::panic::take_hook();
+        let (variables, previous) = (variables.clone(), std::panic::take_hook());
         std::panic::set_hook(Box::new(move |info| {
             previous(info);
-            session::end();
+            session::end(&variables);
         }));
     }
     sys::notify("READY=1");
     st.spawn(autostart);
     let result = serve(&mut st);
     if session {
-        session::end();
+        session::end(&variables);
     }
     result
 }

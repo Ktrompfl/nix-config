@@ -16,8 +16,6 @@
     };
   };
 
-  systemd.packages = [ pkgs.getaway ];
-
   programs.dconf.enable = true;
 
   services.displayManager.sessionPackages = [ pkgs.getaway ];

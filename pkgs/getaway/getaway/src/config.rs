@@ -25,7 +25,7 @@ pub type Binds = BTreeMap<Chord, Bind>;
 pub struct Config {
     pub r#mod: Chord,
     pub window_management_key: Chord,
-    pub xwayland: Option<String>,
+    pub environment: BTreeMap<String, String>,
     pub keymap: KeymapNames,
     pub repeat: Repeat,
     pub theme: Theme,
@@ -197,7 +197,6 @@ impl Config {
         };
         config.binds = binds("binds", defaults.binds, user.binds)?;
         config.pick_binds = binds("pick-binds", defaults.pick_binds, user.pick_binds)?;
-        config.xwayland.take_if(|display| display.is_empty());
         config.check()?;
         Ok(config)
     }

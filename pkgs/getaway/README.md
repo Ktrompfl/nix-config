@@ -38,6 +38,9 @@ A binding is a `getaway` command. `getaway check` finds mistakes and
 `getaway reload` applies the file; a file with mistakes changes nothing. At
 startup, getaway logs them and uses the defaults instead.
 
+X11 is not part of getaway: run xwayland-satellite as a service of its own and
+set `DISPLAY` under `[environment]`.
+
 A program that needs a privileged protocol, such as a bar or a screen locker, has
 to be listed under `[permissions]`.
 

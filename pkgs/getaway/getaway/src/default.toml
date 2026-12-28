@@ -9,10 +9,6 @@ mod = "Super"
 # Holding this shows the focused window and lets the mouse move and resize.
 window-management-key = "Mod"
 
-# The X display that programs are told about. getaway-xwayland.socket starts
-# xwayland-satellite on :0 once something connects to it; "" turns X11 off.
-xwayland = ":0"
-
 # XKB names, see xkeyboard-config(7). Several layouts are separated by commas, like
 # their variants, and switched by an option such as "grp:win_space_toggle". Key
 # bindings also work by the first layout while another one is active.
@@ -31,6 +27,13 @@ background = "#1d2021"
 border-focused = "#83a598"
 selection = "#fabd2f"
 border-width = 1
+
+# Variables for the programs getaway starts and, from its start on, for the
+# session's systemd services.
+#
+# [environment]
+# DISPLAY = ":0"
+[environment]
 
 # Unset, these come from XCURSOR_THEME and XCURSOR_SIZE.
 #

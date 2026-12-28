@@ -12,9 +12,8 @@ use std::{
     ops::Deref,
     os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
     path::Path,
-    ptr,
-    rc::Rc,
-    slice,
+    ptr, slice,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -165,7 +164,7 @@ destroy! {
     PipelineLayout destroy_pipeline_layout, Pipeline destroy_pipeline, ShaderModule destroy_shader_module,
 }
 
-struct Owned<T: Destroy>(T, Rc<Gpu>);
+struct Owned<T: Destroy>(T, Arc<Gpu>);
 
 impl<T: Destroy> Drop for Owned<T> {
     fn drop(&mut self) {
@@ -197,6 +196,9 @@ struct Mapped {
     size: u64,
 }
 
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+
 struct Readback {
     texture: Texture,
     pixels: Mapped,
@@ -224,15 +226,13 @@ struct Upload {
 
 pub struct Stage {
     pub id: u64,
-    ptr: *mut u8,
+    mapped: Arc<Mapped>,
     len: usize,
 }
 
-unsafe impl Send for Stage {}
-
 impl Stage {
     pub fn bytes(&mut self) -> &mut [u8] {
-        unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
+        unsafe { slice::from_raw_parts_mut(self.mapped.ptr, self.len) }
     }
 }
 
@@ -257,7 +257,7 @@ struct Push {
 }
 
 pub struct Renderer {
-    gpu: Rc<Gpu>,
+    gpu: Arc<Gpu>,
     queue: vk::Queue,
     push_descriptor: khr::push_descriptor::Device,
     semaphore_fd: khr::external_semaphore_fd::Device,
@@ -277,8 +277,8 @@ pub struct Renderer {
     deferred: Vec<(u64, Box<dyn Any>)>,
     next_id: u32,
     uploads: Vec<Upload>,
-    stages: HashMap<u64, (Mapped, Option<u64>)>,
-    free_stages: Vec<Mapped>,
+    stages: HashMap<u64, (Arc<Mapped>, Option<u64>)>,
+    free_stages: Vec<Arc<Mapped>>,
     next_stage: u64,
     memory: Option<ReadbackId>,
     readbacks: HashMap<ReadbackId, Readback>,
@@ -332,7 +332,7 @@ impl Renderer {
             let (formats, target_formats) = query_formats(instance, physical);
             let push_descriptor = khr::push_descriptor::Device::new(instance, &device);
             let semaphore_fd = khr::external_semaphore_fd::Device::new(instance, &device);
-            let gpu = Rc::new(Gpu {
+            let gpu = Arc::new(Gpu {
                 memory_fd: khr::external_memory_fd::Device::new(instance, &device),
                 memory_types: instance.get_physical_device_memory_properties(physical),
                 max_size: limits.max_image_dimension2_d,
@@ -493,10 +493,10 @@ impl Renderer {
         self.recycle_stages();
         let mapped = match self.free_stages.iter().position(|m| m.size >= len) {
             Some(i) => self.free_stages.swap_remove(i),
-            None => self.gpu.mapped(len.max(STAGING_MIN), vk::BufferUsageFlags::TRANSFER_SRC, false)?,
+            None => Arc::new(self.gpu.mapped(len.max(STAGING_MIN), vk::BufferUsageFlags::TRANSFER_SRC, false)?),
         };
         self.next_stage += 1;
-        let stage = Stage { id: self.next_stage, ptr: mapped.ptr, len: len as usize };
+        let stage = Stage { id: self.next_stage, mapped: mapped.clone(), len: len as usize };
         self.stages.insert(stage.id, (mapped, None));
         Ok(stage)
     }
@@ -534,7 +534,8 @@ impl Renderer {
 
     fn recycle_stages(&mut self) {
         let done = self.completed().min(self.submitted);
-        for (_, (mapped, _)) in self.stages.extract_if(|_, stage| stage.1.is_some_and(|at| at <= done)) {
+        let unused = |stage: &Arc<Mapped>| Arc::strong_count(stage) == 1;
+        for (_, (mapped, _)) in self.stages.extract_if(|_, s| s.1.is_some_and(|at| at <= done) && unused(&s.0)) {
             if self.free_stages.len() < FREE_STAGES {
                 self.free_stages.push(mapped);
             }
@@ -1007,11 +1008,11 @@ impl Renderer {
 }
 
 impl Gpu {
-    fn own<T: Destroy>(self: &Rc<Self>, handle: T) -> Owned<T> {
+    fn own<T: Destroy>(self: &Arc<Self>, handle: T) -> Owned<T> {
         Owned(handle, self.clone())
     }
 
-    fn image(self: &Rc<Self>, info: &vk::ImageCreateInfo, opaque: bool, fd: Option<&OwnedFd>) -> Result<Texture> {
+    fn image(self: &Arc<Self>, info: &vk::ImageCreateInfo, opaque: bool, fd: Option<&OwnedFd>) -> Result<Texture> {
         if info.extent.width > self.max_size || info.extent.height > self.max_size {
             return Err("image exceeds the device limit".into());
         }
@@ -1025,7 +1026,7 @@ impl Gpu {
         }
     }
 
-    fn mapped(self: &Rc<Self>, size: u64, usage: vk::BufferUsageFlags, cached: bool) -> Result<Mapped> {
+    fn mapped(self: &Arc<Self>, size: u64, usage: vk::BufferUsageFlags, cached: bool) -> Result<Mapped> {
         unsafe {
             let info = vk::BufferCreateInfo::default().size(size).usage(usage);
             let buffer = self.own(self.device.create_buffer(&info, None)?);
@@ -1044,7 +1045,7 @@ impl Gpu {
         }
     }
 
-    fn slot(self: &Rc<Self>, pool: vk::CommandPool, exportable: bool) -> Result<Slot> {
+    fn slot(self: &Arc<Self>, pool: vk::CommandPool, exportable: bool) -> Result<Slot> {
         let buffers = vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1);
         let queries = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2);
         unsafe {
@@ -1061,7 +1062,7 @@ impl Gpu {
         }
     }
 
-    fn semaphore(self: &Rc<Self>, exportable: bool) -> Result<Owned<vk::Semaphore>> {
+    fn semaphore(self: &Arc<Self>, exportable: bool) -> Result<Owned<vk::Semaphore>> {
         let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC_FD);
         let mut info = vk::SemaphoreCreateInfo::default();
         if exportable {
@@ -1103,7 +1104,7 @@ impl Gpu {
         Ok(unsafe { self.device.create_image_view(&info, None)? })
     }
 
-    fn pipeline(self: &Rc<Self>, layout: vk::PipelineLayout, blend: bool) -> Result<Owned<vk::Pipeline>> {
+    fn pipeline(self: &Arc<Self>, layout: vk::PipelineLayout, blend: bool) -> Result<Owned<vk::Pipeline>> {
         let module = |code: &[u8]| -> Result<Owned<vk::ShaderModule>> {
             let words = ash::util::read_spv(&mut Cursor::new(code))?;
             let info = vk::ShaderModuleCreateInfo::default().code(&words);

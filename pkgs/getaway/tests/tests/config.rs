@@ -399,11 +399,11 @@ fn bindings_work_by_the_first_layout_while_another_is_active() {
 }
 
 #[test]
-fn the_cursor_theme_and_x_display_are_applied_and_exported() {
+fn the_environment_and_cursor_theme_reach_started_programs() {
     let comp = Compositor::new();
     let out = comp.socket.with_file_name("environment");
     let settings = format!(
-        "{SETTINGS}\nxwayland = \":7\"\ncursor = {{ theme = \"Test\", size = 48 }}\n\
+        "{SETTINGS}\nenvironment.DISPLAY = \":7\"\ncursor = {{ theme = \"Test\", size = 48 }}\n\
          binds.a = 'exec echo $XCURSOR_THEME $XCURSOR_SIZE $DISPLAY > {}'",
         out.display()
     );

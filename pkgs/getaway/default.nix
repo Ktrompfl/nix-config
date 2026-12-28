@@ -44,30 +44,6 @@ let
     DesktopNames=getaway
   '';
 
-  # getaway's session upholds the socket; the first X11 client starts the service
-  xwaylandSocket = pkgs.writeText "getaway-xwayland.socket" ''
-    [Unit]
-    Description=X11 sockets for getaway
-    PartOf=graphical-session.target
-
-    [Socket]
-    ListenStream=/tmp/.X11-unix/X0
-    ListenStream=@/tmp/.X11-unix/X0
-    RemoveOnStop=yes
-  '';
-
-  xwaylandService = pkgs.writeText "getaway-xwayland.service" ''
-    [Unit]
-    Description=X11 programs in getaway
-    PartOf=graphical-session.target
-    After=graphical-session.target
-
-    [Service]
-    ExecStart=${lib.getExe pkgs.xwayland-satellite} :0 -listenfd 3 -listenfd 4
-    UnsetEnvironment=DISPLAY
-    Restart=always
-  '';
-
   # only what cargo builds: anything else here (nix files, notes, untracked files)
   # neither breaks nor rebuilds the package
   src = lib.fileset.toSource {
@@ -110,8 +86,6 @@ craneLib.buildPackage (
     preBuild = "export GETAWAY_SHARE=$PWD/share";
     postInstall = ''
       install -Dm644 ${desktop} $out/share/wayland-sessions/getaway.desktop
-      install -Dm644 ${xwaylandSocket} $out/lib/systemd/user/getaway-xwayland.socket
-      install -Dm644 ${xwaylandService} $out/lib/systemd/user/getaway-xwayland.service
       installManPage "$GETAWAY_SHARE"/*.1
       installShellCompletion "$GETAWAY_SHARE"/{getaway.bash,getaway.fish,_getaway}
     '';

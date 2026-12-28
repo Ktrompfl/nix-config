@@ -4,8 +4,8 @@ use kms::Result;
 use std::{collections::HashMap, rc::Rc, time::Duration};
 
 pub struct Gpu {
-    pub renderer: Renderer,
     pub uploader: Uploader,
+    pub renderer: Renderer,
     pub garbage: Garbage,
     pub format_table: FormatTable,
     pub drm: Option<Rc<Drm>>,

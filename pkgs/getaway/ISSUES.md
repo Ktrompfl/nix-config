@@ -1,7 +1,7 @@
 # getaway: known issues
 
 Spec audit of 2026-12-01 against the protocol XML in `pkgs.getaway.protocols`,
-extended by the test suite in `tests/` (835 tests, all passing). Every fixed
+extended by the test suite in `tests/` (836 tests, all passing). Every fixed
 item below is covered by a test that asserts the spec-correct behaviour.
 
 Scope (decided 2026-12-01, touch added 2026-12-28): desktop tiling only. Out of
@@ -81,8 +81,8 @@ decorations from it.
 - KMS specifics (gamma blobs, VT switch, `IN_FORMATS` in the scanout tranche,
   `zero_copy` presentation feedback), libinput event coverage (absolute pointer
   motion and keyboard LEDs are handled but only checked through the headless
-  backend), the X11 sockets (`getaway-xwayland.socket`). The headless backend renders into
-  memory, so these need a real-hardware check.
+  backend). The headless backend renders into memory, so these need a
+  real-hardware check.
 - `kms/tests/vkms.rs` covers flips, vblank events, the legacy cursor, tearing
   fallback, direct and offset scanout and the overlay plane on vkms. It needs
   `sudo modprobe vkms enable_cursor=1 enable_overlay=1`, then
@@ -146,8 +146,8 @@ and deserialized straight into the structs the compositor uses
 by the same clap definitions as the command line (`getaway/src/cli.rs`), so a new
 option or action is one field or variant; a test fails until `default.toml`
 documents a new option. `getaway reload` applies everything but the permissions
-of connected clients. Untested by the harness: re-applying libinput settings to
-connected devices, and changing `xwayland` in a real session.
+of connected clients and the variables systemd services get. Untested by the
+harness: re-applying libinput settings to connected devices.
 
 ## Resolved (2026-12-07)
 

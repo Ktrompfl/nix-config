@@ -44,14 +44,13 @@ impl Drop for Socket {
     }
 }
 
-const SESSION_VARIABLES: [&str; 5] =
-    ["WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "_JAVA_AWT_WM_NONREPARENTING"];
+const SESSION_VARIABLES: [&str; 3] = ["WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"];
 
-pub fn end() {
+pub fn end(variables: &[String]) {
     crate::sys::notify("STOPPING=1");
     let status = Command::new("systemctl")
         .args(["--user", "unset-environment"])
-        .args(SESSION_VARIABLES)
+        .args(variables)
         .env_remove("NOTIFY_SOCKET")
         .status();
     if !status.as_ref().is_ok_and(|s| s.success()) {
@@ -61,12 +60,11 @@ pub fn end() {
 
 impl State {
     pub fn command(&self, program: &str) -> Command {
+        let crate::Config { environment, cursor, .. } = &self.config;
         let mut command = Command::new(program);
+        command.envs(environment);
         command.env("WAYLAND_DISPLAY", &self.socket.name).env_remove("NOTIFY_SOCKET").env_remove("RUST_LOG");
         command.env("XDG_CURRENT_DESKTOP", "getaway").env("XDG_SESSION_TYPE", "wayland");
-        command.env("_JAVA_AWT_WM_NONREPARENTING", "1");
-        let crate::Config { xwayland, cursor, .. } = &self.config;
-        command.envs(xwayland.iter().map(|display| ("DISPLAY", display)));
         command.envs(cursor.theme.iter().map(|theme| ("XCURSOR_THEME", theme)));
         command.envs(cursor.size.iter().map(|size| ("XCURSOR_SIZE", size.to_string())));
         command
@@ -80,13 +78,15 @@ impl State {
         }
     }
 
-    pub fn export_session_environment(&self) {
-        let variables = SESSION_VARIABLES.into_iter().filter(|&v| v != "DISPLAY" || self.config.xwayland.is_some());
+    pub fn export_session_environment(&self) -> Vec<String> {
+        let configured = self.config.environment.keys().cloned();
+        let variables: Vec<_> = SESSION_VARIABLES.map(String::from).into_iter().chain(configured).collect();
         let mut command = self.command("dbus-update-activation-environment");
-        let status = command.arg("--systemd").args(variables).status();
+        let status = command.arg("--systemd").args(&variables).status();
         if !status.as_ref().is_ok_and(|s| s.success()) {
             log::warn!("cannot export the session environment: {status:?}");
         }
+        variables
     }
 
     pub fn uphold_graphical_session(&mut self) {
@@ -95,9 +95,6 @@ impl State {
         command.arg(format!("--unit=getaway-session-{}", std::process::id()));
         command.args(["--property=Upholds=graphical-session.target", "--property=Before=graphical-session.target"]);
         command.args(["--property=Upholds=graphics-initialized.target"]);
-        if self.config.xwayland.is_some() {
-            command.args(["--property=Upholds=getaway-xwayland.socket"]);
-        }
         command.args(["--property=Wants=graphical-session-pre.target", "--", "sleep", "infinity"]);
         crate::sys::die_with_parent(&mut command);
         match command.spawn() {

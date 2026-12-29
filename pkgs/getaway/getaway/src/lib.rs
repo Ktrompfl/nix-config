@@ -118,6 +118,7 @@ pub fn run(config: Config, path: Option<PathBuf>, autostart: &[String]) -> Resul
     let backend =
         Box::new(kms::Kms::open(config.input_rules(), renderer.render_node(), renderer.target_formats(), true)?);
     let mut st = State::new(config, path, backend, renderer, Socket::bind()?, Some(sys::termination()?))?;
+    st.apply_diagnostics();
     sys::realtime();
     let session = st.backend.session();
     let variables = if session { st.export_session_environment() } else { Vec::new() };
@@ -291,8 +292,19 @@ impl State {
         output::reconfigure(self);
         self.seat.theme.free(&mut self.gpu.renderer);
         self.seat.theme = cursor::Theme::new(self.config.cursor.clone());
+        self.apply_diagnostics();
         log::info!("configuration reloaded");
         Ok(())
+    }
+
+    // RUST_LOG and GETAWAY_STATS win over the configuration
+    fn apply_diagnostics(&mut self) {
+        if std::env::var_os("RUST_LOG").is_none() {
+            logging::set_filter(self.config.log.clone());
+        }
+        if std::env::var_os("GETAWAY_STATS").is_none() {
+            self.profile.set_interval(self.config.stats);
+        }
     }
 
     fn send(&mut self, c: ClientId, f: impl FnOnce(&mut Out)) {

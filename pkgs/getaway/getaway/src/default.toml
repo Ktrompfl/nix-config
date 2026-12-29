@@ -9,6 +9,14 @@ mod = "Super"
 # Holding this shows the focused window and lets the mouse move and resize.
 window-management-key = "Mod"
 
+# What gets logged, in RUST_LOG syntax. RUST_LOG wins when set; `getaway log`
+# changes it until the next reload.
+log = "info,getaway=debug"
+
+# Seconds between stats lines in the log (frame timing, scanout, cursor), 0 for
+# none. GETAWAY_STATS wins when set; `getaway stats` changes it until the next reload.
+stats = 0
+
 # XKB names, see xkeyboard-config(7). Several layouts are separated by commas, like
 # their variants, and switched by an option such as "grp:win_space_toggle". Key
 # bindings also work by the first layout while another one is active.

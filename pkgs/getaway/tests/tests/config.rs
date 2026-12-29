@@ -415,3 +415,13 @@ fn the_environment_and_cursor_theme_reach_started_programs() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+#[test]
+fn log_filter_and_stats_come_from_the_configuration_and_change_at_runtime() {
+    assert_eq!(parse("log = \"warn\"\nstats = 2.5").stats, 2.5);
+    assert!(error("log = \"loud\"").contains("unknown log level"));
+    let comp = Compositor::new();
+    assert_eq!(comp.command(&["stats", "5"]), Ok(String::new()));
+    assert_eq!(comp.command(&["stats"]), Ok("5\n".into()));
+    assert!(comp.command(&["log", "loud"]).is_err());
+}

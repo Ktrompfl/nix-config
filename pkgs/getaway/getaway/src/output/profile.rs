@@ -68,15 +68,24 @@ pub struct Counts {
 
 impl Profile {
     pub fn from_env() -> Self {
-        let stats = env::var("GETAWAY_STATS").ok().and_then(|s| s.parse::<f64>().ok()).map(|secs| Stats {
-            interval: Duration::from_secs_f64(secs.max(0.1)),
+        let mut profile = Self::default();
+        profile.set_interval(env::var("GETAWAY_STATS").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0));
+        profile
+    }
+
+    pub fn set_interval(&mut self, seconds: f64) {
+        self.stats = (seconds > 0.0).then(|| Stats {
+            interval: Duration::from_secs_f64(seconds.max(0.1)),
             since: Instant::now(),
             cpu: cpu_time(),
             wakeups: 0,
             commits: 0,
             outputs: BTreeMap::new(),
         });
-        Self { stats, ..Self::default() }
+    }
+
+    pub fn interval(&self) -> f64 {
+        self.stats.as_ref().map_or(0.0, |s| s.interval.as_secs_f64())
     }
 
     pub fn wakeup(&mut self) {

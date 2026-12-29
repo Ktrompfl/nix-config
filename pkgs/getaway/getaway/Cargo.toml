@@ -9,7 +9,6 @@ clap = { version = "4", default-features = false, features = ["std", "help", "us
 log.workspace = true
 serde.workspace = true
 rustix.workspace = true
-env_logger = { version = "0.11", default-features = false }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 libc.workspace = true
 kbvm = "0.2"

@@ -64,6 +64,10 @@ pub enum Message {
     Outputs,
     /// List the input devices
     Inputs,
+    /// Print or set the log filter (RUST_LOG syntax) until the next reload
+    Log { filter: Option<String> },
+    /// Print or set the seconds between stats lines until the next reload; 0 turns them off
+    Stats { seconds: Option<f64> },
     #[command(flatten)]
     Action(Action),
 }

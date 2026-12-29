@@ -1,7 +1,7 @@
 use crate::{
     State,
     cli::{Action, Direction, Message, Request, Target, Turn},
-    client, control, output, render, xdg,
+    client, control, logging, output, render, xdg,
 };
 use clap::Parser;
 use std::fmt::Write;
@@ -13,6 +13,17 @@ pub fn command(st: &mut State, args: &[String]) -> Reply {
     match Request::try_parse_from(args).map_err(|e| e.to_string())?.message {
         Message::Action(action) => perform(st, &action).map(|()| String::new()),
         Message::Outputs => Ok(output::list(st)),
+        Message::Log { filter: None } => Ok(format!("{}\n", logging::filter().unwrap_or_default())),
+        Message::Log { filter: Some(spec) } => {
+            logging::set_filter(logging::Filter::parse(&spec)?);
+            log::info!("logging {spec}");
+            Ok(String::new())
+        }
+        Message::Stats { seconds: None } => Ok(format!("{}\n", st.profile.interval())),
+        Message::Stats { seconds: Some(seconds) } => {
+            st.profile.set_interval(seconds);
+            Ok(String::new())
+        }
         Message::Inputs => Ok(st.backend.inputs().into_iter().fold(String::new(), |mut out, (kind, name)| {
             let _ = writeln!(out, "{}\t{name}", kind.name());
             out

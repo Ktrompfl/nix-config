@@ -155,7 +155,8 @@ Logging: the session entry starts getaway through `systemd-cat`, so its output
 and that of its children goes to the journal under the identifier `getaway`;
 under the journal (`JOURNAL_STREAM`)
 every line carries its syslog priority. Panics are logged at error priority
-with a backtrace. The level stays `info` unless `RUST_LOG` says otherwise.
+with a backtrace. The `log` and `stats` options, or `getaway log` and
+`getaway stats` at runtime, set the filter and the stats interval.
 
 ## Resolved (2026-12-05)
 

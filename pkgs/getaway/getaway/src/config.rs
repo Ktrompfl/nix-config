@@ -1,6 +1,7 @@
 use crate::{
     Capability, Caps, CursorConfig, OutputConfig, Repeat, check_keymap,
     cli::{Action, Bind},
+    logging::Filter,
 };
 use clap::Parser;
 use kms::{InputConfig, KeymapNames, OutputInfo};
@@ -25,6 +26,8 @@ pub type Binds = BTreeMap<Chord, Bind>;
 pub struct Config {
     pub r#mod: Chord,
     pub window_management_key: Chord,
+    pub log: Filter,
+    pub stats: f64,
     pub environment: BTreeMap<String, String>,
     pub keymap: KeymapNames,
     pub repeat: Repeat,

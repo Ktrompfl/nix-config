@@ -13,6 +13,8 @@
               content = {
                 type = "luks";
                 name = "crypt1";
+                # only read when formatting, nixos-anywhere --disk-encryption-keys puts it there
+                passwordFile = "/tmp/secret.key";
                 settings.allowDiscards = true;
                 content = {
                   type = "lvm_pv";
@@ -26,6 +28,7 @@
     };
 
     lvm_vg = {
+      vg0.lvs.swap.size = "72G";
       vg1 = {
         type = "lvm_vg";
         lvs = {

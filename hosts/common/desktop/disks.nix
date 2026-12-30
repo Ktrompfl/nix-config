@@ -1,8 +1,9 @@
 # system disk of the desktop hosts, which set disko.devices.disk.disk0.device
+# and disko.devices.lvm_vg.vg0.lvs.swap.size: enough for hibernation, so at
+# least the ram that is in use
 { inputs, ... }:
 let
   boot-size = "1G";
-  swap-size = "72G";
 in
 {
   imports = [ inputs.disko.nixosModules.disko ];
@@ -33,6 +34,8 @@ in
               content = {
                 type = "luks";
                 name = "crypt0";
+                # only read when formatting, nixos-anywhere --disk-encryption-keys puts it there
+                passwordFile = "/tmp/secret.key";
                 settings.allowDiscards = true;
                 content = {
                   type = "lvm_pv";
@@ -50,7 +53,6 @@ in
         type = "lvm_vg";
         lvs = {
           swap = {
-            size = swap-size;
             content = {
               type = "swap";
               resumeDevice = true;

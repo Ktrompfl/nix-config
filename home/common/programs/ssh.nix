@@ -24,11 +24,16 @@ let
       # the post-quantum host key first, where a server offers one; key
       # exchange already prefers ml-kem and warns without post-quantum
       HostKeyAlgorithms = "^ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519";
-      IdentityFile = map (identity: "${directory}/${identity}") identities;
       UserKnownHostsFile = "${directory}/known_hosts";
       ControlMaster = "auto";
       ControlPath = "\${XDG_RUNTIME_DIR}/ssh-%C";
       ControlPersist = "5m";
+    };
+    "* !github.com".IdentityFile = map (identity: "${directory}/${identity}") identities;
+    "github.com" = {
+      User = "git";
+      IdentityFile = "${directory}/id_rsa_github";
+      IdentitiesOnly = true;
     };
     fsmathe = {
       HostName = "fsmathe.mathematik.uni-kl.de";

@@ -200,6 +200,13 @@
               ./home/graphical.nix
               ./home/gaming.nix
             ];
+
+            # desktop, am5
+            elendel = mkHost "x86_64-linux" [
+              ./hosts/elendel
+              ./home/graphical.nix
+              ./home/gaming.nix
+            ];
           };
         };
       }

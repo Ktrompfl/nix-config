@@ -1,12 +1,11 @@
 # if you want to use the key for interactive login be sure there is no trailing newline
 # for example use `echo -n "password" > /tmp/secret.key`
 # nix run github:nix-community/nixos-anywhere -- --disk-encryption-keys /tmp/secret.key /tmp/secret.key --flake /persist/nixos#hallandren --target-host nixos@192.168.178.21
-{ pkgs, ... }:
 {
   imports = [
-    ./hardware-configuration.nix
-    ./filesystem
-    ./network
+    ../common/desktop
+    ./disks.nix
+    ./network.nix
   ];
 
   host = {
@@ -20,59 +19,4 @@
   # Before changing this value read the documentation for this option
   # (e.g. man configuration.nix or on https://nixos.org/nixos/options.html).
   system.stateVersion = "24.05";
-
-  boot = {
-    loader = {
-      systemd-boot.enable = true;
-      efi.canTouchEfiVariables = true;
-    };
-    kernelPackages = pkgs.linuxPackages_latest;
-    kernelParams = [
-      "amd_pstate=active"
-      "amd_prefcore=enable"
-    ];
-    kernelModules = [
-      "ntsync"
-    ];
-
-    plymouth.enable = true;
-  };
-
-  console.keyMap = "us";
-
-  hardware = {
-    amdgpu.initrd.enable = true;
-    bluetooth.enable = true;
-  };
-
-  programs = {
-    # applications
-    corectrl.enable = true;
-    gpu-screen-recorder.enable = true;
-    piper.enable = true;
-    steam.enable = true;
-    via.enable = true;
-  };
-
-  services = {
-    # wayland session
-    pipewire.enable = true;
-  };
-
-  services.logind.settings.Login = {
-    HandlePowerKey = "hibernate";
-    HandlePowerKeyLongPress = "poweroff";
-    SleepOperation = "suspend-then-hibernate";
-  };
-
-  systemd.sleep.settings.Sleep = {
-    AllowHibernation = "yes";
-    AllowHybridSleep = "yes";
-    AllowSuspend = "yes";
-    AllowSuspendThenHibernate = "yes";
-    HibernateDelaySec = "30m";
-    HibernateMode = "platform shutdown";
-    HibernateOnACPower = "yes";
-    MemorySleepMode = "deep";
-  };
 }

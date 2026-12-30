@@ -7,7 +7,7 @@
     sops
   ];
 
-  # To add a new host create a private age key with `age-keygen -o /persist/sops/age/keys.txt`
+  # To add a new host create a private post-quantum age key with `age-keygen -pq -o /persist/sops/age/keys.txt`
   # and add the public key together with the host name in `.sops.nix`.
   # Finally, update the encrypted secrets secrets with `sops updatekeys secrets/default.yaml`.
 
@@ -22,7 +22,9 @@
       # the key file must be stored on a filesystem loaded early enough during boot, i.e. with
       # fileSystems."/persist".neededForBoot = true;
       keyFile = "/persist/sops/age/keys.txt";
-      generateKey = true; # generate key if it does not exist
+      # a generated key would be classical, and could not decrypt anything
+      # before its public key is added to .sops.yaml anyway
+      generateKey = false;
       # all hosts use the age key above; without this sops-nix also tries the
       # ssh host keys, which are not in place yet when secrets are set up
       sshKeyPaths = [ ];

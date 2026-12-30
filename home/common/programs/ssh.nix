@@ -6,7 +6,12 @@
 }:
 let
   directory = "${config.storage.data}/.local/share/ssh";
-  identities = [ "id_ed25519" ]; # must exist
+  # ssh-keygen -t mldsa44-ed25519 -f <directory>/id_mldsa44_ed25519
+  # id_ed25519 only for servers that do not take ml-dsa keys yet
+  identities = [
+    "id_mldsa44_ed25519"
+    "id_ed25519"
+  ]; # must exist
 
   hosts = {
     "*" = {
@@ -16,6 +21,9 @@ let
       ServerAliveInterval = 15;
       ServerAliveCountMax = 3;
       HashKnownHosts = false;
+      # the post-quantum host key first, where a server offers one; key
+      # exchange already prefers ml-kem and warns without post-quantum
+      HostKeyAlgorithms = "^ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519";
       IdentityFile = map (identity: "${directory}/${identity}") identities;
       UserKnownHostsFile = "${directory}/known_hosts";
       ControlMaster = "auto";

@@ -3,8 +3,18 @@ let
   cfg = config.services.openssh;
 in
 {
+  # Post-quantum only: hybrid ML-KEM (or NTRU Prime) key exchange and hybrid
+  # ML-DSA host and user keys. sshd takes the first value of each keyword, and
+  # these settings come before the ones nix-mineral's ssh hardening puts in
+  # extraConfig.
   services.openssh = {
     enable = lib.mkDefault true;
+    hostKeys = [
+      {
+        type = "mldsa44-ed25519";
+        path = "/etc/ssh/ssh_host_mldsa44_ed25519_key";
+      }
+    ];
     openFirewall = true;
     settings = {
       # securing the ssh server
@@ -24,6 +34,14 @@ in
       AllowAgentForwarding = false;
       X11Forwarding = false;
       LogLevel = "VERBOSE";
+      # post-quantum
+      KexAlgorithms = lib.mkForce [
+        "mlkem768x25519-sha256"
+        "sntrup761x25519-sha512"
+        "sntrup761x25519-sha512@openssh.com"
+      ];
+      HostKeyAlgorithms = "ssh-mldsa44-ed25519";
+      PubkeyAcceptedAlgorithms = "ssh-mldsa44-ed25519";
     };
   };
 

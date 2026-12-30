@@ -1,7 +1,6 @@
+# system disk of the desktop hosts, which set disko.devices.disk.disk0.device
 { inputs, ... }:
 let
-  disk0 = "/dev/disk/by-id/nvme-Samsung_SSD_980_1TB_S649NU0W832448H";
-  disk1 = "/dev/disk/by-id/nvme-Samsung_SSD_970_EVO_Plus_1TB_S4EWNF0N505840E";
   boot-size = "1G";
   swap-size = "72G";
 in
@@ -12,7 +11,6 @@ in
     disk = {
       disk0 = {
         type = "disk";
-        device = disk0;
         content = {
           type = "gpt";
           partitions = {
@@ -39,27 +37,6 @@ in
                 content = {
                   type = "lvm_pv";
                   vg = "vg0";
-                };
-              };
-            };
-          };
-        };
-      };
-      disk1 = {
-        type = "disk";
-        device = disk1;
-        content = {
-          type = "gpt";
-          partitions = {
-            crypt1 = {
-              size = "100%";
-              content = {
-                type = "luks";
-                name = "crypt1";
-                settings.allowDiscards = true;
-                content = {
-                  type = "lvm_pv";
-                  vg = "vg1";
                 };
               };
             };
@@ -110,27 +87,6 @@ in
                     mountOptions = commonOptions;
                   };
                 };
-            };
-          };
-        };
-      };
-      vg1 = {
-        type = "lvm_vg";
-        lvs = {
-          extra = {
-            size = "100%";
-            content = {
-              type = "btrfs";
-              extraArgs = [ "-f" ];
-              subvolumes = {
-                "/extra" = {
-                  mountpoint = "/extra";
-                  mountOptions = [
-                    "compress=zstd"
-                    "noatime"
-                  ];
-                };
-              };
             };
           };
         };

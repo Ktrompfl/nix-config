@@ -1,8 +1,8 @@
 { lib, pkgs, ... }:
 {
   imports = [
-    ./hardware-configuration.nix
-    ./filesystem
+    ../common
+    ./disks.nix
     ./network
   ];
 
@@ -21,14 +21,9 @@
   system.stateVersion = "24.05";
 
   boot = {
-    loader = {
-      systemd-boot.enable = true;
-      efi.canTouchEfiVariables = true;
-    };
+    initrd.availableKernelModules = [ "rtsx_pci_sdmmc" ];
     kernelPackages = pkgs.linuxPackages;
     kernelParams = [
-      "amd_pstate=active"
-      "amd_prefcore=enable"
       # scan out from vram only: scanout buffers in system memory (scatter/gather display) garble the internal and external outputs once vram fills up
       "amdgpu.sg_display=0"
       "rtc_cmos.use_acpi_alarm=1"
@@ -41,8 +36,6 @@
     # sends SIGRTMIN+4 (poweroff) to pid 1 on the firmware's power button
     # notify when waking from s2idle, see NixOS/nixpkgs#577729
     blacklistedKernelModules = [ "tiny_power_button" ];
-
-    plymouth.enable = true;
   };
 
   # amdgpu hard-froze with garbled output right after the kernel logged "Using 44-bit DMA addresses": once the
@@ -53,17 +46,6 @@
   nix-mineral.settings.kernel.iommu-passthrough = true;
 
   console.keyMap = "de";
-
-  hardware = {
-    amdgpu.initrd.enable = true;
-    bluetooth.enable = true;
-  };
-
-  programs = {
-    # applications
-    piper.enable = true;
-    via.enable = true;
-  };
 
   services = {
     # keep firmware up to date
@@ -102,9 +84,6 @@
         }
       ];
     };
-
-    # wayland session
-    pipewire.enable = true;
   };
 
   services.logind.settings.Login = {
@@ -117,17 +96,10 @@
     HandleLidSwitchDocked = "lock";
     HandleLidSwitchExternalPower = "suspend";
     HandlePowerKey = "ignore";
-    HandlePowerKeyLongPress = "poweroff";
     SleepOperation = "suspend";
   };
 
   systemd.sleep.settings.Sleep = {
-    AllowHibernation = "yes";
-    AllowHybridSleep = "yes";
-    AllowSuspend = "yes";
-    AllowSuspendThenHibernate = "yes";
-    HibernateDelaySec = "30m";
-    HibernateMode = "platform shutdown";
     HibernateOnACPower = "no";
     MemorySleepMode = "s2idle"; # no firmware support for s3 sleep :/
   };
